@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- Fixed historical collapsed-run summaries reappearing among resumed tool output after terminal history replays; settled summary prefixes now retain their original order across redraws and width changes.
 - Fixed streamed text being reordered at multibyte inline-head boundaries, corrupting long JSONL output and full-output artifacts.
 - Fixed overflowing running tool cards repeatedly appending their headers and preview fragments to terminal history as loading animations or partial results update.
 - Fixed C# declaration projections being displayed as editable source lines; projected signatures now use distinct range labels and precise recovery ranges.

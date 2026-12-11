@@ -2,11 +2,18 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { TUI } from "@oh-my-pi/pi-tui";
 import { Settings } from "../src/config/settings";
-import type { ExtensionUIDialogOptions, ExtensionUISelectItem } from "../src/extensibility/extensions";
+import type {
+	ExtensionAskDialogQuestion,
+	ExtensionAskDialogResult,
+	ExtensionUIDialogOptions,
+	ExtensionUISelectItem,
+} from "../src/extensibility/extensions";
+import type { GoalModeState } from "../src/goals/state";
+import { AskDialogComponent } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
 import { HookSelectorComponent } from "@oh-my-pi/pi-tui/overlays/hook-selector";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import type { ToolSession } from "../src/tools";
-import { AskTool } from "../src/tools/ask";
+import { AskTool, type AskToolInput } from "../src/tools/ask";
 import { type AskToolDetails } from "@oh-my-pi/pi-tui/tools/ask";
 
 type AskExecutionResult = AgentToolResult<AskToolDetails>;
@@ -21,12 +28,66 @@ async function drainMicrotasks(): Promise<void> {
 	await Promise.resolve();
 }
 
-function createAskTool(): AskTool {
+function createAskTool(overrides: Partial<ToolSession> = {}): AskTool {
 	return new AskTool({
 		hasUI: true,
 		settings: Settings.isolated({ "ask.timeout": 0.01, "ask.notify": "off", "speech.enabled": false }),
 		getPlanModeState: () => ({ enabled: false }),
+		...overrides,
 	} as unknown as ToolSession);
+}
+
+const activeGoal: GoalModeState = {
+	enabled: true,
+	mode: "active",
+	goal: {
+		id: "ask-goal",
+		objective: "Choose the database",
+		status: "active",
+		tokensUsed: 0,
+		timeUsedSeconds: 0,
+		createdAt: 0,
+		updatedAt: 0,
+	},
+};
+const goalQuestions: AskToolInput["questions"] = [
+	{
+		id: "db",
+		question: "Which database?",
+		options: [{ label: "SQLite" }, { label: "Postgres" }],
+		recommended: 1,
+	},
+];
+const openDialogs: AskDialogComponent[] = [];
+
+function createRichAskContext(): { context: AgentToolContext; dialog(): AskDialogComponent } {
+	let dialog: AskDialogComponent | undefined;
+	return {
+		context: {
+			hasUI: true,
+			ui: {
+				askDialog: (questions: ExtensionAskDialogQuestion[], options?: ExtensionUIDialogOptions) => {
+					const pending = Promise.withResolvers<ExtensionAskDialogResult | undefined>();
+					dialog = new AskDialogComponent(
+						questions,
+						{
+							onSubmit: pending.resolve,
+							onCancel: () => pending.resolve(undefined),
+							onPrompt: async () => undefined,
+						},
+						options,
+					);
+					openDialogs.push(dialog);
+					return pending.promise;
+				},
+			},
+			abort: vi.fn(),
+		} as unknown as AgentToolContext,
+		dialog: () => {
+			if (!dialog) throw new Error("Ask dialog has not opened");
+			return dialog;
+		},
+	};
 }
 
 describe("AskTool timeout", () => {
@@ -37,8 +98,109 @@ describe("AskTool timeout", () => {
 	});
 
 	afterEach(() => {
+		for (const dialog of openDialogs.splice(0)) dialog.dispose();
 		vi.useRealTimers();
 		vi.restoreAllMocks();
+	});
+
+	it("answers an active goal's unanswered questions after one minute, overriding the global timeout", async () => {
+		vi.useFakeTimers();
+		const tool = createAskTool({ getGoalModeState: () => activeGoal });
+		const rich = createRichAskContext();
+		let result: AskExecutionResult | undefined;
+		const pending = tool
+			.execute(
+				"goal-ask-timeout",
+				{
+					questions: [
+						...goalQuestions,
+						{
+							id: "features",
+							question: "Which features?",
+							options: [{ label: "Search" }, { label: "Export" }],
+							multi: true,
+						},
+					],
+				},
+				undefined,
+				undefined,
+				rich.context,
+			)
+			.then(value => {
+				result = value;
+			});
+
+		vi.advanceTimersByTime(59_999);
+		await drainMicrotasks();
+		expect(result).toBeUndefined();
+
+		vi.advanceTimersByTime(1);
+		await pending;
+		expect(result?.details?.results).toMatchObject([
+			{ id: "db", selectedOptions: ["Postgres"], timedOut: true },
+			{ id: "features", selectedOptions: ["Search"], timedOut: true },
+		]);
+		expect(rich.context.abort).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ name: "ordinary mode", goal: undefined, autoSelect: true, planEnabled: false },
+		{
+			name: "paused goal",
+			goal: { ...activeGoal, enabled: false, goal: { ...activeGoal.goal, status: "paused" as const } },
+			autoSelect: true,
+			planEnabled: false,
+		},
+		{ name: "disabled goal auto-selection", goal: activeGoal, autoSelect: false, planEnabled: false },
+		{ name: "plan mode", goal: activeGoal, autoSelect: true, planEnabled: true },
+	])("keeps $name waiting for the user's choice", async ({ goal, autoSelect, planEnabled }) => {
+		vi.useFakeTimers();
+		const tool = createAskTool({
+			settings: Settings.isolated({
+				"ask.timeout": 0,
+				"ask.notify": "off",
+				"speech.enabled": false,
+				"goal.askAutoSelect": autoSelect,
+			}),
+			getGoalModeState: () => goal,
+			getPlanModeState: () => ({ enabled: planEnabled, planFilePath: "local://PLAN.md" }),
+		});
+		const rich = createRichAskContext();
+		let result: AskExecutionResult | undefined;
+		const pending = tool
+			.execute("goal-ask-manual", { questions: goalQuestions }, undefined, undefined, rich.context)
+			.then(value => {
+				result = value;
+			});
+
+		vi.advanceTimersByTime(60_000);
+		await drainMicrotasks();
+		expect(result).toBeUndefined();
+
+		rich.dialog().handleInput("\x1b[A");
+		rich.dialog().handleInput("\n");
+		await pending;
+		expect(result?.details?.selectedOptions).toEqual(["SQLite"]);
+		expect(result?.details?.timedOut).toBeUndefined();
+	});
+
+	it("honors a manual answer before the goal countdown expires", async () => {
+		vi.useFakeTimers();
+		const rich = createRichAskContext();
+		const pending = createAskTool({ getGoalModeState: () => activeGoal }).execute(
+			"goal-ask-answered",
+			{ questions: goalQuestions },
+			undefined,
+			undefined,
+			rich.context,
+		);
+
+		vi.advanceTimersByTime(30_000);
+		rich.dialog().handleInput("\x1b[A");
+		rich.dialog().handleInput("\n");
+		const result = await pending;
+		expect(result.details?.selectedOptions).toEqual(["SQLite"]);
+		expect(result.details?.timedOut).toBeUndefined();
 	});
 
 	it("auto-selects the recommended option when the selector does not settle", async () => {

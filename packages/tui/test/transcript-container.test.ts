@@ -66,6 +66,12 @@ class PrefixBlock extends Block {
 	}
 }
 
+class TransparentPrefixBlock extends PrefixBlock {
+	allowsTranscriptSuccessorRetirement(): boolean {
+		return true;
+	}
+}
+
 class ReflowingPrefixBlock implements Component {
 	readonly #cursor = {};
 	#finalized = false;
@@ -1121,6 +1127,62 @@ describe("TranscriptContainer", () => {
 		active.finalize();
 		expect(transcript.peekFinalizedBatch(40, 10)).toBeUndefined();
 		expect(transcript.renderViewport(40, 10)).toEqual(["tail"]);
+		expect(transcript.peekFlushBatch(40)?.rows).toEqual(["tail", ""]);
+	});
+
+	it("keeps emitted summaries ahead of retired continuations through deferred replays and display changes", () => {
+		const transcript = new TranscriptContainer();
+		transcript.addChild(new TransparentPrefixBlock(["first summary"], false));
+		transcript.addChild(new Block(["first continuation"], true));
+		transcript.addChild(new TransparentPrefixBlock(["second summary"], false));
+		transcript.addChild(new Block(["second continuation"], true));
+		transcript.addChild(new Block(["still running"], false));
+
+		const first = transcript.peekFinalizedBatch(80, 1);
+		if (!first) throw new Error("expected first summary retirement");
+		transcript.acknowledgeFinalizedBatch(first.id);
+		const second = transcript.peekFinalizedBatch(80, 1);
+		if (!second) throw new Error("expected first continuation and second summary retirement");
+		transcript.acknowledgeFinalizedBatch(second.id);
+		const third = transcript.peekFinalizedBatch(80, 1);
+		if (!third) throw new Error("expected second continuation retirement");
+
+		transcript.beginReplay();
+		transcript.acknowledgeFinalizedBatch(third.id);
+		const expected = ["first summary", "", "first continuation", "", "second summary", "", "second continuation", ""];
+		const replay = transcript.peekReplayBatch(80);
+		expect(replay?.rows).toEqual(expected);
+		expect(transcript.renderViewport(80, 10)).toEqual(["still running"]);
+		if (!replay) throw new Error("expected deferred history replay");
+		transcript.acknowledgeFinalizedBatch(replay.id);
+
+		transcript.resetStableEmission();
+		transcript.beginReplay();
+		const repeated = transcript.peekReplayBatch(80);
+		expect(repeated?.rows).toEqual(expected);
+		if (!repeated) throw new Error("expected repeated history replay");
+		transcript.acknowledgeFinalizedBatch(repeated.id);
+		expect(transcript.peekFinalizedBatch(80, 1)).toBeUndefined();
+		expect(transcript.renderViewport(80, 10)).toEqual(["still running"]);
+	});
+
+	it("replays a standalone settled prefix at its new width without returning it to the live tail", () => {
+		const transcript = new TranscriptContainer();
+		const active = new ReflowingPrefixBlock();
+		transcript.addChild(active);
+		const first = transcript.peekFinalizedBatch(80, 1);
+		if (!first) throw new Error("expected wide prefix retirement");
+		transcript.acknowledgeFinalizedBatch(first.id);
+
+		transcript.beginReplay();
+		const replay = transcript.peekReplayBatch(40);
+		expect(replay?.rows).toEqual(["stable narrow 0", "stable narrow 1"]);
+		expect(transcript.renderViewport(40, 10)).toEqual(["tail"]);
+		if (!replay) throw new Error("expected reflowed prefix replay");
+		transcript.acknowledgeFinalizedBatch(replay.id);
+		expect(transcript.peekFinalizedBatch(40, 1)).toBeUndefined();
+
+		active.finalize();
 		expect(transcript.peekFlushBatch(40)?.rows).toEqual(["tail", ""]);
 	});
 

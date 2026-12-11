@@ -23,6 +23,7 @@ import { Ellipsis, TERMINAL, truncateToWidth, visibleWidth } from "@oh-my-pi/pi-
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 
 import type { ExtensionUISelectItem } from "../extensibility/extensions";
+import { cfgGoalAskAutoSelect } from "../goals/settings";
 import { t } from "../i18n";
 import { formatKeyHint, formatKeyHints } from "@oh-my-pi/pi-tui/app-keybindings";
 import { editorKey, editorKeys } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
@@ -959,10 +960,13 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 				extensionUi.editor(title, prefill, dialogOptions, editorOptions),
 		};
 
-		// Determine timeout based on settings and plan mode
+		// Goal mode uses a one-minute inactivity deadline; plan mode never auto-selects.
 		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
+		const goalState = this.session.getGoalModeState?.();
+		const goalAutoSelect =
+			goalState?.enabled && goalState.goal.status === "active" && cfgGoalAskAutoSelect.get(this.session.settings);
 		const settingsTimeout = askTimeoutMs(this.session.settings) ?? null;
-		const timeout = planModeEnabled ? null : settingsTimeout;
+		const timeout = planModeEnabled ? null : goalAutoSelect ? 60_000 : settingsTimeout;
 
 		// Send notification if waiting and not suppressed
 		this.#sendAskNotification();

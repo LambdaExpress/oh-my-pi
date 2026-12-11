@@ -25,13 +25,11 @@ export function isOfficialCodexApiUrl(baseUrl: string | undefined): boolean {
  * Pinned OpenAI Codex client version (corresponds to @openai/codex package version).
  * Updated from npm by `bun run check-spoofed-versions --update`.
  *
- * The backend version-gates model availability against this value on both
- * `/models?client_version=` and `/responses`, independently of a model's
- * declared `minimal_client_version`: GPT-6.1 Sol declares 0.153.0 yet is
- * omitted from `/models` at 0.155.1 and listed at 0.159.0; the 0.159.2 pin
- * retains that availability. An older pin silently hides newer SKUs from discovery.
+ * The backend version-gates model discovery and response routing against this
+ * value, independently of a model's declared `minimal_client_version`.
+ * An older pin silently hides newer SKUs from discovery.
  */
-export const CODEX_CLIENT_VERSION = "0.159.2";
+export const CODEX_CLIENT_VERSION = "0.169.1";
 
 export const OPENAI_HEADERS = {
 	BETA: "OpenAI-Beta",

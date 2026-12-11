@@ -1,16 +1,8 @@
 use super::{
-	Actor, ActorKind, Block, BlockDivider, BlockKind, Message, MessageArrowKind, Note, NotePosition,
-	SequenceDiagram,
+	Actor, ActorKind, Block, BlockKind, Message, MessageArrowKind, Note, NotePosition,
+	SequenceDiagram, SequenceEvent,
 };
 use crate::mermaid::{lex::Cursor, text::normalize_label};
-
-#[derive(Debug)]
-struct OpenBlock {
-	kind:        BlockKind,
-	label:       String,
-	start_index: usize,
-	dividers:    Vec<BlockDivider>,
-}
 
 #[derive(Clone, Copy, Debug)]
 struct ParsedMessage<'a> {
@@ -216,7 +208,7 @@ pub fn parse_sequence_diagram(text: &str) -> SequenceDiagram {
 		.collect();
 	let mut diagram = SequenceDiagram::default();
 	let mut actor_ids = Vec::<String>::new();
-	let mut block_stack = Vec::<OpenBlock>::new();
+	let mut current_block: Option<usize> = None;
 
 	for line in lines.iter().skip(1) {
 		if let Some((kind, parsed_id, parsed_label)) = parse_actor(line) {
@@ -238,49 +230,46 @@ pub fn parse_sequence_diagram(text: &str) -> SequenceDiagram {
 			for id in &actor_ids_for_note {
 				ensure_actor(&mut diagram, &mut actor_ids, id);
 			}
+			let index = diagram.notes.len();
 			diagram.notes.push(Note {
 				actor_ids: actor_ids_for_note,
 				text: normalize_label(text.trim()),
 				position,
-				after_index: diagram.messages.len() as i32 - 1,
 			});
+			diagram.events.push(SequenceEvent::Note(index));
 			continue;
 		}
 
 		if let Some((_keyword, label)) = parse_divider(line)
-			&& let Some(block) = block_stack.last_mut()
+			&& let Some(index) = current_block
 		{
-			block.dividers.push(BlockDivider {
-				index: diagram.messages.len(),
-				label: normalize_label(label.trim()),
-			});
+			let block = &mut diagram.blocks[index];
+			let divider = block.dividers.len();
+			block.dividers.push(normalize_label(label.trim()));
+			diagram
+				.events
+				.push(SequenceEvent::BlockDivider { block: index, divider });
 			continue;
 		}
 
 		if let Some((keyword, label)) = parse_block(line) {
-			block_stack.push(OpenBlock {
-				kind:        BlockKind::from_keyword(keyword),
-				label:       normalize_label(label.trim()),
-				start_index: diagram.messages.len(),
-				dividers:    Vec::new(),
+			let index = diagram.blocks.len();
+			diagram.blocks.push(Block {
+				kind:     BlockKind::from_keyword(keyword),
+				label:    normalize_label(label.trim()),
+				parent:   current_block,
+				dividers: Vec::new(),
 			});
+			current_block = Some(index);
+			diagram.events.push(SequenceEvent::BlockStart(index));
 			continue;
 		}
 
 		if *line == "end"
-			&& let Some(completed) = block_stack.pop()
+			&& let Some(index) = current_block
 		{
-			diagram.blocks.push(Block {
-				kind:        completed.kind,
-				label:       completed.label,
-				start_index: completed.start_index,
-				end_index:   diagram
-					.messages
-					.len()
-					.saturating_sub(1)
-					.max(completed.start_index),
-				dividers:    completed.dividers,
-			});
+			current_block = diagram.blocks[index].parent;
+			diagram.events.push(SequenceEvent::BlockEnd(index));
 			continue;
 		}
 
@@ -297,7 +286,9 @@ pub fn parse_sequence_diagram(text: &str) -> SequenceDiagram {
 			};
 			ensure_actor(&mut diagram, &mut actor_ids, &message.from);
 			ensure_actor(&mut diagram, &mut actor_ids, &message.to);
+			let index = diagram.messages.len();
 			diagram.messages.push(message);
+			diagram.events.push(SequenceEvent::Message(index));
 		}
 	}
 

@@ -143,6 +143,32 @@ describe("EventController message_update coalescing", () => {
 		expect(pushDelta).toHaveBeenNthCalledWith(3, "one two three ");
 	});
 
+	it("keeps the next reply visible when its first update arrives behind a queued message start", async () => {
+		const { controller, ctx } = createStreamingFixture();
+		const resolvingLinks = Promise.withResolvers<void>();
+		const releaseLinks = Promise.withResolvers<ReadonlyMap<string, string>>();
+		ctx.resolveAssistantMessageLinkHrefs = () => {
+			resolvingLinks.resolve();
+			return releaseLinks.promise;
+		};
+		const first = assistantMessage("[FIRST_REPLY](https://example.com/first)");
+		await controller.dispatchSessionEvent({ type: "message_start", message: first });
+		const ending = controller.dispatchSessionEvent({ type: "message_end", message: first });
+		await resolvingLinks.promise;
+		const starting = controller.dispatchSessionEvent({
+			type: "message_start",
+			message: assistantMessage(""),
+		});
+		await controller.dispatchSessionEvent(messageUpdate("LIVE_SECOND_REPLY"));
+		releaseLinks.resolve(new Map());
+		await Promise.all([ending, starting]);
+		vi.advanceTimersByTime(33);
+		await flushMicrotasks();
+
+		expect(Bun.stripANSI(ctx.chatContainer.render(120).join("\n"))).toContain("LIVE_SECOND_REPLY");
+		controller.dispose();
+	});
+
 	it("serializes a tail event behind an in-flight window flush", async () => {
 		// The coalesced flush fires from a 33ms timer, NOT from the listener
 		// path, so AgentSession's fire-and-forget dispatch cannot serialize it:

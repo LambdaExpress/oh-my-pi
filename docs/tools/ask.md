@@ -7,6 +7,7 @@
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/ask.md`
 - Key collaborators:
   - `packages/coding-agent/src/modes/settings.ts` — `ask.timeout` / `ask.notify` defaults
+  - `packages/coding-agent/src/goals/settings.ts` — goal-mode automatic selection
   - `packages/tui/src/theme/theme.ts` — checkbox and radio glyphs for TUI rendering
   - `packages/tui/src/tools/ask.ts` — call/result normalization and rendering
 
@@ -44,7 +45,7 @@
 ## Flow
 1. Registration requires `ask.enabled` and `AskTool.createIf()` requires `session.canPromptUser ?? session.hasUI`. A protocol session with a prompt-capable tool UI can receive it even without a local terminal UI; a session with no prompt surface cannot.
 2. `execute()` also requires `context.hasUI` and `context.ui`; if missing it aborts the context and throws `ToolAbortError("Ask tool requires interactive mode")`.
-3. It normalizes carriage-return runs in all supplied strings and rejects duplicate question IDs, duplicate option labels within a question, and reserved runtime-label collisions. It reads `ask.timeout`, converts seconds to milliseconds (`0` disables timeout), and disables timeout entirely while plan mode is enabled.
+3. It normalizes carriage-return runs in all supplied strings and rejects duplicate question IDs, duplicate option labels within a question, and reserved runtime-label collisions. It reads `ask.timeout`, converts seconds to milliseconds (`0` disables timeout), and overrides it with a 60-second deadline while an active goal has `goal.askAutoSelect` enabled. Plan mode disables timeout entirely.
 4. If the session has a local UI and `ask.notify` is not `off`, it sends a terminal notification: `Waiting for input`. When `speech.enabled` is true, it also sends all question text to the vocalizer before opening the dialog.
 5. When the UI supplies `askDialog`, the tool opens one rich multi-question form. Rich options receive `header`, `description`, and `preview`; results may contain custom answers and notes with pasted images, or choose the dialog's `Chat about this` redirect.
 6. Otherwise it uses the selector/editor fallback for each question:
@@ -73,14 +74,15 @@
   - Sends a terminal notification when the session has a local UI, unless `ask.notify=off`.
   - Speaks the question text through the vocalizer when `speech.enabled=true`.
 - Session state
-  - Reads plan-mode state to disable timeouts.
+  - Reads goal-mode state to enable the goal-specific deadline and plan-mode state to disable timeouts.
   - Calls `context.abort()` on headless use or user cancellation.
 - Background work / cancellation
   - Wraps UI waits in `untilAborted(...)` so abort signals interrupt pending dialogs.
 
 ## Limits & Caps
 - `questions` must contain at least 1 item. Unknown fields are rejected because `AskTool.strict=true`.
-- `ask.timeout` defaults to `0` seconds (disabled); configured non-zero values are seconds. Plan mode always disables it.
+- `ask.timeout` defaults to `0` seconds (disabled); configured non-zero values are seconds. `goal.askAutoSelect` defaults to `true`: active goals use a 60-second inactivity countdown instead, even when `ask.timeout` is disabled or set to a different duration. Disabling `goal.askAutoSelect`, pausing the goal, or leaving goal mode restores `ask.timeout`; plan mode always disables automatic selection. This goal-specific setting does not change `cfg://` approval deadlines.
+- The local dialog shows the remaining seconds and resets its inactivity countdown on user input. Manual answers take precedence; at expiry, unanswered questions use their recommended option, or the first option when no valid recommendation exists. Custom-answer and note editors keep accepting input until the user closes them.
 - Prompt guidance says provide 2–5 options, but code only requires the `options` array field and does not enforce a minimum or maximum length.
 - Option labels must not equal the reserved runtime labels `Other (type your own)`, `Chat about this`, or `Next →`. Multi-select labels also cannot equal the theme-prefixed `Done selecting` control.
 - IDs must be unique across questions, and option labels unique within each question; these guards run after carriage-return normalization.

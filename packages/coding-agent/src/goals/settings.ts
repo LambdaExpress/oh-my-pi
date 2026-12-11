@@ -12,6 +12,18 @@ export const cfgGoalEnabled = register({
 	},
 });
 
+export const cfgGoalAskAutoSelect = register({
+	id: "goal.askAutoSelect",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Modes",
+		label: "Goal Ask Auto-select",
+		description: "Auto-select the recommended ask option after 60 seconds in goal mode (overrides ask.timeout)",
+	},
+});
+
 export const cfgGoalStatusInFooter = register({
 	id: "goal.statusInFooter",
 	type: "boolean",

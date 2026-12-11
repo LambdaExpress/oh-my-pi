@@ -1148,8 +1148,11 @@ export class EventController {
 			this.#enqueueMessageUpdate(event);
 			return;
 		}
+		// Cut the update window at arrival, not when this queued handler runs:
+		// later deltas may belong to a message whose start is still queued.
+		const update = this.#takePendingMessageUpdate();
 		await this.#runSerialized(async () => {
-			await this.#flushPendingMessageUpdate();
+			if (update) await this.handleEvent(update);
 			await this.handleEvent(event);
 		});
 	}
@@ -1219,16 +1222,15 @@ export class EventController {
 		this.#pendingMessageUpdate = event;
 		if (this.#messageUpdateTimer) return;
 		this.#messageUpdateTimer = setTimeout(() => {
-			this.#messageUpdateTimer = undefined;
+			const update = this.#takePendingMessageUpdate();
+			if (!update) return;
 			// Mirror AgentSession.#emit: attach a catch so a streaming rebuild
 			// failure surfaces as a logged warning instead of a process-level
 			// unhandled rejection (the timer path has no listener to attach one).
 			// Runs inside the serialized dispatch chain so a message_end /
 			// agent_end landing mid-window cannot overtake this flush (issue
 			// #7443 follow-up).
-			void this.#runSerialized(async () => {
-				await this.#flushPendingMessageUpdate();
-			}).catch(err => {
+			void this.#runSerialized(() => this.handleEvent(update)).catch(err => {
 				logger.warn("Message update flush rejected", {
 					error: err instanceof Error ? err.message : String(err),
 				});
@@ -1237,19 +1239,17 @@ export class EventController {
 	}
 
 	/**
-	 * Run the coalesced `message_update` handler on the latest pending snapshot
-	 * (dropping any superseded intermediates) and clear the queue. Safe to call
-	 * more than once; no-ops when nothing is pending.
+	 * Close the current update window before scheduling its latest snapshot.
+	 * Later arrivals open a separate window behind this event boundary.
 	 */
-	async #flushPendingMessageUpdate(): Promise<void> {
+	#takePendingMessageUpdate(): Extract<AgentSessionEvent, { type: "message_update" }> | undefined {
 		if (this.#messageUpdateTimer) {
 			clearTimeout(this.#messageUpdateTimer);
 			this.#messageUpdateTimer = undefined;
 		}
 		const event = this.#pendingMessageUpdate;
-		if (!event) return;
 		this.#pendingMessageUpdate = undefined;
-		await this.handleEvent(event);
+		return event;
 	}
 
 	/** Whether `#handleToolExecutionStart` has fired for this call id this turn. */
@@ -1924,6 +1924,8 @@ export class EventController {
 			this.#vocalizeDelta(event);
 		}
 		if (this.ctx.streamingComponent && event.message.role === "assistant") {
+			const component = this.ctx.streamingComponent;
+			const owner = this.ctx.viewSession;
 			const unlockedThinkingVisibility = this.ctx.noteDisplayableThinkingContent(event.message);
 			if (unlockedThinkingVisibility) {
 				this.ctx.streamingComponent.setHideThinkingBlock(this.ctx.effectiveHideThinkingBlock);
@@ -1959,6 +1961,7 @@ export class EventController {
 				!this.ctx.streamingComponent.isTranscriptBlockFinalized()
 			) {
 				const linkTargets = await refreshAssistantMessageLinkTargets(this.ctx, [timeline.beforeTools]);
+				if (this.ctx.viewSession !== owner || this.ctx.streamingComponent !== component) return;
 				this.ctx.streamingComponent.setLinkTargets(assistantMessageLinkTargets(timeline.beforeTools, linkTargets));
 				this.ctx.streamingComponent.markTranscriptBlockFinalized();
 			}
@@ -2157,6 +2160,8 @@ export class EventController {
 			}
 		}
 		if (this.ctx.streamingComponent && event.message.role === "assistant") {
+			const component = this.ctx.streamingComponent;
+			const owner = this.ctx.viewSession;
 			this.ctx.streamingMessage = event.message;
 			this.#streamingReveal.stop();
 			this.#toolArgsReveal.flushAll();
@@ -2187,6 +2192,9 @@ export class EventController {
 			const displayMessage = assistantContentAfterPrefix(completeDisplayMessage, this.#assistantDisplayPrefix);
 			const displayTimeline = splitAssistantMessageToolTimeline(displayMessage);
 			const linkTargets = await refreshAssistantMessageLinkTargets(this.ctx, [displayMessage]);
+			// Focus changes can replace the view while local link I/O is pending.
+			// Only the original component still owned by this view may be finalized.
+			if (this.ctx.viewSession !== owner || this.ctx.streamingComponent !== component) return;
 			if (!this.ctx.streamingComponent.isTranscriptBlockFinalized()) {
 				this.ctx.streamingComponent.setLinkTargets(
 					assistantMessageLinkTargets(displayTimeline.beforeTools, linkTargets),

@@ -503,6 +503,7 @@ export class TranscriptContainer extends Container {
 	 * re-renders each block from its current {@link Component.render}, applying a
 	 * changed presentation (e.g. a thinking-visibility toggle) to rows that were
 	 * already emitted as stable heads while streaming (#10177).
+	 * Provider-declared settled prefixes retain their independent history ownership.
 	 *
 	 * Callers MUST pair this with a scrollback-clearing {@link resetDisplay}: the
 	 * emitted rows it forgets still sit in native history until that clear
@@ -525,7 +526,6 @@ export class TranscriptContainer extends Container {
 			entry.stableRowCountByWidth = new Map();
 			entry.stableFrozen = false;
 			entry.snapshot = undefined;
-			entry.partial = undefined;
 			entry.split = undefined;
 			if (entry.mode === "appendOnly") {
 				(entry.component as Component & AppendOnlyTranscriptBlock).resetTranscriptStableRows?.();
@@ -619,10 +619,10 @@ export class TranscriptContainer extends Container {
 		}
 		// Mutable overflow snapshots have no width-independent identity. A
 		// destructive replay clears them and returns the complete mutable block to
-		// the live viewport; append-only rows retain their semantic emission state.
+		// the live viewport. Declared settled prefixes and append-only rows retain
+		// their semantic ownership so replay cannot append them after later history.
 		for (const entry of this.#entries) {
 			entry.snapshot = undefined;
-			entry.partial = undefined;
 		}
 		this.#startReplay();
 	}
@@ -1371,7 +1371,6 @@ export class TranscriptContainer extends Container {
 		if (this.#replayRequested) {
 			for (const entry of this.#entries) {
 				entry.snapshot = undefined;
-				entry.partial = undefined;
 			}
 			this.#startReplay();
 		}
@@ -1790,34 +1789,37 @@ export class TranscriptContainer extends Container {
 	}
 
 	#renderReplay(width: number): readonly string[] {
-		const committed: number[] = [];
-		for (let index = 0; index < this.#entries.length; index++) {
-			if (this.#entries[index]!.state === "committed") committed.push(index);
-		}
-		const head =
-			this.#entries.find(entry => entry.split !== undefined) ??
-			this.#entries.find(entry => entry.state !== "committed");
 		// A replay replaces the whole tape, so its separator ownership starts over.
 		this.#tapeTail = { component: undefined, separated: false };
-		const retirement = this.#renderSelection(committed, width, head?.split === undefined);
-		const rows = Array.from(retirement.rows);
-		let tail = retirement.tail;
-		if (head?.split !== undefined) {
-			this.#setAllocation(head.component, Number.MAX_SAFE_INTEGER, this.#lastFrame);
-			const count = this.#splitRowCount(head, head.split, width);
-			const prefix = renderForScrollback(() => this.#renderEntry(head, width)).slice(0, count);
-			if (prefix.length > 0) {
-				if (tail !== undefined && tail !== head.component && this.#keepsBlankBetween(tail, head.component))
-					rows.push("");
-				rows.push(...prefix);
-				tail = head.component;
-			}
-		} else if (head?.mode === "appendOnly" && head.emitted > 0) {
-			this.#setAllocation(head.component, Number.MAX_SAFE_INTEGER, this.#lastFrame);
-			this.#renderEntry(head, width);
-			rows.push(...this.#renderStablePrefix(head, head.emitted, width));
-			tail = head.component;
+		const rows: string[] = [];
+		let tail: Component | undefined;
+		let trailingBlank = false;
+		for (const entry of this.#entries) {
+			if (
+				entry.state !== "committed" &&
+				entry.split === undefined &&
+				entry.partial === undefined &&
+				(entry.mode !== "appendOnly" || entry.emitted === 0)
+			)
+				continue;
+			// Transparent run gates can retain a settled summary before committed
+			// successors. Replay every owned prefix in transcript order.
+			this.#setAllocation(entry.component, Number.MAX_SAFE_INTEGER, this.#lastFrame);
+			const rendered = renderForScrollback(() => this.#renderEntry(entry, width));
+			const block =
+				entry.state === "committed"
+					? rendered
+					: entry.split !== undefined || entry.partial !== undefined
+						? rendered.slice(0, this.#retiredPrefixLength(entry, width, rendered))
+						: this.#renderStablePrefix(entry, entry.emitted, width);
+			if (block.length === 0) continue;
+			if (tail !== undefined && tail !== entry.component && this.#keepsBlankBetween(tail, entry.component))
+				rows.push("");
+			rows.push(...block);
+			tail = entry.component;
+			trailingBlank = entry.state === "committed";
 		}
+		if (trailingBlank && !this.#batchesEndWithFoldedRow(tail)) rows.push("");
 		this.#recordTapeTail(tail, rows);
 		return rows;
 	}
@@ -1881,6 +1883,7 @@ export class TranscriptContainer extends Container {
 			entry =>
 				entry.state === "committed" ||
 				entry.split !== undefined ||
+				entry.partial !== undefined ||
 				(entry.mode === "appendOnly" && entry.emitted > 0),
 		);
 		this.#replayRequested = false;

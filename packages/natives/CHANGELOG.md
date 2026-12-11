@@ -14,6 +14,8 @@
 
 ### Fixed
 
+- Fixed long Mermaid flowchart edge labels expanding node borders into return paths and misplacing bundled-edge attachment points.
+- Fixed Mermaid sequence frames excluding scoped notes or their participants, overlapping nested borders, and moving notes across branch boundaries.
 - Fixed complete patch lines beginning with literal numbers being mistaken for copied line numbers, and rejected fuzzy deletions of different source content before writes.
 - Fixed unrelated TypeScript parser recovery nodes blocking healthy AST edits; preview and apply still reject newly introduced syntax damage.
 - Fixed Git diff summaries omitting SQL comment deletions or mistaking header-shaped hunk content for new files.

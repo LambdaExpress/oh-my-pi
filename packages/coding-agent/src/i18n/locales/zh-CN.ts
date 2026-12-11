@@ -1236,6 +1236,8 @@ export const zhCN: Record<string, string> = {
 	"Auto-redeemed a saved {provider} rate-limit reset for {label}{left}; {detail}.":
 		"已为 {label} 自动兑换保存的 {provider} 速率限制重置{left}；{detail}。",
 	"Auto-run capture at stop": "停止时自动运行捕获",
+	"Auto-select the recommended ask option after 60 seconds in goal mode (overrides ask.timeout)":
+		"在目标模式下等待 60 秒后自动选择推荐的提问选项（优先于 ask.timeout）",
 	"Auto-select the recommended ask option after this many seconds (0 disables)":
 		"经过指定秒数后自动选择推荐的 ask 选项（0 表示禁用）",
 	"Auto-shake": "自动 shake",
@@ -2798,6 +2800,7 @@ export const zhCN: Record<string, string> = {
 	"Glyph set for icons and symbols (Unicode, Nerd Font, or ASCII)":
 		"图标和符号的字形集（Unicode、Nerd Font 或 ASCII）",
 	Goal: "目标",
+	"Goal Ask Auto-select": "目标模式提问自动选择",
 	"Goal Continuation Modes": "目标延续模式",
 	"Goal Mode": "目标模式",
 	"Goal Status in Footer": "页脚中的目标状态",

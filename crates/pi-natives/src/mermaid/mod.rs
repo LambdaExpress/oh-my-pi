@@ -250,10 +250,12 @@ mod tests {
 	fn bundled_edges_stay_aligned_with_mixed_width_borders() {
 		let source = "graph TD\nA --> B[Order Service]\nA --> C\nB --> D[[Queue]]\nB --> E\nD --> E";
 		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
-		let art = render(source, &options).unwrap();
-		assert!(art.contains("Order Service") && art.contains("Queue"), "{art}");
-		assert!(!art.contains("│▼"), "arrowhead must align with its incoming line:\n{art}");
-		assert!(!art.contains("┬┬"), "shared exits must attach at the same border column:\n{art}");
+		for suffix in ["", "\nE -- requery the earliest pending records --> A"] {
+			let art = render(&format!("{source}{suffix}"), &options).unwrap();
+			assert!(art.contains("Order Service") && art.contains("Queue"), "{art}");
+			assert!(!art.contains("│▼"), "arrowhead must align with its incoming line:\n{art}");
+			assert!(!art.contains("┬┬"), "shared exits must attach at the same border column:\n{art}");
+		}
 	}
 
 	#[test]

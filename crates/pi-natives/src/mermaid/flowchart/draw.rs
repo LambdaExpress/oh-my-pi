@@ -13,7 +13,7 @@ use crate::mermaid::{
 	text::{LABEL_SPACE, display_width, split_lines},
 };
 
-/// Draw a node in the dimensions allocated to its grid cell.
+/// Draw a node between the centers of its outer grid cells.
 pub fn draw_node(graph: &AsciiGraph, node: NodeId) -> Canvas {
 	let Some(node) = graph.nodes.get(node) else {
 		return Canvas::new(1, 1);
@@ -22,12 +22,14 @@ pub fn draw_node(graph: &AsciiGraph, node: NodeId) -> Canvas {
 		return Canvas::new(1, 1);
 	};
 	let use_ascii = graph.config.use_ascii;
-	let width = (0..2)
-		.map(|i| graph.column_width.get(&(gc.x + i)).copied().unwrap_or(0))
-		.sum();
-	let height = (0..2)
-		.map(|i| graph.row_height.get(&(gc.y + i)).copied().unwrap_or(0))
-		.sum();
+	let [left, inner_width, right] =
+		[0, 1, 2].map(|i| graph.column_width.get(&(gc.x + i)).copied().unwrap_or(0));
+	let [top, inner_height, bottom] =
+		[0, 1, 2].map(|i| graph.row_height.get(&(gc.y + i)).copied().unwrap_or(0));
+	// Labels can widen a border column. Only its inward half belongs to the
+	// box; edge endpoints and node origins both sit at grid-cell centers.
+	let width = left - left.div_euclid(2) + inner_width + right.div_euclid(2);
+	let height = top - top.div_euclid(2) + inner_height + bottom.div_euclid(2);
 	let mut canvas = Canvas::new(width + 1, height + 1);
 
 	let shape_corners = corners(node.shape, use_ascii);
@@ -567,24 +569,17 @@ fn draw_text_on_line(canvas: &mut Layer, line: &[DrawingCoord], label: &str, upw
 fn node_attachment_point(graph: &AsciiGraph, node: NodeId, dir: Dir) -> Option<DrawingCoord> {
 	let node = graph.nodes.get(node)?;
 	let gc = node.grid_coord?;
-	let width: i32 = (0..2)
-		.map(|i| graph.column_width.get(&(gc.x + i)).copied().unwrap_or(0))
-		.sum();
-	let height: i32 = (0..2)
-		.map(|i| graph.row_height.get(&(gc.y + i)).copied().unwrap_or(0))
-		.sum();
+	let drawing = node.drawing.as_ref()?;
 	let dimensions = ShapeDimensions {
-		width:        width + 1,
-		height:       height + 1,
+		width:        drawing.width(),
+		height:       drawing.height(),
 		label_area:   LabelArea { x: 0, y: 0, width: 0, height: 0 },
 		grid_columns: [0, 0, 0],
 		grid_rows:    [0, 0, 0],
 	};
 	let mut point = shape_attachment_point(node.shape, dir, &dimensions, node.drawing_coord?);
-	// Edge paths run through grid cell centers; when the box is an even
-	// number of cells wide (2-wide border columns), its midpoint rounds away
-	// from the center of the middle column, so snap cardinal attachments to
-	// the column/row the path actually uses.
+	// Cardinal ports follow the middle grid cell even when unequal border
+	// columns move the box's visual midpoint away from that cell.
 	let middle = grid_to_drawing_coord(graph, GridCoord::new(gc.x + 1, gc.y + 1));
 	match dir {
 		Dir::Up | Dir::Down => point.x = middle.x,

@@ -107,21 +107,13 @@ impl BlockKind {
 	}
 }
 
-/// Divider inside an `alt`, `par`, or `critical` block.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BlockDivider {
-	pub index: usize,
-	pub label: String,
-}
-
-/// Structural frame spanning a range of messages.
+/// Structural frame and its enclosing block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-	pub kind:        BlockKind,
-	pub label:       String,
-	pub start_index: usize,
-	pub end_index:   usize,
-	pub dividers:    Vec<BlockDivider>,
+	pub kind:     BlockKind,
+	pub label:    String,
+	pub parent:   Option<usize>,
+	pub dividers: Vec<String>,
 }
 
 /// Placement of a note relative to its actor lifeline.
@@ -135,10 +127,19 @@ pub enum NotePosition {
 /// Note attached to one or more actors.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
-	pub actor_ids:   Vec<String>,
-	pub text:        String,
-	pub position:    NotePosition,
-	pub after_index: i32,
+	pub actor_ids: Vec<String>,
+	pub text:      String,
+	pub position:  NotePosition,
+}
+
+/// Source order, including structural boundaries that can occur between notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceEvent {
+	Message(usize),
+	Note(usize),
+	BlockStart(usize),
+	BlockDivider { block: usize, divider: usize },
+	BlockEnd(usize),
 }
 
 /// Parsed logical sequence diagram.
@@ -148,6 +149,7 @@ pub struct SequenceDiagram {
 	pub messages: Vec<Message>,
 	pub blocks:   Vec<Block>,
 	pub notes:    Vec<Note>,
+	pub events:   Vec<SequenceEvent>,
 }
 
 #[derive(Debug)]
@@ -157,6 +159,22 @@ struct NoteLayout {
 	width:  i32,
 	height: i32,
 	lines:  Vec<String>,
+}
+
+#[derive(Debug)]
+struct BlockLayout {
+	top:       i32,
+	bottom:    Option<i32>,
+	left:      i32,
+	right:     i32,
+	divider_y: Vec<i32>,
+}
+
+impl BlockLayout {
+	fn include(&mut self, left: i32, right: i32) {
+		self.left = self.left.min(left);
+		self.right = self.right.max(right);
+	}
 }
 
 /// Render a Mermaid sequence diagram using the configured terminal glyph set.
@@ -219,92 +237,164 @@ pub fn render(text: &str, config: &AsciiConfig, mode: ColorMode, theme: &Theme) 
 
 	let mut message_arrow_y = vec![0_i32; diagram.messages.len()];
 	let mut message_label_y = vec![0_i32; diagram.messages.len()];
-	let mut block_start_y = vec![None; diagram.blocks.len()];
-	let mut block_end_y = vec![None; diagram.blocks.len()];
-	let mut divider_y: Vec<Vec<Option<i32>>> = diagram
+	let mut block_layouts: Vec<BlockLayout> = diagram
 		.blocks
 		.iter()
-		.map(|block| vec![None; block.dividers.len()])
+		.map(|block| BlockLayout {
+			top:       0,
+			bottom:    None,
+			left:      i32::MAX,
+			right:     i32::MIN,
+			divider_y: vec![0; block.dividers.len()],
+		})
 		.collect();
 	let mut note_positions = Vec::<NoteLayout>::new();
+	let mut current_block: Option<usize> = None;
 	let mut current_y = actor_box_h;
 
-	for message_index in 0..diagram.messages.len() {
-		for (block_index, block) in diagram.blocks.iter().enumerate() {
-			if block.start_index == message_index {
+	for event in &diagram.events {
+		match *event {
+			SequenceEvent::BlockStart(index) => {
 				current_y += 2;
-				block_start_y[block_index] = Some(current_y - 1);
-			}
-		}
-		for (block_index, block) in diagram.blocks.iter().enumerate() {
-			for (divider_index, divider) in block.dividers.iter().enumerate() {
-				if divider.index == message_index {
-					current_y += 1;
-					divider_y[block_index][divider_index] = Some(current_y);
-					current_y += 1;
+				block_layouts[index].top = current_y - 1;
+				current_block = Some(index);
+			},
+			SequenceEvent::BlockDivider { block, divider } => {
+				current_y += 1;
+				block_layouts[block].divider_y[divider] = current_y;
+				current_y += 1;
+			},
+			SequenceEvent::BlockEnd(index) => {
+				current_y += 1;
+				block_layouts[index].bottom = Some(current_y);
+				current_y += 1;
+				current_block = diagram.blocks[index].parent;
+			},
+			SequenceEvent::Message(index) => {
+				current_y += 1;
+				let message = &diagram.messages[index];
+				let message_lines = line_count(&message.label) as i32;
+				if message.from == message.to {
+					message_label_y[index] = current_y + 1;
+					message_arrow_y[index] = current_y;
+					current_y += 2 + message_lines;
+				} else {
+					message_label_y[index] = current_y;
+					message_arrow_y[index] = current_y + message_lines;
+					current_y += message_lines + 1;
 				}
-			}
-		}
-
-		current_y += 1;
-		let message = &diagram.messages[message_index];
-		let message_lines = line_count(&message.label) as i32;
-		if message.from == message.to {
-			message_label_y[message_index] = current_y + 1;
-			message_arrow_y[message_index] = current_y;
-			current_y += 2 + message_lines;
-		} else {
-			message_label_y[message_index] = current_y;
-			message_arrow_y[message_index] = current_y + message_lines;
-			current_y += message_lines + 1;
-		}
-
-		for note in diagram
-			.notes
-			.iter()
-			.filter(|note| note.after_index == message_index as i32)
-		{
-			current_y += 1;
-			let lines: Vec<String> = split_lines(&note.text).map(str::to_owned).collect();
-			let note_width = lines
-				.iter()
-				.map(|line| display_width(line) as i32)
-				.max()
-				.unwrap_or(0)
-				+ 4;
-			let note_height = lines.len() as i32 + 2;
-			let actor = note
-				.actor_ids
-				.first()
-				.and_then(|id| actor_index(id))
-				.unwrap_or(0);
-			let mut x = match note.position {
-				NotePosition::Left => lifeline_x[actor] - note_width - 1,
-				NotePosition::Right => lifeline_x[actor] + 2,
-				NotePosition::Over => {
-					if let Some(other) = note.actor_ids.get(1).and_then(|id| actor_index(id)) {
-						(lifeline_x[actor] + lifeline_x[other]).div_euclid(2) - note_width.div_euclid(2)
+				if let Some(block) = current_block
+					&& let (Some(from), Some(to)) =
+						(actor_index(&message.from), actor_index(&message.to))
+				{
+					let from_x = lifeline_x[from];
+					let to_x = lifeline_x[to];
+					let label_width = max_line_width(&message.label) as i32;
+					let midpoint = (from_x + to_x).div_euclid(2);
+					let (label_left, label_right) = if from == to {
+						(from_x, from_x + 6 + label_width)
 					} else {
-						lifeline_x[actor] - note_width.div_euclid(2)
+						let left = midpoint - label_width.div_euclid(2);
+						(left, left + label_width - 1)
+					};
+					block_layouts[block]
+						.include(from_x.min(to_x).min(label_left), from_x.max(to_x).max(label_right));
+				}
+			},
+			SequenceEvent::Note(index) => {
+				current_y += 1;
+				let note = &diagram.notes[index];
+				let lines: Vec<String> = split_lines(&note.text).map(str::to_owned).collect();
+				let note_width = max_line_width(&note.text) as i32 + 4;
+				let note_height = lines.len() as i32 + 2;
+				let actor = note
+					.actor_ids
+					.first()
+					.and_then(|id| actor_index(id))
+					.unwrap_or(0);
+				let x = match note.position {
+					NotePosition::Left => lifeline_x[actor] - note_width - 1,
+					NotePosition::Right => lifeline_x[actor] + 2,
+					NotePosition::Over => {
+						if let Some(other) = note.actor_ids.get(1).and_then(|id| actor_index(id)) {
+							(lifeline_x[actor] + lifeline_x[other]).div_euclid(2)
+								- note_width.div_euclid(2)
+						} else {
+							lifeline_x[actor] - note_width.div_euclid(2)
+						}
+					},
+				}
+				.max(0);
+				if let Some(block) = current_block {
+					let layout = &mut block_layouts[block];
+					layout.include(x, x + note_width - 1);
+					for id in &note.actor_ids {
+						if let Some(actor) = actor_index(id) {
+							layout.include(lifeline_x[actor], lifeline_x[actor]);
+						}
 					}
-				},
-			};
-			x = x.max(0);
-			note_positions.push(NoteLayout {
-				x,
-				y: current_y,
-				width: note_width,
-				height: note_height,
-				lines,
-			});
-			current_y += note_height;
+				}
+				note_positions.push(NoteLayout {
+					x,
+					y: current_y,
+					width: note_width,
+					height: note_height,
+					lines,
+				});
+				current_y += note_height;
+			},
 		}
+	}
 
-		for (block_index, block) in diagram.blocks.iter().enumerate() {
-			if block.end_index == message_index {
-				current_y += 1;
-				block_end_y[block_index] = Some(current_y);
-				current_y += 1;
+	// Children are declared after their parents. Pad each completed child before
+	// including it in its parent so nested borders never share a column.
+	for index in (0..diagram.blocks.len()).rev() {
+		let block = &diagram.blocks[index];
+		let layout = &mut block_layouts[index];
+		if layout.bottom.is_none() {
+			continue;
+		}
+		if layout.left > layout.right {
+			layout.include(lifeline_x[0], *lifeline_x.last().unwrap());
+		}
+		layout.left -= 4;
+		layout.right += 4;
+		let header_width = block.kind.keyword().len() as i32
+			+ if block.label.is_empty() {
+				0
+			} else {
+				max_line_width(&block.label) as i32 + 3
+			};
+		let label_width = block
+			.dividers
+			.iter()
+			.map(|label| max_line_width(label) as i32 + 2)
+			.fold(header_width, i32::max);
+		layout.right = layout.right.max(layout.left + label_width + 2);
+		let (left, right) = (layout.left, layout.right);
+		if let Some(parent) = block.parent {
+			block_layouts[parent].include(left, right);
+		}
+	}
+
+	let shift_x = -block_layouts
+		.iter()
+		.filter(|layout| layout.bottom.is_some())
+		.map(|layout| layout.left)
+		.min()
+		.unwrap_or(0)
+		.min(0);
+	if shift_x > 0 {
+		for x in &mut lifeline_x {
+			*x += shift_x;
+		}
+		for note in &mut note_positions {
+			note.x += shift_x;
+		}
+		for layout in &mut block_layouts {
+			if layout.bottom.is_some() {
+				layout.left += shift_x;
+				layout.right += shift_x;
 			}
 		}
 	}
@@ -324,6 +414,11 @@ pub fn render(text: &str, config: &AsciiConfig, mode: ColorMode, theme: &Theme) 
 	}
 	for note in &note_positions {
 		total_width = total_width.max(note.x + note.width + 1);
+	}
+	for layout in &block_layouts {
+		if layout.bottom.is_some() {
+			total_width = total_width.max(layout.right + 1);
+		}
 	}
 
 	let mut canvas = Canvas::new(total_width + 1, total_height);
@@ -472,22 +567,11 @@ pub fn render(text: &str, config: &AsciiConfig, mode: ColorMode, theme: &Theme) 
 	}
 
 	for (block_index, block) in diagram.blocks.iter().enumerate() {
-		let (Some(top), Some(bottom)) = (block_start_y[block_index], block_end_y[block_index]) else {
+		let layout = &block_layouts[block_index];
+		let Some(bottom) = layout.bottom else {
 			continue;
 		};
-		let mut minimum = total_width;
-		let mut maximum = 0;
-		for message_index in block.start_index..=block.end_index {
-			let Some(message) = diagram.messages.get(message_index) else {
-				break;
-			};
-			let from = actor_index(&message.from).unwrap_or(0);
-			let to = actor_index(&message.to).unwrap_or(0);
-			minimum = minimum.min(lifeline_x[from.min(to)]);
-			maximum = maximum.max(lifeline_x[from.max(to)]);
-		}
-		let left = (minimum - 4).max(0);
-		let right = (maximum + 4).min(total_width - 1);
+		let (top, left, right) = (layout.top, layout.left, layout.right);
 		set_cell(&mut canvas, &mut roles, left, top, tl, CharRole::Border);
 		for x in left + 1..right {
 			set_cell(&mut canvas, &mut roles, x, top, h, CharRole::Border);
@@ -516,9 +600,7 @@ pub fn render(text: &str, config: &AsciiConfig, mode: ColorMode, theme: &Theme) 
 			set_cell(&mut canvas, &mut roles, right, y, v, CharRole::Border);
 		}
 		for (divider_index, divider) in block.dividers.iter().enumerate() {
-			let Some(y) = divider_y[block_index][divider_index] else {
-				continue;
-			};
+			let y = layout.divider_y[divider_index];
 			set_cell(&mut canvas, &mut roles, left, y, jl, CharRole::Junction);
 			for x in left + 1..right {
 				set_cell(
@@ -531,8 +613,8 @@ pub fn render(text: &str, config: &AsciiConfig, mode: ColorMode, theme: &Theme) 
 				);
 			}
 			set_cell(&mut canvas, &mut roles, right, y, jr, CharRole::Junction);
-			if !divider.label.is_empty() {
-				let cells = to_cells(&format!("[{}]", divider.label));
+			if !divider.is_empty() {
+				let cells = to_cells(&format!("[{divider}]"));
 				set_cells(
 					&mut canvas,
 					&mut roles,
@@ -652,6 +734,126 @@ fn draw_actor_box(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::mermaid::RenderOptions;
+
+	#[derive(Debug)]
+	struct Bounds {
+		left:   usize,
+		right:  usize,
+		top:    usize,
+		bottom: usize,
+	}
+
+	fn frame_bounds(art: &str, header: &str, use_ascii: bool) -> Bounds {
+		let lines: Vec<&str> = art.lines().collect();
+		let top = lines.iter().position(|line| line.contains(header)).unwrap();
+		let line = lines[top];
+		let left = display_width(&line[..line.find(header).unwrap()]) - 1;
+		let cells = to_cells(line);
+		let right = cells
+			.iter()
+			.rposition(|cell| *cell == if use_ascii { '+' } else { '┐' })
+			.unwrap();
+		assert_eq!(cells[left], Cell::from(if use_ascii { '+' } else { '┌' }), "{art}");
+		let bottom = (top + 1..lines.len())
+			.find(|&y| {
+				let cells = to_cells(lines[y]);
+				cells.get(left) == Some(&Cell::from(if use_ascii { '+' } else { '└' }))
+					&& cells.get(right) == Some(&Cell::from(if use_ascii { '+' } else { '┘' }))
+			})
+			.unwrap();
+		Bounds { left, right, top, bottom }
+	}
+
+	fn note_bounds(art: &str, text: &str) -> Bounds {
+		let (top, line) = art
+			.lines()
+			.enumerate()
+			.find(|(_, line)| line.contains(text))
+			.unwrap();
+		let left = display_width(&line[..line.find(text).unwrap()]) - 2;
+		Bounds { left, right: left + display_width(text) + 3, top: top - 1, bottom: top + 1 }
+	}
+
+	fn assert_encloses(outer: &Bounds, inner: &Bounds, art: &str) {
+		assert!(
+			outer.left < inner.left
+				&& outer.right > inner.right
+				&& outer.top < inner.top
+				&& outer.bottom > inner.bottom,
+			"{outer:?} must enclose {inner:?}:\n{art}",
+		);
+	}
+
+	#[test]
+	fn frames_enclose_notes_and_nested_borders() {
+		let source = "sequenceDiagram\nparticipant A as 收点\nparticipant B as 待办\nparticipant C \
+		              as 执行\nparticipant D as 业务\nalt missing\nA->>B: save\nopt late\nA->>B: \
+		              history\nNote over C,D: 不回退、不重放101对应的业务\nend\nelse ready\nC->>D: \
+		              continue evaluating ordered business after the gap\nend";
+		for use_ascii in [false, true] {
+			let options = RenderOptions {
+				use_ascii,
+				color_mode: Some(ColorMode::None),
+				..RenderOptions::default()
+			};
+			let art = crate::mermaid::render(source, &options).unwrap();
+			let outer = frame_bounds(&art, "alt [missing]", use_ascii);
+			let inner = frame_bounds(&art, "opt [late]", use_ascii);
+			let note = note_bounds(&art, "不回退、不重放101对应的业务");
+			assert_encloses(&outer, &inner, &art);
+			assert_encloses(&inner, &note, &art);
+			let actor_row = art.lines().nth(1).unwrap();
+			for label in ["执行", "业务"] {
+				let column = display_width(&actor_row[..actor_row.find(label).unwrap()])
+					+ display_width(label) / 2;
+				assert!(inner.left < column && column < inner.right, "{art}");
+			}
+		}
+	}
+
+	#[test]
+	fn notes_keep_their_scope_before_messages_and_across_dividers_and_ends() {
+		let source = "sequenceDiagram\nparticipant A\nparticipant B\nNote over A: before\nalt \
+		              first\nNote over A: first-note\nelse second\nNote over B: \
+		              second-note\nend\nopt next\nA->>B: work\nend\nNote over B: after";
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = crate::mermaid::render(source, &options).unwrap();
+		let first = frame_bounds(&art, "alt [first]", false);
+		let next = frame_bounds(&art, "opt [next]", false);
+		let before = note_bounds(&art, "before");
+		let first_note = note_bounds(&art, "first-note");
+		let second_note = note_bounds(&art, "second-note");
+		let after = note_bounds(&art, "after");
+		let divider_y = art
+			.lines()
+			.position(|line| line.contains("[second]"))
+			.unwrap();
+		assert!(before.bottom < first.top, "{art}");
+		assert_encloses(&first, &first_note, &art);
+		assert!(first_note.bottom < divider_y && divider_y < second_note.top, "{art}");
+		assert_encloses(&first, &second_note, &art);
+		assert!(first.bottom < next.top && next.bottom < after.top, "{art}");
+	}
+
+	#[test]
+	fn frames_preserve_long_labels_and_enclose_self_messages() {
+		let source = "sequenceDiagram\nparticipant A\nalt long condition label\nA->>A: process the \
+		              delayed message\nelse long alternative condition label\nA->>A: skip\nend";
+		let options = RenderOptions { color_mode: Some(ColorMode::None), ..RenderOptions::default() };
+		let art = crate::mermaid::render(source, &options).unwrap();
+		let frame = frame_bounds(&art, "alt [long condition label]", false);
+		let (row, line) = art
+			.lines()
+			.enumerate()
+			.find(|(_, line)| line.contains("process the delayed message"))
+			.unwrap();
+		let label_right = display_width(&line[..line.find("process").unwrap()])
+			+ display_width("process the delayed message")
+			- 1;
+		assert!(frame.top < row && row < frame.bottom && label_right < frame.right, "{art}");
+		assert!(art.contains("[long alternative condition label]"), "{art}");
+	}
 
 	#[test]
 	fn parses_declarations_messages_and_notes() {

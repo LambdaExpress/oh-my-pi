@@ -4,7 +4,7 @@ import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
 import { t } from "../../i18n";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID, type AgentRef, type RegistryEvent } from "../../registry/agent-registry";
-import type { AgentSession } from "../../session/agent-session";
+import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import { setRunStatus } from "../../utils/run-status";
 import type { InteractiveModeContext } from "../types";
 
@@ -187,6 +187,7 @@ export class SessionFocusController {
 			this.ctx.unsubscribe?.();
 			this.ctx.clearTransientSessionUi();
 			this.ctx.eventController.resetTranscriptAnchors();
+			let eventDispatch = Promise.resolve();
 			// Orphan-delta guard: when attaching mid-turn the message_start for the
 			// in-flight assistant message predates the attach. message_update carries
 			// the full accumulating message, so synthesize the missing start before
@@ -207,7 +208,7 @@ export class SessionFocusController {
 				});
 				if (generation === this.#attachGeneration) this.ctx.eventController.restorePendingToolResults();
 			};
-			this.ctx.unsubscribe = target.subscribe(async event => {
+			const dispatchEvent = async (event: AgentSessionEvent): Promise<void> => {
 				if (generation !== this.#attachGeneration) return;
 				if (event.type === "message_start" && event.message.role === "assistant") {
 					assistantStreamSynced = true;
@@ -224,7 +225,17 @@ export class SessionFocusController {
 					if (generation !== this.#attachGeneration) return;
 				}
 				if (event.type === "message_end" && event.message.role === "assistant") assistantStreamSynced = false;
-				await this.ctx.eventController.handleEvent(event);
+				await this.ctx.eventController.dispatchSessionEvent(event);
+			};
+			this.ctx.unsubscribe = target.subscribe(event => {
+				// Session listeners are fire-and-forget. Keep orphan restoration and
+				// its event together before admitting the next event to the shared
+				// coalescing/dispatch pipeline.
+				eventDispatch = eventDispatch.then(
+					() => dispatchEvent(event),
+					() => dispatchEvent(event),
+				);
+				return eventDispatch;
 			});
 			// Events emitted while another session was focused had no TUI listener,
 			// but their message_end handlers still persist authoritative transcript

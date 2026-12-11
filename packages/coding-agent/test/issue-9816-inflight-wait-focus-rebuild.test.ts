@@ -340,7 +340,7 @@ function createFixture(main = makeSession([danglingWait], true)) {
 		ctx.chatContainer.disposeChildren();
 		ctx.statusContainer.disposeChildren();
 	});
-	return { ctx, focus, main };
+	return { ctx, focus, main, worker };
 }
 
 beforeEach(async () => {
@@ -447,6 +447,90 @@ describe("#10447 persisted background task board across a focus rebuild", () => 
 		await fixture.ctx.renderInitialMessages();
 
 		expect(fixture.ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+});
+
+describe("assistant replies after a focus round-trip", () => {
+	it("keeps both replies when the next message arrives while the previous one resolves links", async () => {
+		const main = makeSession([], true);
+		const { ctx, focus } = createFixture(main);
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		const resolvingLinks = Promise.withResolvers<void>();
+		const releaseLinks = Promise.withResolvers<ReadonlyMap<string, string>>();
+		ctx.resolveAssistantMessageLinkHrefs = () => {
+			resolvingLinks.resolve();
+			return releaseLinks.promise;
+		};
+		const first: AssistantMessage = {
+			...danglingWait,
+			content: [{ type: "text", text: "[FIRST_REPLY](https://example.com/first)" }],
+			stopReason: "stop",
+			timestamp: 10,
+		};
+		const second: AssistantMessage = {
+			...first,
+			content: [{ type: "text", text: "SECOND_REPLY" }],
+			timestamp: 11,
+		};
+		await main.emit({ type: "message_start", message: first });
+		const firstEnd = main.emit({ type: "message_end", message: first }).catch((error: unknown) => error);
+		await resolvingLinks.promise;
+		const secondStart = main.emit({ type: "message_start", message: { ...second, content: [] } });
+		const secondUpdate = main.emit({
+			type: "message_update",
+			message: second,
+			assistantMessageEvent: { type: "start", partial: second },
+		});
+		const secondEnd = main.emit({ type: "message_end", message: second });
+		releaseLinks.resolve(new Map());
+		const results = await Promise.all([firstEnd, secondStart, secondUpdate, secondEnd]);
+
+		const rendered = Bun.stripANSI(ctx.chatContainer.render(120).join("\n"));
+		expect(rendered).toContain("FIRST_REPLY");
+		expect(rendered).toContain("SECOND_REPLY");
+		expect(results).toEqual([undefined, undefined, undefined, undefined]);
+		expect(ctx.streamingComponent).toBeUndefined();
+
+		main.session.sessionManager.appendMessage(first);
+		main.session.sessionManager.appendMessage(second);
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		const replayed = Bun.stripANSI(ctx.chatContainer.render(120).join("\n"));
+		expect(replayed.match(/FIRST_REPLY/g)).toHaveLength(1);
+		expect(replayed.match(/SECOND_REPLY/g)).toHaveLength(1);
+	});
+
+	it("keeps the worker reply intact when an old main reply finishes after switching views", async () => {
+		settings.set("display.smoothStreaming", false);
+		const main = makeSession([], true);
+		const { ctx, focus, worker } = createFixture(main);
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		const resolvingLinks = Promise.withResolvers<void>();
+		const releaseLinks = Promise.withResolvers<ReadonlyMap<string, string>>();
+		ctx.resolveAssistantMessageLinkHrefs = () => {
+			resolvingLinks.resolve();
+			return releaseLinks.promise;
+		};
+		const first: AssistantMessage = {
+			...danglingWait,
+			content: [{ type: "text", text: "[MAIN_REPLY](https://example.com/main)" }],
+			stopReason: "stop",
+			timestamp: 20,
+		};
+		worker.setLiveAssistant({ ...first, content: [{ type: "text", text: "WORKER_LIVE_REPLY" }], timestamp: 21 }, []);
+		await main.emit({ type: "message_start", message: first });
+		const ending = main.emit({ type: "message_end", message: first }).catch((error: unknown) => error);
+		await resolvingLinks.promise;
+		await focus.focusAgent("Worker");
+		releaseLinks.resolve(new Map());
+		const endResult = await ending;
+
+		const rendered = Bun.stripANSI(ctx.chatContainer.render(120).join("\n"));
+		expect(rendered).toContain("WORKER_LIVE_REPLY");
+		expect(rendered).not.toContain("MAIN_REPLY");
+		expect(endResult).toBeUndefined();
 	});
 });
 

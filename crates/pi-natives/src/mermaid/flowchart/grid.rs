@@ -392,7 +392,7 @@ mod tests {
 	use super::*;
 	use crate::mermaid::{
 		canvas::{Canvas, RoleCanvas},
-		flowchart::{AsciiConfig, AsciiNode, AsciiSubgraph, NodeShape},
+		flowchart::{AsciiConfig, AsciiNode, AsciiSubgraph, NodeShape, converter, parser},
 	};
 
 	fn node(index: NodeId) -> AsciiNode {
@@ -439,6 +439,69 @@ mod tests {
 		graph.offset_x = 1;
 		graph.offset_y = 2;
 		assert_eq!(grid_to_drawing_coord(&graph, GridCoord::new(2, 1)), DrawingCoord::new(10, 7));
+	}
+
+	#[test]
+	fn long_return_labels_keep_paths_outside_unrelated_node_frames() {
+		let source = "flowchart TD\nSTART[\"服务程序启动后台 Job\"] --> READ[\"从 SQL Server \
+		              待处理表中<br/>按入库序号取最早的 10 个点\"]\nREAD --> \
+		              CHECK{\"是否取到数据？\"}\nCHECK -- \"否\" --> IDLE[\"等待后重新查询\"]\nIDLE \
+		              --> READ\nCHECK -- \"是\" --> PICK[\"按司机分组<br/>每名司机只选最早的 1 \
+		              个点\"]\nPICK --> \
+		              RUN[\"执行围栏和任务业务<br/>不同司机并行处理<br/>只有一名司机时只处理一个点\"\
+		              ]\nRUN --> WAIT[\"等待本轮选中的点全部处理结束\"]\nWAIT --> \
+		              DELETE[\"从待处理表删除成功点<br/>失败点及未选中的点继续保留\"]\nDELETE -- \
+		              \"重新查询最早的 10 个点\" --> READ";
+		let parsed = parser::parse_flowchart(source).unwrap();
+		for direction in [LayoutDirection::TD, LayoutDirection::LR] {
+			for use_ascii in [false, true] {
+				let mut graph = converter::convert(&parsed, AsciiConfig {
+					use_ascii,
+					padding_x: 5,
+					padding_y: 5,
+					box_border_padding: 1,
+					direction,
+				});
+				create_mapping(&mut graph);
+				let edge = graph
+					.edges
+					.iter()
+					.find(|edge| {
+						graph.nodes[edge.from].name == "DELETE" && graph.nodes[edge.to].name == "READ"
+					})
+					.unwrap();
+				for points in edge.path.windows(2) {
+					let from = grid_to_drawing_coord(&graph, points[0]);
+					let to = grid_to_drawing_coord(&graph, points[1]);
+					for node in &graph.nodes {
+						if node.index == edge.from || node.index == edge.to {
+							continue;
+						}
+						let origin = node.drawing_coord.unwrap();
+						let drawing = node.drawing.as_ref().unwrap();
+						let right = origin.x + drawing.width() - 1;
+						let bottom = origin.y + drawing.height() - 1;
+						let intersects = if from.x == to.x {
+							origin.x <= from.x
+								&& from.x <= right
+								&& from.y.min(to.y) <= bottom
+								&& from.y.max(to.y) >= origin.y
+						} else {
+							origin.y <= from.y
+								&& from.y <= bottom
+								&& from.x.min(to.x) <= right
+								&& from.x.max(to.x) >= origin.x
+						};
+						assert!(
+							!intersects,
+							"{direction:?} return path {from:?}..{to:?} crosses {} at \
+							 {origin:?}..({right}, {bottom})",
+							node.name,
+						);
+					}
+				}
+			}
+		}
 	}
 
 	#[test]
