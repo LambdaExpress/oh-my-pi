@@ -1,14 +1,8 @@
-import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import type { Component } from "@oh-my-pi/pi-tui";
-import { Ellipsis, Text, truncateToWidth } from "@oh-my-pi/pi-tui";
-import { prompt, sanitizeText } from "@oh-my-pi/pi-utils";
-import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import { t } from "../i18n";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
-import type { ToolActivityContext, ToolActivitySummary } from "@oh-my-pi/pi-tui/tools/renderer";
+import { prompt } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
+import { splitUrlScheme } from "../internal-urls/url-scheme";
 import sshTransferDescriptionBase from "../prompts/tools/ssh-transfer.md" with { type: "text" };
 import type { SSHConnectionTarget } from "../ssh/connection-manager";
 import {
@@ -19,22 +13,18 @@ import {
 	type SshFileTransferPlan,
 	type SshFileTransferProgress,
 } from "../ssh/file-transfer";
-import { CachedOutputBlock, markFramedBlockComponent } from "@oh-my-pi/pi-tui/render/output-block";
-import { renderStatusLine } from "@oh-my-pi/pi-tui/render/status-line";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
-import { expandPath, isInternalUrlPath, resolveToCwd } from "./path-utils";
+import { expandPath, isFilesystemSourcePath, isInternalUrlPath, resolveToCwd } from "./path-utils";
 import { enforcePlanModeWrite } from "./plan-mode-guard";
-import { replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
 import {
 	formatSshTransferSummary,
-	isSshTransferToolDetails,
 	type SshTransferOperation,
 	type SshTransferStatus,
 	type SshTransferToolDetails,
-} from "@oh-my-pi/pi-tui/tools/ssh-transfer-summary";
+} from "./ssh-transfer-summary";
 import { formatSshHostsDescription, getOpenSshConfigFingerprint, loadSshHosts } from "./ssh-hosts";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 const sshTransferSchema = type({
 	op: type("'upload' | 'download'").describe("transfer operation"),
@@ -46,10 +36,6 @@ const sshTransferSchema = type({
 });
 
 type SshTransferParams = typeof sshTransferSchema.infer;
-
-function sanitizeTransferField(value: string): string {
-	return replaceTabs(sanitizeText(value)).replaceAll("\r", "\\r").replaceAll("\n", "\\n");
-}
 
 function transferPercent(transferredBytes: number, totalBytes: number, status: SshTransferStatus): number {
 	if (totalBytes === 0) return status === "completed" ? 100 : 0;
@@ -138,7 +124,6 @@ export class SshTransferTool implements AgentTool<typeof sshTransferSchema, SshT
 	readonly parameters = sshTransferSchema;
 	readonly formatApprovalDetails = approvalDetails;
 	readonly #allowedHosts: Set<string>;
-	readonly #asyncEnabled: boolean;
 	readonly #lastSnapshots = new Map<string, SshTransferToolDetails>();
 	readonly #baseDescription: string;
 	#openSshConfigFingerprint: string | undefined;
@@ -160,7 +145,6 @@ export class SshTransferTool implements AgentTool<typeof sshTransferSchema, SshT
 		this.#baseDescription = prompt.render(sshTransferDescriptionBase);
 		this.#openSshConfigFingerprint = openSshConfigFingerprint;
 		this.#allowedHosts = new Set(hostNames);
-		this.#asyncEnabled = session.settings.get("async.enabled");
 	}
 
 	async #refreshHostsIfChanged(): Promise<void> {
@@ -241,9 +225,14 @@ export class SshTransferTool implements AgentTool<typeof sshTransferSchema, SshT
 			throw new ToolError("SSH transfer remote_path accepts filesystem paths, not internal URLs.");
 		}
 		let localPath: string;
-		if (isInternalUrlPath(localInput)) {
-			const router = InternalUrlRouter.instance();
-			const localUrl = router.peelWriteSelector(expandPath(localInput), "ssh_transfer");
+		const router = InternalUrlRouter.instance();
+		const normalizedLocal = router.normalize(expandPath(localInput));
+		// Unregistered URI schemes must not fall through to filesystem writes or SSH preflight.
+		if (
+			router.canHandle(normalizedLocal) ||
+			(splitUrlScheme(normalizedLocal) !== undefined && !isFilesystemSourcePath(normalizedLocal))
+		) {
+			const localUrl = router.peelWriteSelector(normalizedLocal, "ssh_transfer");
 			const target = router.writeTarget(localUrl);
 			if (target?.spec.backing !== "file") {
 				throw new ToolError("SSH transfer local_path must name a local file-backed URL or filesystem path.");
@@ -290,9 +279,6 @@ export class SshTransferTool implements AgentTool<typeof sshTransferSchema, SshT
 		}
 
 		if (asyncRequested) {
-			if (!this.#asyncEnabled) {
-				throw new ToolError("Async SSH transfer is disabled. Enable async.enabled to use async mode.");
-			}
 			const manager = this.session.asyncJobManager;
 			if (!manager) throw new ToolError("Async job manager unavailable for this session.");
 			const jobId = manager.register(
@@ -363,7 +349,7 @@ export class SshTransferTool implements AgentTool<typeof sshTransferSchema, SshT
 				content: [
 					{
 						type: "text",
-						text: `${formatSshTransferSummary(details)}\nResult will be delivered automatically. Use job to inspect or cancel it.`,
+						text: `${formatSshTransferSummary(details)}\nResult will be delivered automatically. Read proc://${jobId} to inspect it; write proc://${jobId}/kill to cancel it.`,
 					},
 				],
 				details,
@@ -401,120 +387,6 @@ export class SshTransferTool implements AgentTool<typeof sshTransferSchema, SshT
 		}
 	}
 }
-
-interface SshTransferRenderArgs {
-	op?: SshTransferOperation;
-	host?: string;
-	local_path?: string;
-	remote_path?: string;
-}
-
-export const sshTransferToolRenderer = {
-	inline: false,
-
-	activitySummary(args: SshTransferRenderArgs, context: ToolActivityContext): ToolActivitySummary {
-		const details = context.result?.details;
-		if (isSshTransferToolDetails(details)) {
-			return {
-				label: t("SSH Transfer"),
-				detail: context.theme.fg("muted", formatSshTransferSummary(details, { compact: true })),
-			};
-		}
-		const operation = args?.op === "download" ? "Download" : args?.op === "upload" ? "Upload" : "Transfer";
-		const host = typeof args?.host === "string" ? sanitizeTransferField(args.host) : "";
-		const source = args?.op === "download" ? args.remote_path : args?.local_path;
-		const filename = typeof source === "string" ? sanitizeTransferField(path.win32.basename(source)) : "";
-		return {
-			label: t("SSH Transfer"),
-			detail: context.theme.fg("muted", `${host ? `${host} ` : ""}${t(operation)}${filename ? ` ${filename}` : ""}`),
-		};
-	},
-
-	renderCall(args: SshTransferRenderArgs, _options: RenderResultOptions, uiTheme: Theme): Component {
-		const operation = args.op === "download" ? "Download" : args.op === "upload" ? "Upload" : "Transfer";
-		const host = sanitizeTransferField(args.host ?? "…");
-		const text = renderStatusLine(
-			{ icon: "pending", title: t("SSH Transfer"), description: `${t(operation)} [${host}]` },
-			uiTheme,
-		);
-		return new Text(text, 0, 0);
-	},
-
-	renderResult(
-		result: {
-			content: Array<{ type: string; text?: string }>;
-			details?: SshTransferToolDetails;
-			isError?: boolean;
-		},
-		options: RenderResultOptions,
-		uiTheme: Theme,
-		args?: SshTransferRenderArgs,
-	): Component {
-		const outputBlock = new CachedOutputBlock();
-		return markFramedBlockComponent({
-			render(width: number): readonly string[] {
-				const details = result.details;
-				const partial = options.isPartial === true || details?.status === "running";
-				const failed = result.isError === true || details?.status === "failed" || details?.status === "cancelled";
-				const operation =
-					details?.operation === "download" || args?.op === "download"
-						? "Download"
-						: details?.operation === "upload" || args?.op === "upload"
-							? "Upload"
-							: "Transfer";
-				const host = sanitizeTransferField(details?.host ?? args?.host ?? "…");
-				const header = renderStatusLine(
-					partial
-						? { icon: "pending", title: t("SSH Transfer"), description: `${t(operation)} [${host}]` }
-						: failed
-							? { icon: "error", title: t("SSH Transfer"), description: `${t(operation)} [${host}]` }
-							: {
-									iconOverride: uiTheme.styledSymbol("tool.ssh", "accent"),
-									title: t("SSH Transfer"),
-									description: `${t(operation)} [${host}]`,
-								},
-					uiTheme,
-				);
-				let plainText: string;
-				if (details) {
-					plainText = formatSshTransferSummary(details, { width: Math.max(1, width - 4) });
-				} else {
-					const localPath = sanitizeTransferField(args?.local_path ?? "");
-					const remotePath = sanitizeTransferField(args?.remote_path ?? "");
-					const pathSummary =
-						localPath || remotePath
-							? operation === "Download"
-								? `[${host}]:${remotePath || "…"} → ${localPath || "…"}`
-								: `${localPath || "…"} → [${host}]:${remotePath || "…"}`
-							: "";
-					const output = sanitizeText(result.content.find(item => item.type === "text")?.text ?? "");
-					plainText = [pathSummary, output].filter(Boolean).join("\n");
-				}
-				const lines = plainText
-					.split("\n")
-					.map(line =>
-						uiTheme.fg(failed ? "error" : "toolOutput", truncateToWidth(line, width, Ellipsis.Unicode)),
-					);
-				return outputBlock.render(
-					{
-						header,
-						state: partial ? "pending" : failed ? "error" : "success",
-						sections: [{ lines }],
-						width,
-					},
-					uiTheme,
-				);
-			},
-			invalidate(): void {
-				outputBlock.invalidate();
-			},
-		});
-	},
-
-	mergeCallAndResult: true,
-	forceFirstResultViewportRepaint: true,
-	forceResultViewportRepaintOnSettle: true,
-};
 
 export async function loadSshTransferTool(session: ToolSession): Promise<SshTransferTool | null> {
 	const { hostNames, hostsByName, openSshConfigFingerprint } = await loadSshHosts(session);

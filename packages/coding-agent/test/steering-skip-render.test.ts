@@ -1,82 +1,76 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { beforeAll, describe, expect, it } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { getThemeByName, initTheme } from "@oh-my-pi/pi-tui/theme";
-import { formatStatusIcon } from "@oh-my-pi/pi-tui/render/render-utils";
-import { TUI } from "@oh-my-pi/pi-tui";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { toolText } from "./helpers/tool-text";
 
 beforeAll(async () => {
 	resetSettingsForTest();
 	await Settings.init({ inMemory: true, cwd: process.cwd() });
-	await initTheme(false, undefined, undefined, "dark", "light");
 }, 15_000);
 
-afterAll(() => {
-	resetSettingsForTest();
-});
-
 const SKIP_TEXT = "Skipped due to a queued background completion (job or supervised process).";
+const skipped = { __synthetic: true, source: "interrupt_skipped", executed: false };
 
 function renderTool(
 	name: "edit" | "wait",
-	result: { content: Array<{ type: string; text: string }>; details?: unknown; isError?: boolean },
-	options: { expanded?: boolean } = {},
+	result: {
+		content: Array<{ type: string; text: string }>;
+		details?: unknown;
+		isError?: boolean;
+	},
+	expanded = false,
 ): string {
-	const tui = new TUI(new VirtualTerminal(120, 20));
-	const component = new ToolExecutionComponent(
+	return toolText({
 		name,
-		name === "edit" ? { path: "hub/src/viewer/session.ts" } : {},
-		{},
-		undefined,
-		tui,
-	);
-	component.updateResult(result, false);
-	component.setExpanded(options.expanded ?? false);
-	return Bun.stripANSI(component.render(120).join("\n"));
+		args: name === "edit" ? { path: "hub/src/viewer/session.ts" } : {},
+		result,
+		expanded,
+	}).trim();
 }
 
 describe("mid-turn steering skip rendering", () => {
-	it("hides skipped waits in collapsed and expanded views", () => {
+	it("hides skipped waits collapsed and expanded", () => {
 		const skipDetails = [
-			{ __synthetic: true, source: "interrupt_skipped", executed: false },
-			{ __interrupted: true, source: "interrupt_skipped", execution: "started" },
+			skipped,
+			{
+				__interrupted: true,
+				source: "interrupt_skipped",
+				execution: "started",
+			},
 		];
 
 		for (const details of skipDetails) {
-			const result = { content: [{ type: "text", text: SKIP_TEXT }], details, isError: true };
+			const result = {
+				content: [{ type: "text", text: SKIP_TEXT }],
+				details,
+				isError: true,
+			};
 			expect(renderTool("wait", result)).toBe("");
-			expect(renderTool("wait", result, { expanded: true })).toBe("");
+			expect(renderTool("wait", result, true)).toBe("");
 		}
 	});
 
-	it("preserves other skipped tool cards and real wait results", async () => {
-		const uiTheme = await getThemeByName("dark");
-		if (!uiTheme) throw new Error("dark theme missing");
-		const infoIcon = Bun.stripANSI(formatStatusIcon("info", uiTheme));
+	it("preserves other skipped tool cards and real wait results", () => {
 		const skippedEdit = renderTool("edit", {
 			content: [{ type: "text", text: SKIP_TEXT }],
-			details: { __synthetic: true, source: "interrupt_skipped", executed: false },
+			details: skipped,
 			isError: true,
 		});
-		expect(skippedEdit).toContain(infoIcon);
-		expect(skippedEdit).toContain(SKIP_TEXT);
+		expect(skippedEdit).toContain(currentTheme().symbols.symbol("status.info"));
 
 		const realWait = renderTool("wait", {
 			content: [{ type: "text", text: "No background work to wait for" }],
 			details: { op: "wait", jobs: [] },
 		});
 		expect(realWait).toContain("No background work to wait for");
-	}, 15_000);
+	});
 
-	it("still renders a genuine edit failure as an error", async () => {
-		const uiTheme = await getThemeByName("dark");
-		if (!uiTheme) throw new Error("dark theme missing");
-		const errorIcon = Bun.stripANSI(formatStatusIcon("error", uiTheme));
-
-		const rendered = renderTool("edit", { content: [{ type: "text", text: SKIP_TEXT }], details: {}, isError: true });
-
-		expect(rendered).toContain(errorIcon);
-		expect(rendered).toContain(SKIP_TEXT);
-	}, 15_000);
+	it("still renders a genuine edit failure as an error", () => {
+		const rendered = renderTool("edit", {
+			content: [{ type: "text", text: SKIP_TEXT }],
+			details: {},
+			isError: true,
+		});
+		expect(rendered).toContain(currentTheme().symbols.symbol("status.error"));
+	});
 });

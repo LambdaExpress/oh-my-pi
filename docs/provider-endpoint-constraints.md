@@ -100,6 +100,41 @@ policy:
 Codex intentionally does not forward caller max-token caps because the backend
 rejects them.
 
+Native Codex lanes do not admit `response.steer`: their KDL policy sets
+`supportsSteering: false`, so mid-response user input waits for the next request.
+This does not disable WebSocket streaming or tool-result chaining. A custom
+endpoint may opt in only when it accepts that protocol message. Discovery and
+inference share the effective Codex client version (pinned floor `0.172.0`),
+because the backend gates both model visibility and routing on that identity.
+
+### Provider-native compaction
+
+Compaction support is an API-and-route decision, not a universal official-only
+rule or a capability inherited from a cloned provider/model id.
+
+- OpenAI-shaped compaction requires an effective API of `openai-responses`,
+  `azure-openai-responses`, or `openai-codex-responses`. Default eligibility
+  matches real OpenAI/Codex/Azure provider endpoints and actual Bedrock OpenAI
+  URLs; default endpoint overrides must match the supported route too.
+- Other/custom routes require `remoteCompaction.enabled: true` **and** a
+  supplied HTTP(S) protocol endpoint or configured base URL. An API override
+  without a URL must not infer another provider's official endpoint.
+- V2 requires an explicit `v2StreamingEnabled: true`, except on actual Bedrock
+  OpenAI routes; `false` always vetoes it. The `openai-codex` subscription
+  provider needs an explicit V1 endpoint to use `/responses/compact`.
+- Anthropic on-demand compaction checks native model metadata and the effective
+  supporting/declared endpoint. A custom API can declare
+  `{ api: "anthropic-messages", enabled: true }` under `remoteCompaction`, then
+  its own stream handles request shaping/authentication and the delegated
+  native provider still applies its policy. Bedrock Converse uses a Runtime
+  side request; non-AWS gateways need explicit enablement.
+- Local-only (`forceLocal`) compaction bypasses native methods. Generic
+  `compaction.remoteEndpoint` summarizers are a separate protocol.
+
+The OpenAI V1/V2 paths share `supportsOpenAiRemoteCompactionRoute` in
+`packages/agent/src/compaction/compaction-v2-streaming.ts`; native Anthropic
+support is resolved by `packages/ai/src/providers/anthropic-compaction.ts`.
+
 ### Anthropic/OpenAI dual-surface providers
 
 Kimi Code and Synthetic can be called as OpenAI-compatible or
@@ -312,6 +347,16 @@ Codex compaction bypasses this policy.
 - Some variants require replay on every assistant turn, not only tool-call turns.
 - Synthetic `"."` placeholders are acceptable for Kimi/OpenRouter-style compat,
   but not DeepSeek V4 exact replay.
+
+### Image input on the wire
+
+Advertised image input and wire admission are separate. Chat Completions sends
+images only when the model declares `image` and resolved KDL/user compat does
+not set `stripImageInput`. `sendsImageInputOnWire` applies that same predicate
+to capability displays and OpenRouter's Chat Completions fallback; `pi-native`
+forwards the original context to the gateway instead. Keep ordinary text-only
+DeepSeek protection while declaring reviewed vision/OCR and Flash exceptions
+in KDL. A strip opt-out alone does not add image input to a text-only row.
 
 ### Reasoning plus tool choice
 

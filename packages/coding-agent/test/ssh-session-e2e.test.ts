@@ -11,6 +11,7 @@ import { addSSHHost } from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
 import {
 	HOST_PROBE_MARKER,
 	invalidateSshTarget,
+	type SSHConnectionTarget,
 	TRANSFER_PROBE_MARKER,
 } from "@oh-my-pi/pi-coding-agent/ssh/connection-manager";
 import { loadEffectiveSshHosts } from "@oh-my-pi/pi-coding-agent/ssh/host-registry";
@@ -36,6 +37,7 @@ describe("session SSH fake-binary smoke", () => {
 		const originalPasswordLog = process.env.OMP_TEST_SSH_PASSWORD_LOG;
 		const sessionHostname = `session-${crypto.randomUUID()}.example`;
 		let manager: SessionManager | undefined;
+		let lastTarget: SSHConnectionTarget | undefined;
 		try {
 			await fs.mkdir(binDir, { recursive: true });
 			await Bun.write(
@@ -47,12 +49,18 @@ describe("session SSH fake-binary smoke", () => {
 					"const args = process.argv.slice(2);",
 					"fs.appendFileSync(argvLog, JSON.stringify(args) + '\\n');",
 					"if (Bun.env.OMP_SSH_PASSWORD) fs.appendFileSync(passwordLog, Bun.env.OMP_SSH_PASSWORD + '\\n');",
-					"const command = args.join(' ');",
-					`process.stdout.write('${HOST_PROBE_MARKER}linux-gnu|/bin/bash|5.2\\n');`,
-					`process.stdout.write('${TRANSFER_PROBE_MARKER}Linux\\n');`,
-					`if (command.includes(${JSON.stringify(sessionHostname)})) process.stdout.write('remote-file-through-session-alias\\n');`,
-					"else if (command.includes('persistent.example')) process.stdout.write('remote-file-through-persistent-fallback\\n');",
-					"else process.stdout.write('unexpected-fake-ssh-command\\n');",
+					"const command = args.at(-1) ?? '';",
+					`if (command.includes(${JSON.stringify(HOST_PROBE_MARKER)})) process.stdout.write('${HOST_PROBE_MARKER}linux-gnu|/bin/bash|5.2\\n');`,
+					`else if (command.includes(${JSON.stringify(TRANSFER_PROBE_MARKER)})) process.stdout.write('${TRANSFER_PROBE_MARKER}Linux|6.8.0|0|0\\n');`,
+					"else if (args.includes('-G')) process.stdout.write('controlpath none\\n');",
+					"else if (args.includes('-O') || args.includes('-M')) process.exit(0);",
+					"else if (command.includes('then echo directory;') && command.includes('elif [ -f ')) process.stdout.write('file\\n');",
+					"else if (command.includes('head -c ')) {",
+					"  const invocation = args.join(' ');",
+					`  if (invocation.includes(${JSON.stringify(sessionHostname)})) process.stdout.write('remote-file-through-session-alias\\n');`,
+					"  else if (invocation.includes('persistent.example')) process.stdout.write('remote-file-through-persistent-fallback\\n');",
+					"  else process.exit(64);",
+					"} else { process.stderr.write('unexpected fake ssh command: ' + command + '\\n'); process.exit(64); }",
 				].join("\n"),
 			);
 			const build = Bun.spawn([process.execPath, "build", "--compile", fakeSource, "--outfile", fakeSsh], {
@@ -84,11 +92,14 @@ describe("session SSH fake-binary smoke", () => {
 				getSessionSpawns: () => "*",
 				getSessionId: () => manager?.getSessionId() ?? null,
 				getSessionSshConfigs: () => configs,
-				getSessionSshHosts: () =>
-					loadEffectiveSshHosts(cwd, {
+				getSessionSshHosts: async () => {
+					const hosts = await loadEffectiveSshHosts(cwd, {
 						sessionId: manager?.getSessionId() ?? "missing",
 						hosts: configs,
-					}),
+					});
+					lastTarget = hosts.find(host => host.name === "shared");
+					return hosts;
+				},
 				mutateSessionSshConfig: async mutation => {
 					if (!manager) throw new Error("session manager unavailable");
 					const previousHosts = await loadEffectiveSshHosts(cwd, {
@@ -183,23 +194,31 @@ describe("session SSH fake-binary smoke", () => {
 			expect(rawSession).toContain(NEW_PASSWORD);
 			expect(rawSession).toContain('"operation":"delete"');
 			const argv = await Bun.file(argvLog).text();
+			const location = await handler.edit.locate(resourceUrl, { cwd, sshHosts: fallbackHosts });
 			for (const password of [OLD_PASSWORD, NEW_PASSWORD, FALLBACK_PASSWORD]) {
 				expect(argv).not.toContain(password);
 				expect(oldPasswordResource.content).not.toContain(password);
 				expect(newPasswordResource.content).not.toContain(password);
 				expect(fallbackResource.content).not.toContain(password);
-				expect(handler.canonicalKey(resourceUrl)).not.toContain(password);
+				expect(JSON.stringify(location)).not.toContain(password);
 			}
 		} finally {
-			await manager?.close();
-			resetCapabilities();
-			if (originalPath === undefined) delete process.env.PATH;
-			else process.env.PATH = originalPath;
-			if (originalArgvLog === undefined) delete process.env.OMP_TEST_SSH_ARGV_LOG;
-			else process.env.OMP_TEST_SSH_ARGV_LOG = originalArgvLog;
-			if (originalPasswordLog === undefined) delete process.env.OMP_TEST_SSH_PASSWORD_LOG;
-			else process.env.OMP_TEST_SSH_PASSWORD_LOG = originalPasswordLog;
-			tempDir.removeSync();
+			try {
+				if (lastTarget) await invalidateSshTarget(lastTarget, { invalidateHostInfo: true });
+			} finally {
+				try {
+					await manager?.close();
+				} finally {
+					resetCapabilities();
+					if (originalPath === undefined) delete process.env.PATH;
+					else process.env.PATH = originalPath;
+					if (originalArgvLog === undefined) delete process.env.OMP_TEST_SSH_ARGV_LOG;
+					else process.env.OMP_TEST_SSH_ARGV_LOG = originalArgvLog;
+					if (originalPasswordLog === undefined) delete process.env.OMP_TEST_SSH_PASSWORD_LOG;
+					else process.env.OMP_TEST_SSH_PASSWORD_LOG = originalPasswordLog;
+					tempDir.removeSync();
+				}
+			}
 		}
 	}, 30_000);
 });

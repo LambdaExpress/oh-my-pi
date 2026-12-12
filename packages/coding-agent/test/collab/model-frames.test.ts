@@ -7,110 +7,99 @@
  * broadcast). Runs over the same in-process relay + fake WebSocket transport
  * as the other collab host suites.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
+import { type CollabHostContext, createHeadlessCollabContext } from "@oh-my-pi/pi-coding-agent/collab/host-context";
 import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { AgentSessionEvent } from "../../src/session/agent-session-events";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import { createTestSession, disposeTestSessions, harnessDir, onDispose } from "../helpers/t-agent-session-7";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 interface ModelHarness {
 	models: Model[];
 	/** Number of times the host awaited background discovery. */
 	refreshCount: number;
-	/** Models the stub session accepted via setModel, in call order. */
+	/** Models the real session accepted via setModel, in call order. */
 	switched: { provider: string; id: string }[];
-	configuredThinkingLevel: string;
+	configuredThinkingLevel: ConfiguredThinkingLevel | undefined;
 	setModelError?: Error;
-	ctx: InteractiveModeContext;
+	session: AgentSession;
+	ctx: CollabHostContext;
 }
 
 function makeHostContext(): ModelHarness {
-	const models: ModelHarness["models"] = [];
-	const listeners = new Set<(event: AgentSessionEvent) => void>();
-	let currentThinkingLevel = "medium";
-	let currentModel: Model = createMockModel({
-		id: "opus",
-		provider: "anthropic",
-		contextWindow: 200_000,
-		reasoning: true,
+	const dir = harnessDir();
+	onDispose(() => {
+		closeModelCache(dir.join("models.db"));
+		AgentStorage.close(dir.join("agent.db"));
 	});
+	const models = [
+		buildModel({
+			id: "flash-lite",
+			name: "Flash Lite",
+			api: "google-generative-ai",
+			provider: "google",
+			baseUrl: "https://example.invalid",
+			input: ["text"],
+			reasoning: false,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 8192,
+		}),
+		buildModel({
+			id: "opus",
+			name: "Opus",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://example.invalid",
+			input: ["text"],
+			reasoning: true,
+			thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High], defaultLevel: Effort.Medium },
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 8192,
+		}),
+	];
+	const { session, modelRegistry, authStorage } = createTestSession({
+		model: models[1],
+		settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "memory.backend": "off" }),
+	});
+	authStorage.keys.setRuntime("google", "test-key");
+	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => models);
+	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => models);
+	session.setThinkingLevel(Effort.Medium);
 	const harness: ModelHarness = {
 		models,
 		refreshCount: 0,
 		switched: [],
-		configuredThinkingLevel: "medium",
-		ctx: undefined as unknown as InteractiveModeContext,
+		get configuredThinkingLevel() {
+			return session.configuredThinkingLevel();
+		},
+		set configuredThinkingLevel(level) {
+			session.setThinkingLevel(level);
+		},
+		session,
+		ctx: createHeadlessCollabContext(session),
 	};
-	const ctx = {
-		settings: Settings.isolated(),
-		sessionManager: {
-			getSessionId: () => "sess-models",
-			getCwd: () => "/tmp",
-			snapshotForReplication: () => ({
-				header: { type: "session", id: "sess-models", timestamp: new Date().toISOString(), cwd: "/tmp" },
-				entries: [],
-			}),
-			onEntryAppended: undefined,
-		},
-		session: {
-			isStreaming: false,
-			isAborting: false,
-			isSessionTransitioning: false,
-			waitForSessionTransition: async () => {},
-			queuedMessageCount: 0,
-			sessionName: "models",
-			get model() {
-				return currentModel;
-			},
-			get thinkingLevel() {
-				return currentThinkingLevel;
-			},
-			configuredThinkingLevel: () => harness.configuredThinkingLevel,
-			getAvailableThinkingLevels: () => ["low", "medium", "high"],
-			setThinkingLevel: (level: string) => {
-				harness.configuredThinkingLevel = level;
-				if (level !== "auto") currentThinkingLevel = level;
-			},
-			getAgentScopeId: () => "sess-models",
-			subscribe: (listener: (event: AgentSessionEvent) => void) => {
-				listeners.add(listener);
-				return () => listeners.delete(listener);
-			},
-			subscribeCommandMetadataChanged: () => () => {},
-			emitNotice: () => {},
-			promptCustomMessage: () => Promise.resolve(true),
-			abort: () => Promise.resolve(),
-			modelRegistry: {
-				awaitBackgroundRefresh: async () => {
-					harness.refreshCount++;
-				},
-			},
-			getAvailableModels: () => harness.models,
-			setModel: async (model: Model) => {
-				if (harness.setModelError) throw harness.setModelError;
-				harness.switched.push({ provider: model.provider, id: model.id });
-				currentModel = model;
-				for (const listener of listeners) listener({ type: "model_changed" });
-				return { switched: true };
-			},
-		},
-		eventBus: undefined,
-		statusLine: {
-			setCollabStatus: () => {},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
-		},
-		ui: { requestRender: () => {} },
-		showStatus: () => {},
-		collabHost: undefined,
-	} as unknown as InteractiveModeContext;
-	harness.ctx = ctx;
+	vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
+		harness.refreshCount++;
+	});
+	const setModel = session.setModel.bind(session);
+	vi.spyOn(session, "setModel").mockImplementation(async (...args) => {
+		if (harness.setModelError) throw harness.setModelError;
+		const result = await setModel(...args);
+		harness.switched.push({ provider: args[0].provider, id: args[0].id });
+		return result;
+	});
 	return harness;
 }
 
@@ -170,18 +159,16 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-	if (host) await host.stop("resetting between tests");
 	harness = makeHostContext();
-	harness.models.push(
-		createMockModel({ id: "flash-lite", provider: "google", contextWindow: 1_000_000 }),
-		createMockModel({ id: "opus", provider: "anthropic", contextWindow: 200_000, reasoning: true }),
-	);
 	host = new CollabHost(harness.ctx);
 	await host.start("ws://localhost:8787");
 });
 
-afterEach(() => {
+afterEach(async () => {
 	for (const cleanup of guestCleanups.splice(0)) cleanup();
+	await host.stop("test end");
+	vi.restoreAllMocks();
+	await disposeTestSessions();
 });
 
 describe("collab session-room model frames", () => {
@@ -192,7 +179,7 @@ describe("collab session-room model frames", () => {
 		const welcome = await guest.nextFrame();
 		if (welcome.t !== "welcome") throw new Error(`expected welcome, got ${welcome.t}`);
 
-		expect(welcome.state.thinkingLevel).toBe("medium");
+		expect(welcome.state.thinkingLevel).toBe(harness.session.thinkingLevel);
 		expect(welcome.state.configuredThinkingLevel).toBe("auto");
 	});
 

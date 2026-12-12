@@ -13,6 +13,8 @@
   <a href="https://github.com/LambdaExpress/oh-my-pi/actions/workflows/release-code.yml"><img src="https://github.com/LambdaExpress/oh-my-pi/actions/workflows/release-code.yml/badge.svg?branch=release" alt="Release build"></a>
   <a href="packages/coding-agent/CHANGELOG.md"><img src="https://img.shields.io/badge/changelog-view-E05735?style=flat&colorA=222222" alt="Changelog"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/LambdaExpress/oh-my-pi?style=flat&colorA=222222&colorB=58A6FF" alt="License"></a>
+  <a href="https://www.typescriptlang.org"><img src="https://img.shields.io/badge/TypeScript-3178C6?style=flat&logo=typescript&logoColor=white" alt="TypeScript"></a>
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-DEA584?style=flat&logo=rust&logoColor=white" alt="Rust"></a>
   <a href="https://bun.sh"><img src="https://img.shields.io/badge/runtime-Bun-f472b6?style=flat&colorA=222222" alt="Bun"></a>
 </p>
 
@@ -46,13 +48,13 @@
 | `release` | 发布分支；推送后构建并发布各平台二进制 |
 | `code-N` | 单调递增的 fork 发布标签，例如 `code-4` |
 
-fork 二进制的版本格式为 `omp/X.Y.Z+code.N`：`X.Y.Z` 表示同步到的 OMP 版本，`N` 表示当前 fork 构建序号。
+已发布的 `code-N` 二进制版本格式为 `omp/X.Y.Z+code.N`：`X.Y.Z` 表示同步到的 OMP 版本，`N` 表示 fork 发布构建序号。源码安装使用 `dev` 构建标记，不属于 `code-N` 发布序列。
 
 ## 安装
 
 ### 推荐：fork 预编译二进制
 
-安装脚本默认下载最新的 `code-N` Release，不会回退到上游 npm 包。
+安装脚本默认下载最新的 `code-N` Release；已安装 Bun 也不会改变这个默认值，或让它回退到上游 npm 包。Native addon 嵌入编译后的 omp 二进制，不需要另外安装同目录 companion assets。
 
 fork 二进制会先按 Release 正文中的 SHA-256 校验清单验证下载内容，再替换现有安装。
 显式指定 `v<version>` 引用或设置 `PI_BUILD_URL` 时，脚本才改用上游构建服务（默认
@@ -106,7 +108,9 @@ curl -fsSL https://raw.githubusercontent.com/LambdaExpress/oh-my-pi/release/scri
 
 ### 从 fork 源码安装
 
-源码模式要求 Bun 1.3.14 或更高版本，并默认安装 `dev` 分支。
+源码模式克隆 `LambdaExpress/oh-my-pi`，默认使用 `dev` 分支，需要 Git、Bun 1.4.4 或更高版本及 Rust/Bazel 等 native 构建工具链。安装器可安装所需的 Bun；Git LFS 可用时会执行 `git lfs pull`。
+
+安装器在源码 checkout 根目录执行 `bun install` 和 `bun run build:native`，再以 `OMP_RELEASE_CODE=dev` 运行 `bun --cwd=packages/coding-agent run build`。它检查真实生成的 `packages/coding-agent/dist/omp`（Windows 为 `omp.exe`），通过 staged smoke 后事务性替换安装目标；native addon 由 compile-binary 嵌入。这个流程不运行 `setup`、不创建全局 workspace link，也不从即将删除的临时 clone 安装 Bun 全局包。
 
 **macOS / Linux**
 
@@ -156,6 +160,21 @@ Flake 使用者可引用 `packages.<system>.omp`、`overlays.default`、`nixosMo
 omp setup
 omp
 ```
+
+### 卸载
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/LambdaExpress/oh-my-pi/release/scripts/install.sh \
+  | sh -s -- --uninstall
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/LambdaExpress/oh-my-pi/release/scripts/install.ps1))) -Uninstall
+```
+
+卸载器移除安装器管理的独立二进制或已识别的 Bun/npm 全局包；Homebrew 安装会提示使用 `brew uninstall omp`。它不会仅凭 PATH 中出现一个 omp 可执行文件就将其删除，也不会改动其他包管理器的符号链接。Windows 同时移除安装器添加的用户 PATH 项。
+
+普通 `--uninstall`（PowerShell：`-Uninstall`）始终保留会话、设置、凭据、缓存与工作树，包括交互运行；不会通过默认确认提示顺带删除状态。只有显式 `--purge`（PowerShell：`-Purge`）会删除 `~/.omp` 或配置的 `PI_CONFIG_DIR` / XDG 状态目录，且不能与安装模式或 `--ref` 合用。手动添加的 shell 补全与 PATH 行不由卸载器删除。`--help`（PowerShell：`-Help`）只显示选项，不安装或卸载。
 
 常用入口：
 
@@ -212,25 +231,26 @@ omp completions fish > ~/.config/fish/completions/omp.fish
 ### 协作与自动化
 
 - `task`：并行子代理、结构化结果和隔离工作区。
-- `hub`：Agent Hub、后台任务、进程监督和代理间通信。
+- Agent Hub（`Alt+A`）、`wait` 与 `proc://`：后台任务、进程监督和代理间通信。
 - `todo` / `ask`：阶段任务跟踪与结构化交互确认。
 - `browser` / `computer`：真实 Chromium、Browser Relay 和桌面自动化。
 - `web_search` / `github` / `ssh`：联网检索、GitHub 操作和远程主机执行。
 - `retain` / `recall` / `reflect` / `learn`：可选的长期记忆与 managed skills。
 
-## 官方 18.0.9 架构
+## 官方 19.4.11 架构
 
-当前 fork 采用官方 18.0.9 / `main` 的分层架构，同时在这些边界上保留 fork 扩展：
+当前 fork 采用官方 19.4.11 的分层架构，同时在这些边界上保留 fork 扩展：
 
 - **入口层**：同一 Agent/Session 引擎服务交互式 TUI、`omp -p`、TypeScript SDK、NDJSON RPC 与 ACP；编辑器能力通过 ACP 的文件、终端和权限接口接入。
-- **代理层**：`packages/agent` 维护模型无关的循环和工具执行，`packages/coding-agent` 负责会话、转录、工具编排与产品界面；`task`、`hub`、advisor 和隔离工作区共享统一的代理生命周期。
-- **终端层**：`packages/tui` 只负责终端生命周期、输入和差分绘制，coding-agent 负责语义转录。活动、已稳定和已提交块按显式生命周期进入原生 scrollback；fork 继续维护 completed-run collapse、全局转录重放和 resize rebuild。
-- **原生层**：`packages/natives` 通过 N-API 聚合 `pi-natives`、`pi-shell`、`pi-ast`、`pi-iso`、`pi-voice` 与 `pi-walker`。搜索、AST、语法高亮、PTY、嵌入式 shell 和工作区扫描在进程内运行；Windows 继续提供 PowerShell 语法高亮及原生路径、进程和终端适配。
-- **工具层**：常用文件、搜索、运行时和代码智能工具直接暴露；低频能力通过 `xd://` 按需发现。fork 保留 SSH 会话与传输、GitHub Actions run-watch、安全扫描，以及 xdev 中止后原调用形态和输出卡片的恢复。
+- **代理层**：`packages/agent` 维护模型无关的循环和工具执行，`packages/coding-agent` 负责会话、转录、工具编排与产品界面；`task`、Agent Hub、advisor 和隔离工作区共享统一生命周期。运行中的 pause 与完成是不同边界，队列后续消息不抢占当前流式组件。
+- **终端层**：`packages/tui` 使用 reactive signals 与 JSX，同一节点树既能绘制终端行，也能交给原生 TSP renderer；coding-agent 负责语义转录。fork 保留中文界面、工具单行摘要、已完成运行折叠、Inject/skill 提示、全局转录重放与 resize rebuild，折叠不改变模型上下文。
+- **原生层**：JavaScript 包仍为 `@oh-my-pi/pi-natives`，Cargo addon 为 `omp-natives`（`crates/natives`），Rust library 标识仍为 `pi_natives`。它聚合 `omp-shell`、`omp-ast`、`omp-edit`、`omp-iso`、`omp-voice`、`omp-xfs` 等真实 crate；搜索、AST、PTY、shell、媒体和 Windows 路径/进程适配继续走原生边界。
+- **工具层**：低频工具在 `tools.commands` 开启时挂载为 Bash 命令，使用 `<tool> --help` 读取 schema 派生的用法；扩展参考文档通过 `help://<tool>/<topic>` 按需读取。`ask` 使用 HTML 表单，推荐值由 `checked` / `selected` / `value` 指定。fork 保留 SSH 会话与传输、GitHub Actions run-watch、安全扫描，以及失败/中止结果的真实调用参数与展示。
+- **守护进程层**：每用户一个全局 daemon，管理按 scope/identity 隔离的服务、共享 MCP/LSP、浏览器与其他原生能力；会话租约和取消只影响自己的资源。`proc://` 管理服务与后台工作，模式变化不重启进程或替换输入输出通道。
 
 架构细节见 [coding-agent 开发指南](packages/coding-agent/DEVELOPMENT.md)、[TUI runtime internals](docs/tui-runtime-internals.md) 和 [TUI core renderer](docs/tui-core-renderer.md)。
 
-## 自定义模型供应商
+## 日常工作流
 
 ![omp TUI with TypeScript and Biome language servers active.](assets/lspv.webp)
 
@@ -240,25 +260,25 @@ _[Read the LSP config docs](docs/lsp-config.md)_
 
 A C binary segfaults: the agent attaches lldb, steps to the bad pointer, reads the frame. A Go service hangs: it attaches dlv and walks the goroutines. A Python process is wedged: debugpy, pause, inspect, evaluate. Most agents are still sprinkling print statements.
 
-![omp TUI: a live lldb-dap session against a native binary at /tmp/omp-native/demo. Adapter=lldb-dap, Status=stopped, Frame=xorshift32, Instruction pointer 0x10000055C, Location demo.c:6:10. Debug scopes and Debug variables cards show locals (x = 57351) and the agent confirms the math: x went from 7 → 57351 (= 7 ^ (7<<13)).](https://omp.sh/clips/dap-poster.webp)
+![omp TUI: a live lldb-dap session against a native binary at /tmp/omp-native/demo. Adapter=lldb-dap, Status=stopped, Frame=xorshift32, Instruction pointer 0x10000055C, Location demo.c:6:10. Debug scopes and Debug variables cards show locals (x = 57351) and the agent confirms the math: x went from 7 → 57351 (= 7 ^ (7<<13)).](https://cdn.stencil.so/omp/clips/dap-poster.webp)
 
-_[Watch the capture ↗](https://omp.sh/clips/dap.mp4)_
+_[Watch the capture ↗](https://cdn.stencil.so/omp/clips/dap.mp4)_
 
 ### 04 · Time-traveling stream rules
 
 Your rules sit dormant until the model goes off-script. A regex match aborts the stream mid-token, injects the rule as a system reminder, and retries from the same point. You get course-correction without paying context tax on every turn. Injections survive compaction, so the fix sticks.
 
-![omp TUI: agent reading src.rs and about to write Box::leak when the request aborts (red `Error: Request was aborted`), an amber `⚠ Injecting rule: box-leak` card injects the rule body `Don't reach for Box::leak in production code paths`, and the agent then course-corrects by proposing `Arc<str>` and asking the user to confirm.](https://omp.sh/clips/ttsr-poster.webp)
+![omp TUI: agent reading src.rs and about to write Box::leak when the request aborts (red `Error: Request was aborted`), an amber `⚠ Injecting rule: box-leak` card injects the rule body `Don't reach for Box::leak in production code paths`, and the agent then course-corrects by proposing `Arc<str>` and asking the user to confirm.](https://cdn.stencil.so/omp/clips/ttsr-poster.webp)
 
-_[Watch the capture ↗](https://omp.sh/clips/ttsr.mp4)_
+_[Watch the capture ↗](https://cdn.stencil.so/omp/clips/ttsr.mp4)_
 
 ### 05 · First-class subagents
 
-Split a job across workers and get typed results back. task fans out into isolated worktrees, each worker runs its own tool surface, and the final yield is a schema-validated object the parent reads directly. No prose to parse, no merge conflicts between siblings, no orphaned edits.
+Split a job across workers and get typed results back. `task` can fan out into isolated worktrees, each worker has its own granted tool surface, and a structured final `yield` carries the complete schema-validated result. The parent owns integration and resolves real conflicts; isolation is not a promise that sibling edits cannot conflict.
 
-![omp TUI showing `task` spawning two subagents `ComponentsExports` and `RoutesExports`, the constraints block requiring an IRC DM between peers, the per-subagent status cards with cost and duration, and a final Findings section listing both exports plus an honest 'IRC coordination note' about a one-sided handshake.](https://omp.sh/clips/irc-poster.webp)
+![omp TUI showing `task` spawning two subagents `ComponentsExports` and `RoutesExports`, the constraints block requiring an IRC DM between peers, the per-subagent status cards with cost and duration, and a final Findings section listing both exports plus an honest 'IRC coordination note' about a one-sided handshake.](https://cdn.stencil.so/omp/clips/irc-poster.webp)
 
-_[Watch the capture ↗](https://omp.sh/clips/irc.mp4)_
+_[Watch the capture ↗](https://cdn.stencil.so/omp/clips/irc.mp4)_
 
 Watch the fan-out while it runs: `Alt+A` opens [Agent Hub](docs/agent-hub.md), where the roster shows current activity and usage for every subagent. Open one to read its live transcript, type a steering message, revive a parked worker, or kill a stuck one without aborting the parent session.
 
@@ -266,33 +286,33 @@ Watch the fan-out while it runs: `Alt+A` opens [Agent Hub](docs/agent-hub.md), w
 
 Pair a reviewer model to the 'advisor' role and it reads every turn the main agent takes, injecting notes inline — a quiet aside, a concern, or a hard blocker. It runs on its own context and its own model, so it catches what the doer rushed past. The main agent sees the note and course-corrects, or tells you why it won't.
 
-![omp TUI: /advisor status shows the advisor running on openai-codex/gpt-5.5; after the main agent scopes a catch to ENOENT instead of swallowing every error, an amber 'Advisor 1 note (concern)' card warns the fix no longer matches the user's literal acceptance criterion.](https://omp.sh/clips/advisor-poster.webp)
+![omp TUI: /advisor status shows the advisor running on openai-codex/gpt-5.5; after the main agent scopes a catch to ENOENT instead of swallowing every error, an amber 'Advisor 1 note (concern)' card warns the fix no longer matches the user's literal acceptance criterion.](https://cdn.stencil.so/omp/clips/advisor-poster.webp)
 
-_[Watch the capture ↗](https://omp.sh/clips/advisor.mp4)_
+_[Watch the capture ↗](https://cdn.stencil.so/omp/clips/advisor.mp4)_
 
 ### 07 · Hand someone the link, they're in.
 
 /collab puts your live session on a relay and hands back a link — and a QR. A teammate joins from another terminal with omp join, or just opens it in a browser. Share read-write to pair on the same agent, or /collab view for a read-only link anyone can watch but no one can steer. Frames are sealed client-side; the relay never sees your keys.
 
-![omp TUI: /collab view prints 'Collab session started!' with an omp join command, a my.omp.sh browser link, the note 'Anyone with this link can watch the session but cannot prompt the agent', and a large scannable QR code.](https://omp.sh/clips/collab-poster.webp)
+![omp TUI: /collab view prints 'Collab session started!' with an omp join command, a my.omp.sh browser link, the note 'Anyone with this link can watch the session but cannot prompt the agent', and a large scannable QR code.](https://cdn.stencil.so/omp/clips/collab-poster.webp)
 
-_[Watch the capture ↗](https://omp.sh/clips/collab.mp4)_
+_[Watch the capture ↗](https://cdn.stencil.so/omp/clips/collab.mp4)_
 
 ### 08 · Read a pdf on arxiv, why not?
 
-web_search chains twenty-three ranked providers and hands whatever URLs it finds straight to read. Arxiv PDFs, GitHub pages, Stack Overflow threads come back as structured markdown with anchors intact — the same tool surface you use on local files. Cite, follow, quote, never lose where you came from.
+web_search chains twenty-five ranked providers and hands whatever URLs it finds straight to read. Arxiv PDFs, GitHub pages, Stack Overflow threads come back as structured markdown with anchors intact — the same tool surface you use on local files. Cite, follow, quote, never lose where you came from.
 
-![omp TUI: web_search returns 10 ranked Perplexity sources for inference-time compute scaling, the agent picks an arxiv paper, calls read https://arxiv.org/pdf/2604.10739v1, and summarizes the paper's headline result with real numbers.](https://omp.sh/clips/web-poster.webp)
+![omp TUI: web_search returns 10 ranked Perplexity sources for inference-time compute scaling, the agent picks an arxiv paper, calls read https://arxiv.org/pdf/2604.10739v1, and summarizes the paper's headline result with real numbers.](https://cdn.stencil.so/omp/clips/web-poster.webp)
 
-_[Watch the capture ↗](https://omp.sh/clips/web.mp4)_
+_[Watch the capture ↗](https://cdn.stencil.so/omp/clips/web.mp4)_
 
 ### 09 · Unapologetically native. Even on Windows.
 
-Other agents shell out to rg, grep, find, and bash. On many machines those binaries don't exist, and on the ones where they do, every call costs a fork-exec round-trip. omp links the real implementations into the process. ripgrep, glob, find: in-process. brush is the bash — with sessions that survive across calls, and 58 command-line utilities (ls, sed, sort, xargs, even jq) ported into the builtins crate and run in-process, zero fork/exec. The same omp binary runs on macOS, Linux, and Windows — no WSL bridge.
+Other agents shell out to rg, grep, find, and bash. On many machines those binaries don't exist, and on the ones where they do, every call costs a fork-exec round-trip. omp links the real implementations into the process. ripgrep, glob, find: in-process. The bash is our own bash 5.3 engine — with sessions that survive across calls, and 58 command-line utilities (ls, sed, sort, xargs, even jq) ported into the builtins crate and run in-process, zero fork/exec. The same omp binary runs on macOS, Linux, and Windows — no WSL bridge.
 
 ### 10 · Code review with priorities and a verdict
 
-Get a clear verdict on whether the change ships, with every issue ranked P0 through P3 and scored for confidence. /review spawns dedicated reviewer subagents that sweep branches, single commits, or uncommitted work in parallel. You tackle what blocks release first; nothing important hides in a wall of prose.
+Get a clear verdict on whether the change ships, with every issue ranked P0 through P3 and scored for confidence. [/review](docs/slash-command-internals.md#15-bundled-command-note-review) spawns dedicated reviewer subagents that sweep branches, single commits, or uncommitted work in parallel. You tackle what blocks release first; nothing important hides in a wall of prose.
 
 Want to steer the review yourself? `/annotate code-review` opens the diff so you can pin notes to lines before the reviewers run. `/annotate` also takes the latest reply, a session message, a file, or quoted text and pastes your notes into the prompt. See [`/annotate`](docs/slash-command-internals.md#12-bundled-command-note-annotate).
 
@@ -312,9 +332,9 @@ The agent remembers your codebase between sessions. It writes facts mid-run with
 
 Run omp inside Zed and you get the same agent you drive from the terminal — reading the buffer you're actually looking at, writing through the editor's save path, spawning shells in the editor's terminal. Destructive tools pause for a permission prompt you can answer once and forget. No bridge, no plugin, no second brain to keep in sync.
 
-### 15 · Inherits what your other tools already wrote
+### 15 · Works with what your repo already has
 
-Every other agent ships an importer and expects you to convert. omp reads the eight formats already on disk in their native shape — Cursor MDC, Cline .clinerules, Codex AGENTS.md, Copilot applyTo, and the rest. No migration script, no YAML-to-TOML port, no "supported subset" footnotes. The config your team wrote last quarter still works tonight.
+omp reads the project files your team already committed in their native shape — `AGENTS.md`, `CLAUDE.md`, `.claude/` skills, commands and MCP servers, Codex `.codex/config.toml` and skills, OpenCode `opencode.json`, and `.agents/`. Your home directory stays yours: omp never reads another tool's `~/` config, and if you used to opt into it, a one-time prompt offers to copy or symlink it into `~/.omp/agent`.
 
 ### 16 · omp commit: atomic splits, validated messages
 
@@ -322,23 +342,23 @@ omp reads the working tree through git_overview, git_file_diff, and git_hunk, th
 
 ### 17 · Read PRs. _Walk skills._ Pull JSON out of subagents.
 
-Sixteen internal schemes — `pr://`, `issue://`, `agent://`, `skill://`, `ssh://`, and the rest — resolve transparently inside every FS-shaped tool the agent already calls. `read pr://1428` returns the same shape as `read src/foo.ts`. `grep` walks a diff like a directory. `agent://<id>/findings.0.path` pulls a field out of a subagent's output by path.
+Internal schemes — `pr://`, `issue://`, `agent://`, `skill://`, `ssh://`, and the rest — resolve through the tools that support each scheme. `read pr://1428` and local file reads share one interface; `grep` can walk a diff as a search scope. `agent://<id>/findings/0/path` extracts a field from a subagent's JSON output.
 
 ### 18 · Conflict resolution, made easy.
 
 Each merge conflict becomes one URL. The agent writes `@theirs`, `@ours`, or `@base` to `conflict://N` and the file resolves cleanly. Bulk form: `conflict://*`.
 
-![omp TUI: ✓ Read src/session.ts (⚠ 1 conflict), then ✓ Write conflict://1 · 1 line with content @theirs, then a confirmation 'Resolved.'](https://omp.sh/clips/conflict-poster.webp)
+![omp TUI: ✓ Read src/session.ts (⚠ 1 conflict), then ✓ Write conflict://1 · 1 line with content @theirs, then a confirmation 'Resolved.'](https://cdn.stencil.so/omp/clips/conflict-poster.webp)
 
-_[Watch the capture ↗](https://omp.sh/clips/conflict.mp4)_
+_[Watch the capture ↗](https://cdn.stencil.so/omp/clips/conflict.mp4)_
 
 ### 19 · Preview, then accept.
 
-`ast_edit` returns a _(proposed)_ card with the replacement count. The change is staged. The agent writes a one-line reason to `xd://resolve`; the TUI turns it into an **Accept** card and the disk move happens — atomic, all or nothing.
+`ast_edit` returns a _(proposed)_ card with the replacement count. The change is staged. The agent runs `resolve "<reason>"`; the TUI turns it into an **Accept** card and the disk move happens — atomic, all or nothing.
 
-![omp TUI: ✓ AST Edit: console.log($X) (proposed) 3 replacements · 1 file, then ✓ Accept: 3 replacements in 1 file (AST Edit), followed by 'Applied 3 replacements in src/auth.ts.'](https://omp.sh/clips/codemod-poster.webp)
+![omp TUI: ✓ AST Edit: console.log($X) (proposed) 3 replacements · 1 file, then ✓ Accept: 3 replacements in 1 file (AST Edit), followed by 'Applied 3 replacements in src/auth.ts.'](https://cdn.stencil.so/omp/clips/codemod-poster.webp)
 
-_[Watch the capture ↗](https://omp.sh/clips/codemod.mp4)_
+_[Watch the capture ↗](https://cdn.stencil.so/omp/clips/codemod.mp4)_
 
 ### 20 · Drives a _real browser_. _Or your Slack?_
 
@@ -350,7 +370,7 @@ Eval's `computer` helpers — `computer.window(...)`, `win.screenshot()`, `win.a
 
 ## Whatever the task needs, _it's already in the box_.
 
-Core tools live in the same namespace as `read` and `bash`. Pin the active set with `--tools read,edit,bash,…`; rarely used discoverable tools stay behind `xd://` devices. `read xd://` lists them, and `write xd://<tool>` runs one when `tools.xdev` is enabled.
+Core tools live in the same namespace as `read` and `bash`. Pin the active set with `--tools read,edit,bash,…`; rarely used discoverable tools mount as bash commands when `tools.commands` is enabled — run `<tool> <args>` with the bash tool, and `<tool> --help` for schema-derived usage instead of schemas shipped on every request.
 
 **Files & search**
 
@@ -378,12 +398,12 @@ Core tools live in the same namespace as `read` and `bash`. Pin the active set w
 - `task` — fan out subagents in parallel, optionally workspace-isolated.
 - `wait` — block until the next background result, peer message, or steering interrupt; message peers and control jobs via `agent://` and `proc://`.
 - `todo` — ordered mutations over the session todo list with phase tracking.
-- `ask` — structured follow-up questions for interactive runs.
+- `ask` — HTML form follow-ups (radios, checkboxes, selects, text) for interactive runs.
 
 **Desktop & web**
 
-- `browser` — Puppeteer tabs over headless Chromium, CDP-attached apps, or your own Chrome via the relay.
-- `computer` — persistent JS against the host desktop: windows, screenshots, native input, AX tree, clipboard.
+- Eval `browser` namespace — real tabs over Chromium/WebKit, CDP-attached apps, or your own Chrome via the relay.
+- Eval `computer` namespace — host windows, screenshots, native input, AX tree and clipboard.
 - `web_search` — one query across configured providers, returning answer plus citations.
 - `github` — GitHub CLI ops — repo, PR, issues, code search, Actions run-watch.
 - `generate_image` — generate or edit raster images via Gemini, GPT, or xAI Grok image models.
@@ -406,9 +426,10 @@ Setting-gated, off by default: `github`, `security_scan`, `generate_image`, `tts
 
 ### Prompt controls
 
-Three standalone, lowercase words opt a turn into specialized agent behavior:
+Standalone, lowercase words opt a turn into specialized agent behavior:
 
 - `ultrathink` — request careful multi-step reasoning and the highest supported automatic thinking effort.
+- `chillax` — request brief reasoning; on models with per-message effort, drop thinking to the lowest effort, even mid-turn.
 - `orchestrate` — run substantial independent work through parallel subagents and verify each phase.
 - `workflowz` — build a deterministic multi-subagent workflow with the active `task` tool.
 
@@ -431,19 +452,19 @@ Auth tags below: `oauth` signs in with your provider account, `plan` routes thro
 
 Direct APIs and gateways. Mix providers per role.
 
-Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · Google Antigravity `oauth` · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Baseten · DeepInfra · Hugging Face · NVIDIA · Meta · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless
+Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google Vertex · xAI · SuperGrok `oauth` · DeepSeek · Mistral · Groq · Cerebras · SambaNova · Fireworks · Together · Modular · Baseten · Chutes · DeepInfra · ArkaneCloud · Hugging Face · NVIDIA · Meta · Inception · Amazon Bedrock · Azure OpenAI · SiliconFlow · GMI Cloud · CoreWeave · Sakana AI · Command Code · Charm Hyper · StepFun · Helmcode · OpenRouter · Synthetic · Vercel AI Gateway · Cloudflare AI Gateway · Wafer Serverless · Scaleway · Otari · Refuseless · Verda
 
 ### Coding plans
 
 Subscription-routed. `/login` attaches the session.
 
-Cursor `oauth` · GitHub Copilot `oauth` · GitLab Duo · Devin `oauth` · Kimi Code `plan` · Moonshot · MiniMax Coding Plan `plan` · MiniMax Coding Plan CN `plan` · Alibaba Coding Plan `plan` · Qwen Portal `oauth` · Z.AI / GLM Coding Plan `plan` · Zhipu Coding Plan `plan` · Xiaomi MiMo · Qianfan · Umans `plan` · NanoGPT · Novita · Venice · Kilo · ZenMux · OpenCode Go · OpenCode Zen
+Cursor `oauth` · GitHub Copilot `oauth` · GitLab Duo · Devin `oauth` · Kiro `oauth` · Kimi Code `plan` · Moonshot · MiniMax Coding Plan `plan` · MiniMax Coding Plan CN `plan` · Alibaba Coding Plan `plan` · Qwen Portal `oauth` · Z.AI / GLM Coding Plan `plan` · Zhipu Coding Plan `plan` · Xiaomi MiMo · Qianfan · Umans `plan` · NanoGPT · Novita · Venice · Kilo · ZenMux · OpenCode Go · OpenCode Zen
 
 ### Run it yourself
 
 OpenAI-compatible `/v1/models`. Local instances skip the key.
 
-Ollama `local` · Ollama Cloud · LM Studio `local` · llama.cpp `local` · vLLM `local` · LiteLLM
+Ollama `local` · Ollama Cloud · LM Studio `local` · llama.cpp `local` · vLLM `local` · LiteLLM · Bifrost
 
 ### Custom OpenAI-compatible providers
 
@@ -478,26 +499,32 @@ modelRoles:
 
 ### 模型路由
 
-- **自定义供应商**：在 `~/.omp/agent/models.yml` 中声明兼容 `openai-completions`、`openai-responses`、`openai-codex-responses`、`azure-openai-responses`、`anthropic-messages`、`bedrock-converse-stream`、`google-generative-ai`、`google-gemini-cli`、`google-vertex`，或 judge API `typesafe`、`openrouter-decisions`、`openai-decisions`、`workers-ai-systemone` 的服务。
+- **自定义供应商**：在 `~/.omp/agent/models.yml` 中声明兼容 `openai-completions`、`openai-responses`、`openai-codex-responses`、`azure-openai-responses`、`anthropic-messages`、`bedrock-converse-stream`、`google-generative-ai`、`google-vertex`，或 judge API `typesafe`、`openrouter-decisions`、`openai-decisions`、`workers-ai-systemone` 的服务。
 - **回退链**：通过 `retry.fallbackChains` 为角色或模型配置有序候选；主模型遭遇 429 或配额限制时，后续候选接管当前 turn，冷却期结束后可恢复主模型。
 - **按路径选模**：为 `enabledModels` 和 `disabledProviders` 条目添加 `path:` 前缀，将模型策略限定到指定路径及其子目录，不改动全局策略。
 - **凭据轮换**：同一供应商可配置多把 API key，运行时保留会话亲和性，并按凭据独立退避和轮换。
 
-## 从源码开发
+### 长上下文与订阅用量
 
-### 环境要求
+模型目录的 KDL `long-context-input-threshold N` 映射到可选的 `Model.longContextInputThreshold`。价格层声明的 `cost.longContext.inputThreshold` 优先于通用字段；明确窗口与 KDL 上限仍是权威，不按模型 ID 在 TypeScript 中硬编码阈值。具体配置与优先级见 [模型文档](docs/models.md) 和 [compat rules](packages/catalog/src/compat/rules/README.md)。
 
-- Bun 1.3.14 或更高版本
-- Git
-- 构建本地 Rust/N-API addon 所需的 Rust、Bazel 与平台编译工具链
+`experimental.firstTurnAnchor` 默认关闭。新建顶层会话的首个含用户内容的主代理 provider 请求会消耗资格，即使它不是 DeepSeek，也不会在后续切换模型时迟到触发。符合 DeepSeek-family 条件且真实 Bash/已授予的 edit 可用时，首请求临时使用 Minimal Bash/inline-edit 工具表与单行 system prompt；首个锚定主 stream 以 `maxTokens: 256000` 请求最大输出预算，供应商/模型的 wire 规则仍适用，之后恢复完整配置。缺少权限或工具时明确跳过，不补造执行能力。已有助手历史的恢复会话、子代理不使用它，side/advisor 请求不消耗资格。精简投影不写回会话历史。
 
-## Twenty-three backends. _One tool the agent already knows_.
+`/usage show` 显示 Codex 额外点数余额，并保留接口提供的本地/云端请求预估与单独的重置次数。余额没有订阅窗口的总量、重置日或到期日，界面不混用这些字段。
 
-`web_search` is built in, not bolted on. `auto` walks a twenty-three-provider chain; pin one by name if you already pay for it. Behind every hit, site-aware extraction turns GitHub, registries, arXiv, Stack Overflow, and docs into structured markdown — anchors and link targets survive.
+### 中文与长会话显示
+
+`display.language` 支持 `auto`、`en`、`zh-CN`；`display.foldToolRows` 控制单行工具摘要，`display.collapseCompletedRuns` 控制已完成运行折叠。`Alt+Shift+O` 切换工具单行显示，`Alt+O` 切换已完成运行，`Alt+Shift+H` 控制链接提示。工具、custom/extension/MCP 调用及 grouped Read、Inject、skill、TTSR、todo 和迟到诊断走统一显示边界；英文工具名称 `Read` 与 `SSH Transfer` 不翻译。展开后仍可读取完整内容，模型历史与任意工具 payload 不因 UI 折叠或翻译而重写。
+
+`goal.askAutoSelect` 只让启用且处于 `active` 状态的目标问题在 60 秒无操作后提交当前推荐值；输入、粘贴、指针操作与嵌套编辑重置倒计时，手动回答优先。普通问题保持 `ask.timeout`，计划审批从不自动选择。
+
+## Twenty-five backends. _One tool the agent already knows_.
+
+`web_search` is built in, not bolted on. `auto` walks a twenty-five-provider chain; pin one by name if you already pay for it. Behind every hit, site-aware extraction turns GitHub, registries, arXiv, Stack Overflow, and docs into structured markdown — anchors and link targets survive.
 
 ### Search providers
 
-Twenty-three backends. Pin one, or let `auto` walk the chain in order.
+Twenty-five backends. Pin one, or let `auto` walk the chain in order.
 
 | provider     | auth                                      |
 | ------------ | ----------------------------------------- |
@@ -510,6 +537,8 @@ Twenty-three backends. Pin one, or let `auto` walk the chain in order.
 | `zai`        | `ZAI_API_KEY`                             |
 | `exa`        | `EXA_API_KEY` (or mcp)                    |
 | `tinyfish`   | `TINYFISH_API_KEY`                        |
+| `keenable`   | `KEENABLE_API_KEY` (keyless fallback)     |
+| `sofya`      | `SOFYA_API_KEY`                           |
 | `jina`       | `JINA_API_KEY`                            |
 | `kagi`       | `KAGI_API_KEY`                            |
 | `tavily`     | `TAVILY_API_KEY`                          |
@@ -550,51 +579,29 @@ Vuln lookups answer with vendor data, not blog summaries.
 
 [`web_search` reference ↗](https://omp.sh/docs/tools#web_search)
 
-## Roughly **~80,000** lines of Rust, doing the work other harnesses shell out for.
+## Rust 原生能力
 
-Six crates, one platform-tagged N-API addon. Search, shell, AST, highlight, PTY, desktop control, image decode, BPE counting — all in-process on the libuv pool. No fork/exec on the hot path. Another ~80k lines ride along vendored: the brush bash fork, plus 58 command-line utilities — coreutils, findutils, sed, jq, ripgrep-backed grep, fd, diff, moreutils — ported into the builtins crate and compiled straight into the shell.
+JavaScript 入口保持 `@oh-my-pi/pi-natives`；Cargo addon 是 `omp-natives`，library 标识是 `pi_natives`。平台构件提供 macOS、Linux 与 Windows 原生运行，x64 使用运行时 CPU-feature dispatch。Shell 使用自有 Bash 5.3 引擎；coreutils、findutils、jq、grep/rg、fd、diff 与 moreutils 通过进程内 builtins 调度。
 
-- Crates: `pi-natives`, `pi-shell`, `pi-ast`, `pi-iso`, `pi-voice`, `pi-walker`
-- Platforms: `linux-x64`, `linux-arm64`, `darwin-x64`, `darwin-arm64`, `win32-x64`, `win32-arm64` — x64 ships dual AVX2 and baseline binaries
+| Crate | 职责 |
+| --- | --- |
+| `omp-natives` | N-API 聚合、媒体/图像、语法高亮、ANSI 文本、BPE token 计数、PTY 与桌面入口 |
+| `omp-shell` | Bash 5.3 parser/VM、持久会话、进程树、PTY 与 shell filesystem |
+| `omp-builtins` | 进程内命令行工具与 ps/top/pgrep/pkill/pidwait 等进程工具 |
+| `omp-xfs` | 并行 ignore-aware 遍历、目录缓存、glob 与内容搜索 |
+| `omp-vfs` | 注入式异步 filesystem、宿主快速路径与保留 URL 身份的路径操作 |
+| `omp-edit` | Hashline/patch 解析、唯一完整匹配、staging、流式预览与原子应用 |
+| `omp-diff` | Myers/行/词 diff 与 structured patches |
+| `omp-ast` | tree-sitter/ast-grep、结构匹配、代码摘要与 block 解析 |
+| `omp-iso` | APFS、btrfs/ZFS、reflink、overlayfs、Windows block clone/ProjFS 与工作树隔离 |
+| `omp-vcs` | Git/Jujutsu 的统一发现与版本控制操作 |
+| `omp-predict` | ngram、SmolLM 与平台拼写支持的补全 |
+| `omp-voice` | 音频采集/播放、Opus 与 WebRTC |
+| `omp-web` | HTML 选择/渲染与 sans-I/O URL reader |
 
-Per crate, code lines only:
+原生模块还覆盖窗口/显示器枚举、截图、输入与 AX tree，clipboard、SIXEL、snapcompact、外观/电源管理、进程清理、profiling 与文件锁。策略、权限、取消和结果展示由对应宿主边界负责，不把原生功能视为绕过权限的通道。
 
-| Crate         | What it does                                                                           |   ~LoC |
-| ------------- | -------------------------------------------------------------------------------------- | -----: |
-| pi-shell      | Embedded bash engine · persistent sessions · in-process coreutils dispatch · minimizer | 38,000 |
-| pi-natives    | The N-API surface — every module in the table below                                    | 25,000 |
-| pi-walker     | Parallel ignore-aware walker + scan cache shared by grep · glob · workspace · shell    |  5,200 |
-| pi-iso        | Workspace isolation · apfs · btrfs · zfs · reflink · overlayfs · projfs · rcopy        |  3,300 |
-| pi-ast        | tree-sitter + ast-grep matching, block resolution, structural summaries                |  2,900 |
-| pi-voice      | Audio capture/playback · Opus · live WebRTC                                            |  1,000 |
-
-Inside `pi-natives`, the per-module breakdown (glue and tests omitted):
-
-| Module        | What it does                                                                      | Powered by                                |   ~LoC |
-| ------------- | --------------------------------------------------------------------------------- | ----------------------------------------- | -----: |
-| desktop       | Window/display enumeration · screenshot · native input · AX tree for `computer`   | xcap · enigo · OS AX FFI                  | 10,600 |
-| grep          | Regex search · parallel/sequential · glob & type filters · fuzzy find             | grep-regex · grep-searcher                |  3,280 |
-| text          | ANSI-aware width · truncation · column slicing · SGR-preserving wrap              | unicode-width · segmentation              |  2,070 |
-| snapcompact   | Bitmap-frame rasterization + PNG encode for context compression                   | image · png                               |  1,760 |
-| keys          | Kitty keyboard protocol with xterm fallback · PHF perfect-hash lookup             | phf                                       |  1,740 |
-| ast           | ast-grep pattern matching and structural rewrites                                 | ast-grep-core                             |  1,510 |
-| diff          | Structured file diffing for tools and previews                                    | in-tree                                   |  1,030 |
-| pty           | Native PTY allocation for sudo · ssh interactive prompts                          | portable-pty                              |    630 |
-| crash_handler | Native crash capture and reporting                                                | in-tree                                   |    610 |
-| highlight     | Syntax highlighting · 11 semantic categories · 30+ aliases                        | syntect                                   |    550 |
-| appearance    | Mode 2031 + native macOS dark/light via CoreFoundation FFI                        | core-foundation                           |    450 |
-| task          | Blocking work on libuv thread pool · cancellation · timeout · profiling           | tokio · napi                              |    440 |
-| glob          | Discovery with glob · type filters · mtime sort · gitignore respect               | ignore · globset                          |    430 |
-| fd            | Filesystem walker for find-tool replacement                                       | ignore                                    |    385 |
-| clipboard     | Text copy and image read from system clipboard · no xclip/pbcopy                  | arboard                                   |    370 |
-| workspace     | Workspace walker with gitignore + AGENTS.md discovery in one pass                 | ignore                                    |    275 |
-| power         | macOS power-assertion API for idle/system/display-sleep prevention                | IOKit FFI                                 |    270 |
-| prof          | Circular buffer profiler with folded-stack and SVG flamegraph output              | inferno                                   |    240 |
-| file_lock     | Cross-process advisory file locking                                               | in-tree                                   |    210 |
-| ps            | Cross-platform process-tree kill and descendant listing                           | libc · libproc · CreateToolhelp32Snapshot |    195 |
-| tokens        | O200k / Cl100k BPE token counting · both tables embedded                          | tiktoken-rs                               |     70 |
-| html          | HTML to Markdown with optional content cleaning                                   | html-to-markdown-rs                       |     60 |
-| sixel         | Terminal image rendering · decode PNG · JPEG · WebP · GIF · resize · SIXEL encode | icy_sixel · image                         |     55 |
+完整 crate/消费者地图见 [Native Crates](docs/native-crates.md)；JS 包边界见 [natives binding contract](docs/natives-binding-contract.md)。
 
 ## Four entry points: _interactive_, _one-shot_, RPC, and ACP.
 
@@ -602,11 +609,11 @@ Same engine, four wrappers. `omp` runs the TUI. `omp -p` answers a single prompt
 
 ### Interactive — when in doubt, the agent asks
 
-The TUI is the default surface. Tool calls render as cards, edits preview before they land, and ambiguity routes through the `ask` tool — a structured option picker the agent can call mid-turn. The keyboard handles the rest.
+The TUI is the default surface. Tool calls render as cards, edits preview before they land, and ambiguity routes through the `ask` tool — a form the agent can put up mid-turn, with its recommendation preselected. The keyboard handles the rest.
 
-The same prompt cards surface over ACP, so editors get the picker without writing one.
+The same forms surface over ACP as elicitations, so editors get them without writing a dialog.
 
-![omp TUI showing a multi-select question from the ask tool.](assets/ask.webp)
+![omp TUI showing a multi-select field of an ask form.](assets/ask.webp)
 
 ### SDK — embed in Node
 
@@ -615,21 +622,16 @@ The same prompt cards surface over ACP, so editors get the picker without writin
 Node and TypeScript hosts pull the engine in directly. The package exposes `ModelRegistry`, `SessionManager`, `createAgentSession`, and `discoverAuthStorage`; the session emits typed events you subscribe to.
 
 ```ts
-import {
-  ModelRegistry,
-  SessionManager,
-  createAgentSession,
-  discoverAuthStorage,
-} from "@oh-my-pi/pi-coding-agent";
+import { ModelRegistry, SessionManager, createAgentSession, discoverAuthStorage } from "@oh-my-pi/pi-coding-agent";
 
 const auth = await discoverAuthStorage();
 const models = new ModelRegistry(auth);
 await models.refresh();
 
 const { session } = await createAgentSession({
-  sessionManager: SessionManager.inMemory(),
-  authStorage: auth,
-  modelRegistry: models,
+	sessionManager: SessionManager.inMemory(),
+	authStorage: auth,
+	modelRegistry: models,
 });
 await session.prompt("list .ts files");
 ```
@@ -653,6 +655,7 @@ $ omp --mode rpc --no-session
 `omp acp`
 
 The [Agent Client Protocol](https://github.com/zed-industries/agent-client-protocol) over JSON-RPC. When the editor advertises capabilities, tool I/O routes through it and writes are gated by `session/request_permission`.
+On SIGTERM or SIGHUP, `omp acp` records its active turn as interrupted. `omp --restore` can resume it.
 
 | omp tool     | ACP route                           |
 | ------------ | ----------------------------------- |
@@ -675,7 +678,7 @@ An extension is a TypeScript module. Same tool API, same slash-command registry,
 
 ### Discovery
 
-On first run omp inherits whatever is already on disk: rules, skills, and MCP servers from `.claude`, `.cursor`, `.windsurf`, `.gemini`, `.codex`, `.cline`, `.github/copilot`, and `.vscode`. No migration script.
+omp picks up project-level context, skills, commands, and MCP servers from `.claude`, `.codex`, `.opencode`/`opencode.json`, `.agents`, and standalone `AGENTS.md`/`CLAUDE.md`. Other tools' home-directory config is never read.
 
 ### Extensibility
 
@@ -697,7 +700,7 @@ Opening a repository loads its project inputs by design: settings, extensions, h
 
 ```yaml
 mcp:
-  enableProjectConfig: false
+   enableProjectConfig: false
 ```
 
 Use `--no-extensions` to skip ambient extension discovery; or use `--trusted-extension /absolute/path/to/file.ts` for an exact extension allowlist. `--no-tools` disables built-in tools, but project tool modules remain a separate discovery surface. These flags narrow inputs without changing the repository-trust model.
@@ -705,6 +708,12 @@ Use `--no-extensions` to skip ambient extension discovery; or use `--trusted-ext
 ---
 
 ## Development
+
+### 环境要求
+
+- Bun 1.4.4 或更高版本
+- Git
+- 构建 Rust/N-API addon 所需的 Rust、Bazel 与平台编译工具链
 
 ### Getting started from source
 
@@ -723,6 +732,10 @@ bun run dev
 ```sh
 bun run build:native
 ```
+
+### Nix 构建
+
+`nix build .#omp` 构建可分发包。Wayland screencast 默认关闭，可用 `omp.override { withWaylandScreencast = true; }` 启用。发布默认使用 fat LTO；本地重建可用 `omp.override { withFatLto = false; }` 改用 thin LTO。Rust 依赖和 native addon 分别构建，因此 Rust 修改复用已编译依赖，TypeScript 修改复用 addon。依赖变更后使用 `bun run gen:nix` 从 `bun.lock` 更新 `nix/bun.nix`；发布流程也会生成它。
 
 ### 验证
 
@@ -751,6 +764,10 @@ bun --cwd=packages/coding-agent test test/<file>.test.ts
 架构、目录地图和贡献约定见
 [packages/coding-agent/DEVELOPMENT.md](packages/coding-agent/DEVELOPMENT.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
+#### Apple Silicon Nix 构建
+
+Apple Silicon 的 `nix build .#omp` 使用 nixpkgs Swift 编译器与 `apple-sdk_27` 构建 Apple Foundation Models bridge，不使用宿主 Xcode/Command Line Tools，也不在失败时发布缺失 bridge 的包。两者只参与构建；运行仍需 macOS 27+、符合条件的设备以及开启 Apple Intelligence。显式不构建 bridge 时使用 `omp.override { withAppleFm = false; }`。
+
 ## 仓库结构
 
 | 路径 | 职责 |
@@ -762,6 +779,7 @@ bun --cwd=packages/coding-agent test test/<file>.test.ts
 | `packages/tui` | 差分终端渲染器与 UI 组件 |
 | `packages/natives` / `crates/*` | Rust/N-API 原生能力、shell、AST、搜索和桌面集成 |
 | `packages/collab-web` | 协作会话 Web 客户端与 relay |
+| `packages/tauri-shell` | Windows/macOS/Linux 桌面壳，通过真实 `rpc-ui` desktop host 连接同一 AgentSession |
 | `packages/utils` | 日志、流、路径、进程和环境等共享工具 |
 | `python/omp-rpc` / `python/robomp` | Python RPC 客户端与 Robomp 服务 |
 
@@ -776,7 +794,7 @@ bun --cwd=packages/coding-agent test test/<file>.test.ts
 | **[@oh-my-pi/pi-catalog](packages/catalog)**                                  | Model catalog: bundled model database, provider descriptors, and identity   |
 | **[@oh-my-pi/pi-agent-core](packages/agent)**                                 | Agent runtime with tool calling and state management                        |
 | **[@oh-my-pi/pi-coding-agent](packages/coding-agent)**                        | Interactive coding agent CLI and SDK                                        |
-| **[@oh-my-pi/pi-tui](packages/tui)**                                          | Terminal UI library with differential rendering                             |
+| **[@oh-my-pi/pi-tui](packages/tui)**                                            | Terminal UI library: one component tree, rendered as rows or natively (TSP) |
 | **[@oh-my-pi/pi-natives](packages/natives)**                                  | N-API bindings for grep, shell, image, text, syntax highlighting, and more  |
 | **[@oh-my-pi/omp-stats](packages/stats)**                                     | Local observability dashboard for AI usage statistics                       |
 | **[@oh-my-pi/omptype](packages/omptype)**                                     | ArkType-compatible schema validation with lazy JIT compilation              |
@@ -790,17 +808,16 @@ bun --cwd=packages/coding-agent test test/<file>.test.ts
 
 ### Rust Crates
 
-| Crate                                              | Description                                                                                         |
-| -------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| **[pi-natives](crates/pi-natives)**                | Core Rust native addon (N-API `cdylib`) used by `@oh-my-pi/pi-natives`; aggregates the crates below |
-| **[pi-shell](crates/pi-shell)**                    | Embedded shell / PTY / process management split out of `pi-natives` (wraps `brush-*`)               |
-| **[pi-ast](crates/pi-ast)**                        | tree-sitter-based code summarizer and AST utilities (50+ language grammars)                         |
-| **[pi-iso](crates/pi-iso)**                        | Task isolation backend resolver: APFS clones, btrfs/zfs reflinks, overlayfs, projfs, rcopy          |
-| **[pi-voice](crates/pi-voice)**                    | Audio capture/playback, Opus codecs, and live WebRTC streaming primitives                           |
-| **[pi-walker](crates/pi-walker)**                  | Parallel ignore-aware filesystem walker with the scan cache shared by grep, glob, and workspace     |
-| **[pi-edit](crates/pi-edit)**                      | Edit engine behind the `edit` tool: line-anchored patch/hashline modes, streaming previews, atomic apply |
-| **[brush-core](crates/vendor/brush-core)**         | Vendored fork of [brush-shell](https://github.com/reubeno/brush) for embedded bash execution        |
-| **[pi-builtins](crates/pi-builtins)**              | Bash builtins (cd, echo, test, printf, read, export, …) plus 67 in-process command-line utilities |
+| Crate                                      | Description                                                                                              |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------- |
+| **[omp-natives](crates/natives)**        | Core Rust native addon (N-API `cdylib`) used by `@oh-my-pi/pi-natives`; aggregates the crates below      |
+| **[omp-shell](crates/shell)**            | Embedded bash 5.3 engine (parser, VM, process spawning, sessions), PTY, and process management           |
+| **[omp-ast](crates/ast)**                | tree-sitter-based code summarizer and AST utilities (50+ language grammars)                              |
+| **[omp-iso](crates/iso)**                | Task isolation backend resolver: APFS clones, btrfs/zfs reflinks, overlayfs, projfs, rcopy               |
+| **[omp-voice](crates/voice)**            | Audio capture/playback, Opus codecs, and live WebRTC streaming primitives                                |
+| **[omp-xfs](crates/xfs)**          | Parallel ignore-aware walker, directory-listing cache, glob, and content search for natives + shell      |
+| **[omp-edit](crates/edit)**              | Edit engine behind the `edit` tool: line-anchored patch/hashline modes, streaming previews, atomic apply |
+| **[omp-builtins](crates/builtins)**      | 67 in-process command-line utilities plus process builtins (ps, top, pgrep, pkill, …)                    |
 
 ## Contributing
 
@@ -819,6 +836,13 @@ guidelines on contributing.
 OMP 使用 [MIT License](LICENSE)。第三方与 vendored 代码继续遵循各自许可证；完整归属见
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) 及组件目录内的许可证文件。
 
+第三方和 vendored 代码（包括 `crates/builtins/LICENSE` 标识的部分）继续遵循原许可证。CLI、native addon 与 Robomp 分别维护自己的 `THIRD-PARTY-NOTICES.txt`；`omp --license` 显示 CLI 与 addon 的许可证。
+
 - © 2025 Mario Zechner
 - © 2025-2026 Can Bölük
 - © 2026 [Stencil Labs, Inc.](https://stencil.so)
+
+- [Fork releases](https://github.com/LambdaExpress/oh-my-pi/releases)
+- [上游 OMP](https://omp.sh)
+- [Stencil Labs](https://stencil.so)
+- [贡献指南](CONTRIBUTING.md)

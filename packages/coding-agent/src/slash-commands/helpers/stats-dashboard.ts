@@ -1,4 +1,5 @@
 import * as stats from "@oh-my-pi/omp-stats";
+import { openTernPage } from "../../tools/browser/tern/user-page";
 import * as openUtils from "../../utils/open";
 import { t } from "../../i18n";
 
@@ -72,8 +73,9 @@ export function parseStatsDashboardArgs(args: string): StatsDashboardArgs | { er
 }
 
 /**
- * Start (or reuse) the dashboard and open it, without waiting for ingest: the
- * server syncs sessions in the background and streams progress to the page.
+ * Start (or reuse) the dashboard and open it (in a Tern pane, in a browser
+ * block beside omp's; elsewhere in the system browser), without waiting for
+ * ingest: the server syncs sessions in the background and streams progress to the page.
  * `judge` powers the Frustration page's judge runs; a later launch replaces
  * the registered one, so the dashboard always judges through the most recent
  * session.
@@ -93,7 +95,9 @@ export async function launchStatsDashboard(
 	}
 
 	const url = stats.formatStatsDashboardUrl(activeStatsServer.hostname, activeStatsServer.port);
-	openUtils.openPath(url);
+	const page = await openTernPage(url, "beside");
+	if (page) page.disconnect();
+	else openUtils.openPath(url);
 
 	const serverLine = requestedAddressIgnored
 		? t("Dashboard already running at: {url} (requested {host}:{port} ignored)", {
@@ -107,11 +111,4 @@ export async function launchStatsDashboard(
 		url,
 		message: t("{serverLine} (sessions sync in the background)", { serverLine }),
 	};
-}
-
-export function stopStatsDashboard(): void {
-	if (!activeStatsServer) return;
-	activeStatsServer.stop();
-	activeStatsServer = undefined;
-	stats.closeDb();
 }

@@ -1,7 +1,9 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { getThemeByName, setThemeInstance, type Theme } from "@oh-my-pi/pi-tui/theme";
-import { sshTransferToolRenderer } from "@oh-my-pi/pi-coding-agent/tools/ssh-transfer";
-import { formatSshTransferSummary, type SshTransferToolDetails } from "@oh-my-pi/pi-tui/tools/ssh-transfer-summary";
+import { describe, expect, it } from "bun:test";
+import { toolCall, toolCallText } from "../helpers/tool-text";
+import {
+	formatSshTransferSummary,
+	type SshTransferToolDetails,
+} from "@oh-my-pi/pi-coding-agent/tools/ssh-transfer-summary";
 
 function transferDetails(overrides: Partial<SshTransferToolDetails> = {}): SshTransferToolDetails {
 	return {
@@ -21,15 +23,6 @@ function transferDetails(overrides: Partial<SshTransferToolDetails> = {}): SshTr
 }
 
 describe("SSH transfer rendering", () => {
-	let uiTheme: Theme;
-
-	beforeAll(async () => {
-		const loaded = await getThemeByName("dark");
-		if (!loaded) throw new Error("theme unavailable");
-		uiTheme = loaded;
-		setThemeInstance(loaded);
-	});
-
 	it("renders a deterministic bar, percentage, size, and speed", () => {
 		const summary = formatSshTransferSummary(transferDetails());
 		expect(summary).toContain("█████░░░░░  50.0%");
@@ -56,13 +49,13 @@ describe("SSH transfer rendering", () => {
 
 	it("keeps every ANSI-stripped line within a narrow render width", () => {
 		const width = 34;
-		const component = sshTransferToolRenderer.renderResult(
-			{ content: [{ type: "text", text: "ignored" }], details: transferDetails() },
-			{ expanded: false, isPartial: true },
-			uiTheme,
-			{ op: "upload", host: "fixture" },
-		);
-		const lines = component.render(width).map(line => Bun.stripANSI(line));
+		const call = toolCall({
+			name: "ssh_transfer",
+			args: { op: "upload", host: "fixture" },
+			result: { content: [{ type: "text", text: "ignored" }], details: transferDetails() },
+			partial: true,
+		});
+		const lines = toolCallText(call, width).split("\n");
 		expect(lines.every(line => Bun.stringWidth(line) <= width)).toBe(true);
 		expect(lines.join("\n")).toContain("50.0%");
 	});

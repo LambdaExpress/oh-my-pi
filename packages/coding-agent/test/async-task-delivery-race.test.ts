@@ -50,11 +50,15 @@ describe("task completion delivery across wait boundaries", () => {
 	function toolSession(): ToolSession {
 		return {
 			cwd: temp.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
 			settings: Settings.isolated({ "launch.enabled": false }),
 			asyncJobManager: manager,
 			agentRegistry: AgentRegistry.global(),
 			getAgentId: () => "Main",
-		} as unknown as ToolSession;
+			getAgentSession: () => session,
+		};
 	}
 
 	async function createParent(handler: MockHandler = { content: ["acknowledged"] }) {
@@ -174,6 +178,7 @@ describe("task completion delivery across wait boundaries", () => {
 		const entered = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const queued = Promise.withResolvers<void>();
+		const resumed = Promise.withResolvers<void>();
 		let calls = 0;
 		const { active } = await createParent(async () => {
 			if (++calls === 1) {
@@ -186,7 +191,10 @@ describe("task completion delivery across wait boundaries", () => {
 		let queuedCount = 0;
 		vi.spyOn(active.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
 			const receipt = enqueue(kind, entry);
-			if (kind === "async-result" && ++queuedCount === 2) queued.resolve();
+			if (kind === "async-result") {
+				if (++queuedCount === 2) queued.resolve();
+				if (queuedCount === 3) resumed.resolve();
+			}
 			return receipt;
 		});
 		const turn = active.prompt("continue independent work");
@@ -202,14 +210,22 @@ describe("task completion delivery across wait boundaries", () => {
 			await turn;
 			await active.waitForIdle();
 			expect(await manager.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
+			expect(deliveredIds().sort()).toEqual(watched ? [second] : [first, second].sort());
+			expect(manager.isJobResultConsumed(first)).toBe(!watched);
+			expect(manager.isJobResultConsumed(second)).toBe(true);
+			if (watched) expect(manager.hasJobDelivery(first)).toBe(true);
+			manager.unwatchJobs([first, second]);
+			if (watched) await resumed.promise;
+			// Idle completions coalesce for a full second; await the owning session's real delivery turn first.
+			await active.waitForIdle();
+			expect(await manager.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
 			expect(deliveredIds().sort()).toEqual([first, second].sort());
 			expect(manager.isJobResultConsumed(first)).toBe(true);
-			expect(manager.isJobResultConsumed(second)).toBe(true);
-			manager.unwatchJobs([first, second]);
 			await manager.drainDeliveries({ timeoutMs: 1_000 });
 			expect(deliveredIds().sort()).toEqual([first, second].sort());
 		} finally {
 			release.resolve();
+			manager.unwatchJobs(manager.getAllJobs().map(job => job.id));
 			await turn;
 		}
 	});
@@ -225,13 +241,20 @@ describe("task completion delivery across wait boundaries", () => {
 			}),
 		);
 		const { active } = await createParent();
+		const resumed = Promise.withResolvers<void>();
+		const enqueue = active.yieldQueue.enqueueWithReceipt.bind(active.yieldQueue);
+		vi.spyOn(active.yieldQueue, "enqueueWithReceipt").mockImplementation((kind, entry) => {
+			const receipt = enqueue(kind, entry);
+			if (kind === "async-result") resumed.resolve();
+			return receipt;
+		});
 		const formatting = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const allocate = active.sessionManager.allocateArtifactPath.bind(active.sessionManager);
-		vi.spyOn(active.sessionManager, "allocateArtifactPath").mockImplementation(async kind => {
+		vi.spyOn(active.sessionManager, "allocateArtifactPath").mockImplementation(async () => {
 			formatting.resolve();
 			await release.promise;
-			return allocate(kind);
+			return allocate();
 		});
 		const id = manager.register("task", "large report", async () => "x".repeat(ASYNC_INLINE_RESULT_MAX_CHARS + 1), {
 			ownerId: "Main",
@@ -242,11 +265,17 @@ describe("task completion delivery across wait boundaries", () => {
 			release.resolve();
 			await deferred.promise;
 			expect(manager.isJobResultConsumed(id)).toBe(false);
+			expect(manager.hasJobDelivery(id)).toBe(true);
+			expect(deliveredIds()).toEqual([]);
 			manager.unwatchJobs([id]);
-			expect(await manager.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
+			await resumed.promise;
 			await active.waitForIdle();
+			expect(await manager.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
 			expect(deliveredIds()).toEqual([id]);
 			expect(manager.isJobResultConsumed(id)).toBe(true);
+			expect(manager.hasJobDelivery(id)).toBe(false);
+			expect(await manager.drainDeliveries({ timeoutMs: 1_000 })).toBe(true);
+			expect(deliveredIds()).toEqual([id]);
 		} finally {
 			release.resolve();
 			manager.unwatchJobs([id]);
@@ -264,44 +293,75 @@ describe("task completion delivery across wait boundaries", () => {
 			gate.resolve("worker report");
 			const result = await long;
 			expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "completed", resultText: "worker report" });
-			expect(text(result)).toContain("Delivery: received by this wait.");
 			expect(manager.isJobResultConsumed(id)).toBe(true);
+			expect(manager.hasJobDelivery(id)).toBe(false);
 			await manager.drainDeliveries({ timeoutMs: 1_000 });
 			await active.waitForIdle();
 			expect(deliveredIds()).toEqual([]);
-			await expect(wait.execute("again", { timeoutMs: 0 })).rejects.toThrow("Nothing to wait for");
+			const repeated = await wait.execute("again", { timeoutMs: 0 });
+			expect(repeated.details?.jobs).toEqual([]);
+			expect(repeated.useless).toBe(true);
 		} finally {
 			gate.resolve("worker report");
 		}
 	});
 
-	it("auto-delivers once when IRC wins a photo-finish with the watched completion", async () => {
+	it("auto-delivers once when a real IRC message interrupts the watched completion", async () => {
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const { active, wait } = await createParent(async () => {
+			entered.resolve();
+			await release.promise;
+			return { content: ["acknowledged"] };
+		});
 		const delivered: string[] = [];
+		const incoming: CustomMessage[] = [];
+		const unsubscribe = active.subscribe(event => {
+			if (event.type === "irc_message") incoming.push(event.message);
+		});
 		const committed = Promise.withResolvers<void>();
 		manager.registerDeliverySink("Main", async (_id, result) => {
 			await committed.promise;
 			delivered.push(result);
 		});
 		const registry = AgentRegistry.global();
-		registry.register({ id: "Main", displayName: "Main", kind: "main", session: null });
+		registry.register({ id: "Main", displayName: "Main", kind: "main", session: active });
 		registry.register({ id: "Peer", displayName: "Peer", kind: "sub", parentId: "Main", session: null });
 		const gate = Promise.withResolvers<string>();
-		const id = manager.register("task", "worker", () => gate.promise, { ownerId: "Main" });
+		const turn = active.prompt("continue independent work");
 		try {
-			const waiting = new WaitTool(toolSession()).execute("irc-race", { timeoutMs: 0 });
+			await entered.promise;
+			const id = manager.register("task", "worker", () => gate.promise, { ownerId: "Main" });
+			const waiting = wait.execute("irc-race", { timeoutMs: 0 });
 			const message = IrcBus.global().send({ from: "Peer", to: "Main", body: "handoff message" });
 			gate.resolve("worker report");
 			expect((await message).outcome).toBe("injected");
 			const result = await waiting;
-			expect(result.details?.waited).toMatchObject({ from: "Peer", body: "handoff message" });
+			expect(result.details?.interrupted).toBe(true);
+			expect(incoming).toHaveLength(1);
+			expect(incoming[0]?.details).toMatchObject({ from: "Peer", message: "handoff message" });
+			expect(text(result)).not.toContain("handoff message");
 			expect(manager.isJobResultConsumed(id)).toBe(false);
 			committed.resolve();
 			await manager.drainDeliveries({ timeoutMs: 1_000 });
 			expect(delivered).toEqual(["worker report"]);
 			expect(manager.isJobResultConsumed(id)).toBe(true);
+			release.resolve();
+			await turn;
+			await active.waitForIdle();
+			expect(
+				active.agent.state.messages.filter(
+					record => record.role === "custom" && record.customType === "irc:incoming",
+				),
+			).toEqual([
+				expect.objectContaining({ details: expect.objectContaining({ from: "Peer", message: "handoff message" }) }),
+			]);
 		} finally {
 			gate.resolve("worker report");
 			committed.resolve();
+			release.resolve();
+			await turn;
+			unsubscribe();
 		}
 	});
 
@@ -316,7 +376,9 @@ describe("task completion delivery across wait boundaries", () => {
 		expect(text(recovered)).toContain("not auto-delivered; recovered by this snapshot");
 		expect(recovered.details?.jobs?.[0]?.resultText).toBe("recoverable report");
 		expect(manager.isJobResultConsumed(id)).toBe(true);
-		await expect(wait.execute("again", { timeoutMs: 0 })).rejects.toThrow("Nothing to wait for");
+		const repeated = await wait.execute("again", { timeoutMs: 0 });
+		expect(repeated.details?.jobs).toEqual([]);
+		expect(repeated.useless).toBe(true);
 	});
 
 	it("does not consume a discarded sink attempt that never reached the parent", async () => {

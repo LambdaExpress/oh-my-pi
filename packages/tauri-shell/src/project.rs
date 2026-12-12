@@ -164,7 +164,7 @@ pub async fn switch_project(app: &AppHandle, new_dir: &Path) -> Result<(), Strin
 	let exit_cb = move |code: i32| {
 		let _ = app2
 			.dialog()
-			.message(format!("omp core 已退出（code {code}）"))
+			.message(format!("omp RPC 已退出（code {code}）"))
 			.show(|_| {});
 		let app2 = app2.clone();
 		tauri::async_runtime::spawn(async move {
@@ -208,7 +208,7 @@ pub async fn switch_project(app: &AppHandle, new_dir: &Path) -> Result<(), Strin
 		},
 		Ok(false) => Ok(()),
 		Err(e) => {
-			let msg = format!("无法启动 omp core：{e}");
+			let msg = format!("无法启动 omp RPC：{e}");
 			let _ = app.dialog().message(msg.clone()).show(|_| {});
 			Err(msg)
 		},

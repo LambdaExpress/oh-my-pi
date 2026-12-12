@@ -15,10 +15,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $which } from "@oh-my-pi/pi-utils";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { t } from "../i18n";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { GallerySection } from "./gallery-cli";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 /** Nerd Font family so the gallery's icon glyphs (PUA) render instead of tofu. */
 export const DEFAULT_SCREENSHOT_FONT = "JetBrainsMono Nerd Font";
@@ -197,9 +197,10 @@ function buildTape(args: TapeArgs): string {
  * never consulted — it is filler to satisfy VHS's theme schema.
  */
 function buildVhsTheme(): string {
-	const background = parseAnsiRgb(theme.getBgAnsi("statusLineBg")) ?? (theme.isLight ? "#ffffff" : "#1a1a1a");
-	const foreground = theme.isLight ? "#1a1a1a" : "#d4d4d4";
-	const selection = theme.isLight ? "#c8d6ff" : "#404862";
+	const theme = currentTheme();
+	const background = parseAnsiRgb(theme.bgSgr("statusLineBg")) ?? (theme.dark ? "#1a1a1a" : "#ffffff");
+	const foreground = theme.dark ? "#d4d4d4" : "#1a1a1a";
+	const selection = theme.dark ? "#404862" : "#c8d6ff";
 	return JSON.stringify({
 		name: "omp-gallery",
 		background,

@@ -23,10 +23,14 @@ import type {
 	EmulatorStopResult,
 	EmulatorWaitUntil,
 } from "@oh-my-pi/pi-coding-agent/adb/emulator-manager";
+import { toolCall, toolCallText } from "../helpers/tool-text";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { getThemeByName } from "@oh-my-pi/pi-tui/theme";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import {
 	AdbTool,
@@ -34,13 +38,11 @@ import {
 	type AdbToolDetails,
 	adbApproval,
 	type adbSchema,
-	adbToolRenderer,
 } from "@oh-my-pi/pi-coding-agent/tools/adb";
 import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
-import { formatStatusIcon } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 
 const SERIAL = "emulator serial 5554";
 const OTHER_SERIAL = "physical serial 2";
@@ -247,29 +249,26 @@ function text(result: { content: Array<{ type: string; text?: string }> }): stri
 		.join("\n");
 }
 
-async function theme() {
-	const result = await getThemeByName("dark");
-	if (!result) throw new Error("Expected dark theme");
-	return result;
-}
-
-function render(component: { render(width: number): readonly string[] }, width = 160): string {
-	return Bun.stripANSI(component.render(width).join("\n"));
-}
-
 function dynamicApproval(tool: AdbTool, args: unknown) {
 	if (typeof tool.approval !== "function") throw new Error("Expected adb approval to be dynamic");
 	return tool.approval(args as never);
 }
 
-function approvalWrapper(tool: AdbTool): ExtensionToolWrapper<typeof adbSchema, AdbToolDetails> {
-	return new ExtensionToolWrapper<typeof adbSchema, AdbToolDetails>(tool, {
-		sessionId: "adb-approval-test",
-		consumeToolCallEmitted: () => false,
-		hasHandlers: () => false,
-		hasUI: () => false,
-		runScoped: <T>(fn: () => T): T => fn(),
-	} as unknown as ExtensionRunner);
+function createToolContext(
+	sessionManager: SessionManager,
+	modelRegistry: ModelRegistry,
+	settings: Settings,
+	controller: AbortController,
+): AgentToolContext {
+	return {
+		sessionManager,
+		modelRegistry,
+		model: undefined,
+		isIdle: () => true,
+		hasQueuedMessages: () => false,
+		abort: () => controller.abort(),
+		settings,
+	};
 }
 
 describe("AdbTool discovery and contract", () => {
@@ -450,11 +449,8 @@ describe("AdbTool UI interaction", () => {
 		const clicked = await fake.tool.execute("click", { op: "click", device: SERIAL, selector: { ref: ref! } });
 		expect(clicked.details?.inputDispatch).toBe("unconfirmed");
 		expect(fake.adbCalls.at(-1)?.args).toEqual(["-s", SERIAL, "shell", "input", "tap", "60", "50"]);
-		const uiTheme = await theme();
-		const rendered = render(adbToolRenderer.renderResult(clicked, { expanded: false, isPartial: false }, uiTheme));
-		expect(rendered).toContain(Bun.stripANSI(formatStatusIcon("warning", uiTheme)));
-		expect(rendered).not.toContain(Bun.stripANSI(formatStatusIcon("success", uiTheme)));
-
+		expect(text(clicked)).toMatch(/not.*confirm|unconfirmed/i);
+		expect(text(clicked)).toMatch(/do not (?:repeat|retry).*automatically/i);
 		const next = await fake.tool.execute("observe-again", { op: "observe", device: SERIAL });
 		const nextRef = next.details?.observation?.elements[0]?.ref;
 		const navigated = await fake.tool.execute("navigate", {
@@ -795,51 +791,72 @@ describe("AdbTool approval", () => {
 
 	it("gates real wrapped start/install execution before fake mutations", async () => {
 		const fake = harness();
-		const wrapped = approvalWrapper(fake.tool);
 		const settings = Settings.isolated({ "tools.approvalMode": "write" });
-		const context = { settings } as AgentToolContext;
-		const calls = [
-			{ id: "start", args: { op: "start", avd: "AVD with spaces" } },
-			{ id: "install", args: { op: "install", apkPath: "app debug.apk" } },
-		] as const;
-
-		for (const call of calls) {
-			await expect(wrapped.execute(`write-${call.id}`, call.args, undefined, undefined, context)).rejects.toThrow(
-				/requires approval but no interactive UI available/,
+		const cwd = await temporaryDirectory();
+		const sessionManager = SessionManager.inMemory(cwd);
+		const authStorage = await AuthStorage.create(":memory:");
+		try {
+			const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { settings });
+			const runner = new ExtensionRunner(
+				[],
+				new ExtensionRuntime(),
+				cwd,
+				sessionManager,
+				modelRegistry,
+				undefined,
+				settings,
 			);
-		}
-		expect(fake.managerCalls.start).toHaveLength(0);
-		expect(fake.managerCalls.status).toHaveLength(0);
-		expect(fake.adbCalls).toHaveLength(0);
+			const wrapped = new ExtensionToolWrapper<typeof adbSchema, AdbToolDetails>(fake.tool, runner);
+			const controller = new AbortController();
+			const context = createToolContext(sessionManager, modelRegistry, settings, controller);
+			const calls = [
+				{ id: "start", args: { op: "start", avd: "AVD with spaces" } },
+				{ id: "install", args: { op: "install", apkPath: "app debug.apk" } },
+			] as const;
 
-		settings.override("tools.approvalMode", "yolo");
-		for (const call of calls) {
-			await wrapped.execute(`yolo-${call.id}`, call.args, undefined, undefined, context);
-		}
-		expect(fake.managerCalls.start).toHaveLength(1);
-		expect(fake.managerCalls.status).toEqual([undefined]);
-		expect(fake.adbCalls).toHaveLength(1);
-		expect(fake.adbCalls[0]?.args).toEqual(["-s", SERIAL, "install", "app debug.apk"]);
+			for (const call of calls) {
+				await expect(
+					wrapped.execute(`write-${call.id}`, call.args, controller.signal, undefined, context),
+				).rejects.toThrow(/requires approval but no interactive UI available/);
+			}
+			expect(fake.managerCalls.start).toHaveLength(0);
+			expect(fake.managerCalls.status).toHaveLength(0);
+			expect(fake.adbCalls).toHaveLength(0);
+			expect(runner.approvalBroker.list()).toEqual([]);
 
-		settings.override("tools.approval", { adb: "prompt" });
-		for (const call of calls) {
-			await expect(wrapped.execute(`prompt-${call.id}`, call.args, undefined, undefined, context)).rejects.toThrow(
-				/requires approval but no interactive UI available/,
-			);
-		}
-		expect(fake.managerCalls.start).toHaveLength(1);
-		expect(fake.managerCalls.status).toEqual([undefined]);
-		expect(fake.adbCalls).toHaveLength(1);
+			settings.override("tools.approvalMode", "yolo");
+			for (const call of calls) {
+				await wrapped.execute(`yolo-${call.id}`, call.args, controller.signal, undefined, context);
+			}
+			expect(fake.managerCalls.start).toHaveLength(1);
+			expect(fake.managerCalls.status).toEqual([undefined]);
+			expect(fake.adbCalls).toHaveLength(1);
+			expect(fake.adbCalls[0]?.args).toEqual(["-s", SERIAL, "install", "app debug.apk"]);
 
-		settings.override("tools.approval", { adb: "deny" });
-		for (const call of calls) {
-			await expect(wrapped.execute(`deny-${call.id}`, call.args, undefined, undefined, context)).rejects.toThrow(
-				/blocked by user policy/,
-			);
+			settings.override("tools.approval", { adb: "prompt" });
+			for (const call of calls) {
+				await expect(
+					wrapped.execute(`prompt-${call.id}`, call.args, controller.signal, undefined, context),
+				).rejects.toThrow(/requires approval but no interactive UI available/);
+			}
+			expect(fake.managerCalls.start).toHaveLength(1);
+			expect(fake.managerCalls.status).toEqual([undefined]);
+			expect(fake.adbCalls).toHaveLength(1);
+
+			settings.override("tools.approval", { adb: "deny" });
+			for (const call of calls) {
+				await expect(
+					wrapped.execute(`deny-${call.id}`, call.args, controller.signal, undefined, context),
+				).rejects.toThrow(/blocked by user policy/);
+			}
+			expect(fake.managerCalls.start).toHaveLength(1);
+			expect(fake.managerCalls.status).toEqual([undefined]);
+			expect(fake.adbCalls).toHaveLength(1);
+			expect(runner.approvalBroker.list()).toEqual([]);
+		} finally {
+			await sessionManager.close();
+			authStorage.close();
 		}
-		expect(fake.managerCalls.start).toHaveLength(1);
-		expect(fake.managerCalls.status).toEqual([undefined]);
-		expect(fake.adbCalls).toHaveLength(1);
 	});
 });
 
@@ -1101,122 +1118,41 @@ describe("AdbTool conditional Android SDK lifecycle", () => {
 	);
 });
 
-describe("AdbTool renderer", () => {
-	it("renders partial, queued, running, successful, and failed merged lifecycle states", async () => {
-		const uiTheme = await theme();
-		expect(adbToolRenderer.mergeCallAndResult).toBe(true);
-		expect(adbToolRenderer.renderCallBeforeExecution).toBe(true);
-
-		const partial = render(
-			adbToolRenderer.renderCall(
-				{ __partialJson: `{"op":"shell","device":"${SERIAL}","command":"echo partial` },
-				{ expanded: false, isPartial: true, executionStarted: false },
-				uiTheme,
-			),
-		);
-		expect(partial).toContain("ADB");
-		expect(partial).toContain("shell");
-		expect(partial).toContain("echo partial");
-		expect(partial).toContain(Bun.stripANSI(formatStatusIcon("pending", uiTheme)));
-
-		const running = render(
-			adbToolRenderer.renderResult(
-				{ content: [{ type: "text", text: "streaming log line" }], details: { op: "logcat", serial: SERIAL } },
-				{ expanded: false, isPartial: true, spinnerFrame: 1, executionStarted: true },
-				uiTheme,
-				{ op: "logcat", device: SERIAL, follow: true },
-			),
-		);
-		expect(running).toContain("ADB");
-		expect(running).toContain("logcat");
-		expect(running).toContain("streaming log line");
-		expect(running).toContain(Bun.stripANSI(formatStatusIcon("running", uiTheme, 1)));
-
-		const success = render(
-			adbToolRenderer.renderResult(
-				{ content: [{ type: "text", text: "Success" }], details: { op: "install", serial: SERIAL } },
-				{ expanded: false, isPartial: false },
-				uiTheme,
-				{ op: "install", device: SERIAL, apkPath: "app debug.apk" },
-			),
-		);
-		expect(success).toContain("install");
-		expect(success).toContain("Success");
-		expect(success).toContain(Bun.stripANSI(formatStatusIcon("success", uiTheme)));
-
-		const failure = render(
-			adbToolRenderer.renderResult(
-				{
-					content: [{ type: "text", text: "permission denied" }],
-					details: { op: "push", serial: SERIAL },
-					isError: true,
-				},
-				{ expanded: true, isPartial: false },
-				uiTheme,
-				{ op: "push", device: SERIAL, localPath: "local path", remotePath: "/remote path" },
-			),
-		);
-		expect(failure).toContain("push");
-		expect(failure).toContain("permission denied");
-		expect(failure).toContain(Bun.stripANSI(formatStatusIcon("error", uiTheme)));
+describe("AdbTool transcript nodes", () => {
+	it.each([true, false])("preserves ADB operation, target and output in live/final nodes (partial:%s)", partial => {
+		const call = toolCall({
+			name: "adb",
+			args: { op: "logcat", device: SERIAL, follow: true },
+			partial,
+			expanded: true,
+			result: { content: [{ type: "text", text: "streaming log line" }], details: { op: "logcat", serial: SERIAL } },
+		});
+		const text = toolCallText(call, 100);
+		expect(text).toContain("logcat");
+		expect(text).toContain("streaming log line");
+		expect(text.split("\n").every(line => Bun.stringWidth(line) <= 100)).toBe(true);
 	});
-
-	it("renders start boot state, screenshot metadata, and collapsed/expanded output", async () => {
-		const uiTheme = await theme();
-		const start = render(
-			adbToolRenderer.renderResult(
-				{
-					content: [{ type: "text", text: "Started AVD with spaces; booted" }],
-					details: { op: "start", serial: SERIAL, avd: "AVD with spaces", state: "booted" },
-				},
-				{ expanded: false, isPartial: false },
-				uiTheme,
-				{ op: "start", avd: "AVD with spaces", waitUntil: "booted" },
-			),
-		);
-		expect(start).toContain("start");
-		expect(start).toContain("AVD with spaces");
-		expect(start).toContain("booted");
-
-		const screenshot = render(
-			adbToolRenderer.renderResult(
-				{
-					content: [{ type: "text", text: "Screenshot saved" }],
-					details: {
-						op: "screenshot",
-						serial: SERIAL,
-						path: "/tmp/adb shot.png",
-						mimeType: "image/png",
-						width: 1,
-						height: 1,
+	it("retains failure and boot state instead of a no-output fallback", () => {
+		for (const [op, output] of [
+			["push", "permission denied"],
+			["start", "Started AVD with spaces; booted"],
+		]) {
+			const rendered = toolCallText(
+				toolCall({
+					name: "adb",
+					args: { op, device: SERIAL },
+					expanded: true,
+					result: {
+						content: [{ type: "text", text: output }],
+						isError: op === "push",
+						details: { op, serial: SERIAL },
 					},
-				},
-				{ expanded: false, isPartial: false },
-				uiTheme,
-				{ op: "screenshot", device: SERIAL },
-			),
-		);
-		expect(screenshot).toContain("screenshot");
-		expect(screenshot).toContain("image/png");
-		expect(screenshot).toMatch(/1\s*[×x]\s*1/);
-
-		const output = Array.from({ length: 30 }, (_, index) => `adb output line ${index + 1}`).join("\n");
-		const result = {
-			content: [{ type: "text", text: output }],
-			details: { op: "shell", serial: SERIAL },
-		} satisfies { content: Array<{ type: string; text?: string }>; details: AdbToolDetails };
-		const args = { op: "shell", device: SERIAL, command: "long command" };
-		const collapsed = render(
-			adbToolRenderer.renderResult(result, { expanded: false, isPartial: false }, uiTheme, args),
-			100,
-		);
-		const expanded = render(
-			adbToolRenderer.renderResult(result, { expanded: true, isPartial: false }, uiTheme, args),
-			100,
-		);
-		expect(collapsed).toContain("adb output line 1");
-		expect(collapsed).not.toContain("adb output line 30");
-		expect(expanded).toContain("adb output line 1");
-		expect(expanded).toContain("adb output line 30");
+				}),
+				100,
+			);
+			expect(rendered).toContain(op);
+			expect(rendered).toContain(output);
+			expect(rendered).not.toContain("(no output)");
+		}
 	});
 });

@@ -7,26 +7,31 @@ import {
 	beginPendingDiskWrite,
 	endPendingDiskWrite,
 	ensureFileOpen,
-	FileChangeType,
 	getOrCreateClient,
+	holdSharedLsp,
 	notifyWorkspaceWatchedFiles,
 	reconcileFileFromDisk,
-	refreshFile,
 	sendRequest,
 	shutdownClientInstance,
 	syncContent,
 } from "@oh-my-pi/pi-coding-agent/lsp/client";
-import { configCache } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { configCache, getConfig } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { getDiagnosticsForFile } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp/tool";
-import type { Diagnostic, LspClient, ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
-import { fileToUri, uriToFile } from "@oh-my-pi/pi-coding-agent/lsp/utils";
+import {
+	type Diagnostic,
+	FileChangeType,
+	type LspClient,
+	type ServerConfig,
+} from "@oh-my-pi/pi-coding-agent/lsp/types";
+import { fileToUri, uriToFile } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { LspToolDetails } from "@oh-my-pi/pi-tui/tools/lsp";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import type { LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import { ptree, TempDir } from "@oh-my-pi/pi-utils";
 import { Project, ts } from "ts-morph";
 import { MessageFramer } from "../../src/jsonrpc/message-framing";
+import * as stdioUpstream from "../../src/mcp/host/stdio-upstream";
 
 interface RpcMessage {
 	jsonrpc?: string;
@@ -81,6 +86,8 @@ interface PeerTrace {
 /** A real framed JSON-RPC peer backed by TypeScript's semantic checker, not canned diagnostics. */
 function installProtocolPeer(options: PeerOptions = {}): PeerTrace[] {
 	const peers: PeerTrace[] = [];
+	// The in-process peer owns the launch boundary; Windows shell wrappers must not change its server identity.
+	vi.spyOn(stdioUpstream, "resolveStdioSpawnCommand").mockImplementation(async (command, args) => [command, ...args]);
 	vi.spyOn(ptree, "spawn").mockImplementation(((commandLine, spawnOptions) => {
 		const command = String(commandLine[0]);
 		const cwd = String(spawnOptions?.cwd);
@@ -317,7 +324,7 @@ function installProtocolPeer(options: PeerOptions = {}): PeerTrace[] {
 					if (!workspaceSymbols || error) {
 						send({
 							id: message.id,
-							error: { code: -32601, message: error ?? "Unhandled method workspace/symbol" },
+							error: { code: error ? -32603 : -32601, message: error ?? "Unhandled method workspace/symbol" },
 						});
 						break;
 					}
@@ -406,17 +413,24 @@ describe("LSP 请求的一致工作区与依赖快照", () => {
 	let clients: LspClient[];
 	let server: ServerConfig;
 	let tool: LspTool;
+	let sharedLsp: { release(): void };
 
 	beforeAll(() => initTheme());
 	beforeEach(() => {
+		sharedLsp = holdSharedLsp(false);
 		directory = TempDir.createSync("@omp-lsp-request-consistency-");
 		clients = [];
 		server = { command: "fake-semantic-lsp", fileTypes: [".ts", ".rs"], rootMarkers: ["Cargo.toml"] };
-		configCache.set(directory.path(), { servers: { semantic: server } });
+		Object.assign(getConfig(directory.path()), {
+			servers: { semantic: server },
+			nested: undefined,
+			unresolved: undefined,
+		});
 		tool = new LspTool({ cwd: directory.path(), settings: Settings.isolated() } as ToolSession);
 	});
 	afterEach(async () => {
 		for (const client of clients) await shutdownClientInstance(client);
+		sharedLsp.release();
 		configCache.delete(directory.path());
 		vi.restoreAllMocks();
 		directory.removeSync();
@@ -461,7 +475,7 @@ describe("LSP 请求的一致工作区与依赖快照", () => {
 		expect(textOf(result)).toContain("source.ts:3:17");
 	});
 
-	test("enabled read-only tool plans can navigate imported references through xd://lsp", async () => {
+	test("explicitly granted read-only LSP tools navigate imported references without widening a restricted plan", async () => {
 		installProtocolPeer();
 		const source = path.join(directory.path(), "source.ts");
 		await Bun.write(source, "export function NavigateTarget() {}\n");
@@ -476,20 +490,35 @@ describe("LSP 请求的一致工作区与依赖快照", () => {
 			settings: Settings.isolated({ "memory.backend": "off", "autolearn.enabled": false }),
 			enableLsp: true,
 			lspReadOnly: true,
+			restrictToolNames: true,
 			taskDepth: 1,
 			skipPythonPreflight: true,
 			getSessionFile: () => null,
 			getSessionSpawns: () => null,
 		};
-		const tools = await createTools(session, ["read", "grep"]);
-		const write = tools.find(entry => entry.name === "write")!;
-		const result = await write.execute("readonly-navigate", {
-			path: "xd://lsp",
-			content: JSON.stringify({ action: "references", file: source, line: 1, symbol: "NavigateTarget" }),
+		expect((await createTools(session, ["read", "grep"])).some(entry => entry.name === "lsp")).toBe(false);
+		const tools = await createTools(session, ["read", "grep", "lsp"]);
+		expect(tools.some(entry => entry.name === "write")).toBe(false);
+		const lsp = tools.find(entry => entry.name === "lsp");
+		if (!lsp) throw new Error("Expected the explicitly granted LSP tool");
+		const result = await lsp.execute("readonly-navigate", {
+			action: "references",
+			file: source,
+			line: 1,
+			symbol: "NavigateTarget",
 		});
 		expect(result.isError).not.toBe(true);
 		expect(textOf(result)).toContain("main.ts:2:1");
 		expect(textOf(result)).toContain("2: NavigateTarget();");
+		await expect(
+			lsp.execute("readonly-rename", {
+				action: "rename",
+				file: source,
+				line: 1,
+				symbol: "NavigateTarget",
+				new_name: "ChangedTarget",
+			}),
+		).rejects.toThrow("disabled in this read-only session");
 	});
 
 	test("从未手动打开的引用调用方被外部编辑后，位置与源码片段都来自当前版本", async () => {
@@ -570,16 +599,6 @@ describe("LSP 请求的一致工作区与依赖快照", () => {
 		});
 		expect(changedDependency?.messages.join("\n")).toContain("(2305)");
 		expect(changedDependency?.messages.join("\n")).toContain("(2322)");
-	});
-
-	test("磁盘协调后的显式刷新不产生重复文档版本", async () => {
-		installProtocolPeer();
-		const { client, source } = await trackSource();
-		await Bun.write(source, currentDeclarations);
-		await reconcileFileFromDisk(client, source);
-		const version = client.openFiles.get(fileToUri(source))!.version;
-		await refreshFile(client, source);
-		expect(client.openFiles.get(fileToUri(source))!.version).toBe(version);
 	});
 
 	test("祖先会话的写入通知也更新嵌套工作区的导入声明覆盖层", async () => {
@@ -675,7 +694,7 @@ describe("LSP 请求的一致工作区与依赖快照", () => {
 			fileTypes: [".ts"],
 			rootMarkers: ["tsconfig.json"],
 		};
-		configCache.set(directory.path(), { servers });
+		getConfig(directory.path()).servers = servers;
 		const result = await tool.execute("workspace-projects", { action: "symbols", file: "*", query: "Target" });
 
 		expect(result.details?.success).toBe(true);
@@ -731,7 +750,7 @@ describe("LSP 请求的一致工作区与依赖快照", () => {
 		await Bun.write(source, "export function TargetSemantic() {}\n");
 		await Bun.write(path.join(root, "tsconfig.json"), "{}\n");
 		server = { command: "typescript-language-server", fileTypes: [".ts"], rootMarkers: ["tsconfig.json"] };
-		configCache.set(directory.path(), { servers: { typescript: server } });
+		getConfig(directory.path()).servers = { typescript: server };
 		const peers = installProtocolPeer({ workspaceSymbols: () => true, typeScriptProjectRoot: root });
 		clients.push(await getOrCreateClient(server, directory.path()));
 		const semantic = await getOrCreateClient(server, root);
@@ -757,7 +776,7 @@ describe("LSP 请求的一致工作区与依赖快照", () => {
 		await Bun.write(source, "export function TargetDisabled() {}\n");
 		await Bun.write(path.join(root, "tsconfig.json"), "{}\n");
 		server = { command: "typescript-language-server", fileTypes: [".ts"], rootMarkers: ["tsconfig.json"] };
-		configCache.set(directory.path(), { servers: { typescript: server } });
+		getConfig(directory.path()).servers = { typescript: server };
 		const peers = installProtocolPeer({
 			workspaceSymbols: () => true,
 			typeScriptProjectRoot: root,
@@ -809,13 +828,13 @@ describe("LSP 请求的一致工作区与依赖快照", () => {
 
 		const broken = { ...server, command: "broken-semantic-lsp" };
 		clients.push(await getOrCreateClient(broken, directory.path()));
-		configCache.set(directory.path(), { servers: { broken } });
+		getConfig(directory.path()).servers = { broken };
 		const failed = await tool.execute("workspace-failed", { action: "symbols", file: "*", query: "Actual" });
 		expect(failed.details?.success).toBe(false);
 		expect(textOf(failed)).toContain("semantic index unavailable");
 		expect(textOf(failed)).not.toContain("No symbols matching");
 
-		configCache.set(directory.path(), { servers: { semantic: server, broken } });
+		getConfig(directory.path()).servers = { semantic: server, broken };
 		const partial = await tool.execute("workspace-partial", { action: "symbols", file: "*", query: "Actual" });
 		expect(partial.details?.success).toBe(true);
 		expect(textOf(partial)).toContain("ActualSymbol");

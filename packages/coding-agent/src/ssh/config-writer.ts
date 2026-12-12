@@ -6,8 +6,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import type { SSHHostConfig } from "../capability/ssh";
 import { assertProxyJumpPasswordCompatible, normalizeProxyJump } from "./utils";
+
+/** Canonical SSH configuration, shared by persistent files, discovery, and session revisions. */
+export interface SSHHostConfig {
+	host: string;
+	username?: string;
+	port?: number;
+	proxyJump?: string;
+	keyPath?: string;
+	password?: string;
+	description?: string;
+	compat?: boolean;
+}
 
 export interface SSHConfigFile {
 	hosts?: Record<string, SSHHostConfig>;
@@ -177,12 +188,4 @@ export async function removeSSHHost(filePath: string, name: string): Promise<voi
 
 	// Write back
 	await writeSSHConfigFile(filePath, updated);
-}
-
-/**
- * List all host names in a config file.
- */
-export async function listSSHHosts(filePath: string): Promise<string[]> {
-	const config = await readSSHConfigFile(filePath);
-	return Object.keys(config.hosts ?? {});
 }

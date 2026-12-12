@@ -11,11 +11,19 @@ import type {
 	Usage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { isRecord, parseJsonlLenient } from "@oh-my-pi/pi-utils";
+import { directoryIsEnterable, isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveClaudePaths } from "../config/claude-paths";
 import { t } from "../i18n";
-import { collectForeignJsonRecords, type ForeignJsonRecord, readForeignJsonRecords } from "./foreign-session-jsonl";
-import type { ForeignSessionInfo, ForeignSessionStore } from "./foreign-session-store";
+import { recordForeignSessionImport } from "./foreign-session-import";
+import {
+	collectForeignJsonRecords,
+	type ForeignJsonRecord,
+	numberField,
+	readForeignJsonRecords,
+	stringField,
+	timestampMs,
+} from "./foreign-session-jsonl";
+import { emptyForeignUsage, type ForeignSessionInfo, type ForeignSessionStore } from "./foreign-session-store";
 import type { ModelChangeEntry, SessionMessageEntry } from "./session-entries";
 import { SessionManager } from "./session-manager";
 
@@ -32,34 +40,6 @@ interface ConvertedMessage {
 	readonly suffix: string;
 }
 
-const EMPTY_USAGE: Usage = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-function stringField(record: Record<string, unknown>, key: string): string | undefined {
-	const value = record[key];
-	return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-function numberField(record: Record<string, unknown>, key: string): number {
-	const value = record[key];
-	return typeof value === "number" && Number.isFinite(value) ? value : 0;
-}
-
-function timestampMs(value: unknown, fallback: number): number {
-	if (typeof value === "number" && Number.isFinite(value)) return value;
-	if (typeof value === "string") {
-		const parsed = Date.parse(value);
-		if (Number.isFinite(parsed)) return parsed;
-	}
-	return fallback;
-}
-
 function isoTimestamp(value: unknown, fallback: number): string {
 	return new Date(timestampMs(value, fallback)).toISOString();
 }
@@ -67,6 +47,18 @@ function isoTimestamp(value: unknown, fallback: number): string {
 function cleanPreview(value: string): string | undefined {
 	const cleaned = value.replace(/\s+/g, " ").trim();
 	return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/** Claude stores the user's `/rename` title beside the transcript in <sessionId>/custom-title.json. */
+async function readTitleSidecar(transcript: string, sessionId: string): Promise<string | undefined> {
+	try {
+		const value: unknown = await Bun.file(path.join(path.dirname(transcript), sessionId, "custom-title.json")).json();
+		if (!isRecord(value)) return undefined;
+		const title = stringField(value, "customTitle");
+		return title ? cleanPreview(sanitizeText(title)) : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 async function readHistoryIndex(file: string): Promise<Map<string, ClaudeHistoryMetadata>> {
@@ -183,30 +175,27 @@ function userPart(value: unknown): TextContent | ImageContent | undefined {
 	return imageContent(value);
 }
 
-function userContent(value: unknown): string | (TextContent | ImageContent)[] | undefined {
-	if (typeof value === "string") return value;
-	if (!Array.isArray(value)) return undefined;
+/** The text and image parts of a content block list, other blocks dropped. */
+function userParts(blocks: unknown[]): (TextContent | ImageContent)[] {
 	const content: (TextContent | ImageContent)[] = [];
-	for (const block of value) {
+	for (const block of blocks) {
 		const part = userPart(block);
 		if (part) content.push(part);
 	}
+	return content;
+}
+
+function userContent(value: unknown): string | (TextContent | ImageContent)[] | undefined {
+	if (typeof value === "string") return value;
+	if (!Array.isArray(value)) return undefined;
+	const content = userParts(value);
 	return content.length > 0 ? content : undefined;
 }
 
 function toolResultContent(value: unknown): (TextContent | ImageContent)[] {
 	if (typeof value === "string") return [{ type: "text", text: value }];
 	if (!Array.isArray(value)) return [];
-	const content: (TextContent | ImageContent)[] = [];
-	for (const block of value) {
-		if (!isRecord(block)) continue;
-		if (block.type === "text" && typeof block.text === "string") content.push({ type: "text", text: block.text });
-		else {
-			const image = imageContent(block);
-			if (image) content.push(image);
-		}
-	}
-	return content;
+	return userParts(value);
 }
 
 function assistantContent(
@@ -236,7 +225,7 @@ function assistantContent(
 }
 
 function claudeUsage(value: unknown): Usage {
-	if (!isRecord(value)) return EMPTY_USAGE;
+	if (!isRecord(value)) return emptyForeignUsage();
 	const input = numberField(value, "input_tokens");
 	const output = numberField(value, "output_tokens");
 	const cacheRead = numberField(value, "cache_read_input_tokens");
@@ -380,6 +369,7 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 					id,
 					path: item.file,
 					cwd: indexed?.cwd ?? (await recordedCwd(item.file)) ?? item.cwd,
+					title: await readTitleSidecar(item.file, id),
 					created: new Date(createdMs),
 					modified: new Date(modifiedMs),
 					firstMessage: indexed?.firstMessage,
@@ -397,16 +387,49 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 	/** Loads and converts a Claude transcript while preserving its source tree and timestamps. */
 	async load(info: ForeignSessionInfo): Promise<SessionManager> {
 		if (info.source !== this.source) throw new Error(`Cannot load ${info.source} session with ClaudeSessionStore`);
+		return (await this.#loadTranscript(info.path, info.cwd, info.title)).manager;
+	}
+
+	/** Import one explicit transcript into an existing directory without starting a turn. */
+	async importTranscript(
+		transcript: string,
+		cwd: string,
+		options?: { sessionDir?: string; suppressBreadcrumb?: boolean },
+	): Promise<SessionManager> {
+		const file = path.resolve(transcript);
+		const destination = path.resolve(cwd);
+		if (path.extname(file) !== ".jsonl") throw new Error(`Not a Claude transcript file: ${file}`);
+		// The session adopts this directory as its cwd, so it must be one the process can enter.
+		if (!(await directoryIsEnterable(destination))) {
+			throw new Error(`Working directory is missing or cannot be entered: ${destination}`);
+		}
+		const id = path.basename(file, ".jsonl");
+		const { manager, sourceCwd } = await this.#loadTranscript(file, destination, await readTitleSidecar(file, id));
+		if (!manager.getEntries().some(entry => entry.type === "message")) {
+			throw new Error(`No conversation messages in Claude transcript: ${file}`);
+		}
+		recordForeignSessionImport(manager, { source: this.source, id, path: file, cwd: sourceCwd });
+		await manager.moveTo(destination, options?.sessionDir);
+		return manager.persistCopy(options);
+	}
+
+	async #loadTranscript(
+		file: string,
+		fallbackCwd: string,
+		listedTitle?: string,
+	): Promise<{ manager: SessionManager; sourceCwd?: string }> {
 		let records: ForeignJsonRecord[];
 		let stats: fsTypes.Stats;
 		try {
-			[records, stats] = await Promise.all([collectForeignJsonRecords(info.path), fs.stat(info.path)]);
+			stats = await fs.stat(file);
+			if (!stats.isFile()) throw new Error("Expected a regular file");
+			records = await collectForeignJsonRecords(file);
 		} catch (error) {
 			const detail = error instanceof Error ? error.message : String(error);
-			throw new Error(t("Unable to read Claude session {id}: {detail}", { id: info.id, detail }));
+			throw new Error(t("Unable to read Claude session {id}: {detail}", { id: file, detail }));
 		}
 		if (records.length === 0 && stats.size > 0)
-			throw new Error(t("Claude session {id} contains no readable records", { id: info.id }));
+			throw new Error(t("Claude session {id} contains no readable records", { id: file }));
 
 		const sourceParents = new Map<string, string | null>();
 		let sourceCwd: string | undefined;
@@ -420,7 +443,7 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 			if (value.type === "ai-title") aiTitle = stringField(value, "aiTitle") ?? aiTitle;
 		}
 
-		const manager = SessionManager.inMemory(sourceCwd ?? info.cwd);
+		const manager = SessionManager.inMemory(sourceCwd ?? fallbackCwd);
 		const sourceTails = new Map<string, string>();
 		const usedIds = new Set<string>();
 		const toolNames = new Map<string, string>();
@@ -446,7 +469,7 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 			const timestamp = isoTimestamp(value.timestamp, stats.mtimeMs);
 			if (value.type === "assistant" && isRecord(value.message)) {
 				const model = stringField(value.message, "model");
-				if (model && model !== lastModel) {
+				if (model && model !== "<synthetic>" && model !== lastModel) {
 					const id = uniqueEntryId(`claude-${sourceUuid}-model`, usedIds);
 					const entry: ModelChangeEntry = {
 						type: "model_change",
@@ -470,8 +493,10 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 			if (parentId) sourceTails.set(sourceUuid, parentId);
 		}
 
-		const title = sourceTitle ?? aiTitle ?? info.title;
-		if (title) await manager.setSessionName(title, sourceTitle ? "user" : "auto");
-		return manager;
+		// The sidecar is rewritten on every /rename, so it outranks older transcript titles.
+		const userTitle = listedTitle ?? sourceTitle;
+		const title = userTitle ?? aiTitle;
+		if (title) await manager.setSessionName(title, userTitle ? "user" : "auto");
+		return { manager, sourceCwd };
 	}
 }

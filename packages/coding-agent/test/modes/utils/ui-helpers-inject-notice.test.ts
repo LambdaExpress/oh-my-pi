@@ -1,29 +1,23 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { UserMessage } from "@oh-my-pi/pi-ai";
-import { Container } from "@oh-my-pi/pi-tui";
-import { InjectNoticeComponent } from "@oh-my-pi/pi-tui/chat/inject-notice";
-import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import { collapsedRunProjections } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
-import { type ContextInjectionItem, createContextInjectionMessage } from "@oh-my-pi/pi-tui/chat/context-injection";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
-import { setLocale } from "../../../src/i18n";
+import {
+	type ContextInjectionItem,
+	createContextInjectionMessage,
+} from "../../../src/session/transcript/context-injection";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 
-beforeAll(() => {
-	initTheme();
+const contexts: InteractiveModeContext[] = [];
+beforeEach(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true });
 });
-
-// Notice labels are localized; pin the locale so the rendered text is assertable.
-beforeEach(() => {
-	setLocale("en");
-});
-
 afterEach(() => {
-	setLocale(null);
+	for (const ctx of contexts.splice(0)) ctx.shell.transcript.clear();
+	resetSettingsForTest();
 });
 
 const AGENTS_MD: ContextInjectionItem = {
@@ -34,181 +28,206 @@ const AGENTS_MD: ContextInjectionItem = {
 };
 const SKILLS: ContextInjectionItem = { kind: "skill", label: "Skills", count: 3 };
 
-/** Transcript order as coarse kinds, so assertions read like the screen. */
+/** Transcript order through the native nodes and presenter's message registry. */
 function blockKinds(ctx: InteractiveModeContext): string[] {
-	return ctx.chatContainer.children.map(child => {
-		if (child instanceof InjectNoticeComponent) return "inject";
-		if (child instanceof UserMessageComponent) return "user";
-		return child.constructor.name;
+	return ctx.shell.transcript.blocks().map(block => {
+		const entry = ctx.transcriptEntry(block);
+		if (entry?.kind === "message" && entry.message.role === "user") return "user";
+		if (
+			block.native().some(node => node.props().role === "omp.inject" || node.props().role === "omp.activity.summary")
+		)
+			return "inject";
+		return entry?.kind ?? "notice";
 	});
-}
-
-function notices(ctx: InteractiveModeContext): InjectNoticeComponent[] {
-	return ctx.chatContainer.children.filter(
-		(child): child is InjectNoticeComponent => child instanceof InjectNoticeComponent,
-	);
 }
 
 function userMessage(text: string): UserMessage {
-	return {
-		role: "user",
-		content: [{ type: "text", text }],
-		attribution: "user",
-		timestamp: Date.now(),
-	};
+	return { role: "user", content: [{ type: "text", text }], attribution: "user", timestamp: 1 };
 }
 
-function makeHarness(): { ctx: InteractiveModeContext; helpers: UiHelpers } {
+function makeHarness() {
 	const ctx = createInteractiveModeContext();
+	contexts.push(ctx);
 	const helpers = new UiHelpers(ctx);
-	// The fixture stubs `ctx.addMessageToChat`; production forwards it to these
-	// helpers, so wire it back for the tests that drive `renderSessionContext`.
-	ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
+	ctx.presentInjectNotice = helpers.presentInjectNotice.bind(helpers);
+	ctx.flushDeferredInjectNotice = helpers.flushDeferredInjectNotice.bind(helpers);
+	ctx.resetInjectNotices = helpers.resetInjectNotices.bind(helpers);
 	return { ctx, helpers };
 }
 
+function context(messages: SessionContext["messages"]): SessionContext {
+	return { messages, models: {}, injectedTtsrRules: [], mode: "none", thinkingLevel: "off", serviceTier: undefined };
+}
+
 describe("injection notices around the first user message", () => {
-	it("holds a startup notice until the user sends their first message", () => {
+	it("holds startup context until the first user message and publishes after the request", () => {
 		const { ctx, helpers } = makeHarness();
-
-		// Startup context (fresh launch, `/new`, resume) is replayed before any
-		// user turn exists; an empty transcript must not open with an Inject block.
-		helpers.addMessageToChat(createContextInjectionMessage([AGENTS_MD], Date.now()));
+		helpers.addMessageToChat(createContextInjectionMessage([AGENTS_MD], 0));
 		expect(blockKinds(ctx)).toEqual([]);
-
 		helpers.addMessageToChat(userMessage("hello"));
-		// The live path publishes at message_start, once the run gate is behind
-		// the request (see EventController#handleMessageStart).
 		helpers.flushDeferredInjectNotice();
+		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
+		expect(renderTranscript(ctx).join("\n")).toContain("AGENTS.md");
+	});
+
+	it("renders a later notice in place after the user submitted", () => {
+		const { ctx, helpers } = makeHarness();
+		helpers.addMessageToChat(userMessage("hello"));
+		helpers.flushDeferredInjectNotice();
+		helpers.addMessageToChat(createContextInjectionMessage([AGENTS_MD], 2));
 		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
 	});
 
-	it("renders a notice in place once the user has submitted something", () => {
+	it("publishes context for a user command without waiting for a model prompt", () => {
 		const { ctx, helpers } = makeHarness();
-
-		helpers.addMessageToChat(userMessage("hello"));
 		helpers.flushDeferredInjectNotice();
-		helpers.addMessageToChat(createContextInjectionMessage([AGENTS_MD], Date.now()));
-
-		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
-	});
-
-	it("publishes a notice for a command the user ran, without waiting for a prompt", () => {
-		const { ctx, helpers } = makeHarness();
-
-		// The command is the user's own action, and the session re-derives the
-		// injected context because of it: the notice belongs on screen now.
-		helpers.markUserSubmission();
 		helpers.presentInjectNotice([AGENTS_MD]);
-
 		expect(blockKinds(ctx)).toEqual(["inject"]);
 	});
 
-	it("folds several startup sets into the one notice that follows the first message", () => {
+	it("merges several startup sets into one notice following the first request", () => {
 		const { ctx, helpers } = makeHarness();
-
 		helpers.presentInjectNotice([AGENTS_MD]);
 		helpers.presentInjectNotice([SKILLS]);
 		helpers.addMessageToChat(userMessage("hello"));
 		helpers.flushDeferredInjectNotice();
-
 		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
-		const rendered = stripVTControlCharacters(notices(ctx)[0]!.render(120).join("\n"));
-		expect(rendered).toContain("AGENTS.md");
-		expect(rendered).toContain("Skills");
+		const text = renderTranscript(ctx).join("\n");
+		expect(text).toContain("AGENTS.md");
+		expect(text).toContain("Skills");
 	});
 
-	it("merges a later set into the live-tail notice", () => {
+	it("merges later sources into the same tail block", () => {
 		const { ctx, helpers } = makeHarness();
-
 		helpers.addMessageToChat(userMessage("hello"));
 		helpers.flushDeferredInjectNotice();
 		helpers.presentInjectNotice([AGENTS_MD]);
+		const notice = ctx.shell.transcript.blocks().at(-1);
 		helpers.presentInjectNotice([SKILLS]);
-
-		expect(notices(ctx)).toHaveLength(1);
-		expect(stripVTControlCharacters(notices(ctx)[0]!.render(120).join("\n"))).toContain("Skills");
-	});
-
-	it("merges a set that lands between the optimistic render and the run gate", () => {
-		const { ctx, helpers } = makeHarness();
-
-		helpers.addMessageToChat(createContextInjectionMessage([AGENTS_MD], Date.now()));
-		// The request is already on screen (optimistic render) while the held
-		// notice still waits for message_start to publish it behind the gate.
-		helpers.addMessageToChat(userMessage("hello"));
-		helpers.presentInjectNotice([SKILLS]);
-		helpers.flushDeferredInjectNotice();
-
 		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
-		const rendered = stripVTControlCharacters(notices(ctx)[0]!.render(120).join("\n"));
-		expect(rendered).toContain("AGENTS.md");
-		expect(rendered).toContain("Skills");
+		expect(ctx.shell.transcript.blocks().at(-1)).toBe(notice);
+		expect(renderTranscript(ctx).join("\n")).toContain("Skills");
 	});
 
-	it("drops a held notice when the transcript it belonged to is discarded", () => {
+	it("merges sources that arrive while the optimistic request awaits publication", () => {
 		const { ctx, helpers } = makeHarness();
+		helpers.addMessageToChat(createContextInjectionMessage([AGENTS_MD], 0));
+		helpers.addMessageToChat(userMessage("hello"));
+		helpers.presentInjectNotice([SKILLS]);
+		helpers.flushDeferredInjectNotice();
+		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
+		expect(renderTranscript(ctx).join("\n")).toContain("Skills");
+	});
 
+	it("drops held notices when their transcript is discarded", () => {
+		const { ctx, helpers } = makeHarness();
 		helpers.presentInjectNotice([AGENTS_MD]);
-		// `/new` and session switches reset the transcript; the held notice must
-		// not leak onto the next session's first user message.
 		helpers.resetInjectNotices();
-		helpers.addMessageToChat(userMessage("hello"));
+		helpers.addMessageToChat(userMessage("new session"));
+		helpers.flushDeferredInjectNotice();
+		expect(blockKinds(ctx)).toEqual(["user"]);
+		expect(renderTranscript(ctx).join("\n")).not.toContain("AGENTS.md");
+	});
 
+	it("replays the startup journal behind its first request, without changing model messages", () => {
+		const { ctx, helpers } = makeHarness();
+		const injection = createContextInjectionMessage([AGENTS_MD], 0);
+		const request = userMessage("hello");
+		const messages = [injection, request];
+		helpers.renderSessionContext(context(messages));
+		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
+		expect(ctx.viewSession.messages).toEqual([]);
+		expect(messages).toEqual([injection, request]);
+	});
+
+	it("omits startup context when replay has no user request", () => {
+		const { ctx, helpers } = makeHarness();
+		helpers.renderSessionContext(context([createContextInjectionMessage([AGENTS_MD], 0)]));
+		expect(blockKinds(ctx)).toEqual([]);
+	});
+
+	it("keeps a journal notice recorded after a request in place", () => {
+		const { ctx, helpers } = makeHarness();
+		helpers.renderSessionContext(context([userMessage("hello"), createContextInjectionMessage([AGENTS_MD], 2)]));
+		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
+		helpers.presentInjectNotice([SKILLS]);
+		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
+		expect(renderTranscript(ctx).join("\n")).not.toContain("Skills");
+		helpers.addMessageToChat(userMessage("second"));
+		helpers.flushDeferredInjectNotice();
+		expect(blockKinds(ctx)).toEqual(["user", "inject", "user", "inject"]);
+		expect(renderTranscript(ctx).join("\n")).toContain("Skills");
+	});
+
+	it("merges consecutive replayed journal notices in their existing tail", () => {
+		const { ctx, helpers } = makeHarness();
+		helpers.renderSessionContext(
+			context([
+				userMessage("hello"),
+				createContextInjectionMessage([AGENTS_MD], 2),
+				createContextInjectionMessage([AGENTS_MD, SKILLS], 3),
+			]),
+		);
+		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
+		const notice = ctx.shell.transcript.blocks().at(-1)!;
+		const section = notice.native().find(node => node.props().role === "omp.inject");
+		if (!section) throw new Error("Expected the merged injection notice");
+		expect(section.props()).toMatchObject({ collapsed: true });
+		expect(
+			section.children().map(item => {
+				const props = item
+					.children()
+					.find(node => node.kind === "text")
+					?.props();
+				return props && "spans" in props ? props.spans?.[0]?.t : undefined;
+			}),
+		).toEqual(["AGENTS.md", "Skills"]);
+		const text = renderTranscript(ctx).join("\n");
+		expect(text).toContain("Skills");
+		expect(text).not.toContain("Project rules");
+		ctx.toolOutputExpanded = true;
+		expect(
+			renderTranscript(ctx)
+				.join("\n")
+				.match(/Project rules/g),
+		).toHaveLength(1);
+		expect(ctx.shell.transcript.blocks().at(-1)).toBe(notice);
+	});
+
+	it("does not reopen injection details belonging to a collapsed request", () => {
+		const { ctx, helpers } = makeHarness();
+		const request = userMessage("hello");
+		helpers.renderSessionContext(
+			context([createContextInjectionMessage([AGENTS_MD], 0), request, createContextInjectionMessage([SKILLS], 2)]),
+			{ isCollapsedRequest: message => message === request },
+		);
 		expect(blockKinds(ctx)).toEqual(["user"]);
 	});
 
-	it("publishes the notice behind the run gate so a collapse takes it along", () => {
+	it("holds the resumed process context until a new submission instead of merging it into history", () => {
 		const { ctx, helpers } = makeHarness();
-		const gate = new Container();
-		const injection = createContextInjectionMessage([AGENTS_MD], Date.now());
-		const request = userMessage("hello");
-
-		helpers.renderSessionContext({ messages: [injection, request] } as SessionContext, {
-			insertAfterMessage: message => (message === request ? gate : undefined),
-		});
-
-		// [request, gate, notice]: the completed-run span starts at the gate, so
-		// the notice is inside the span the collapse will hide.
-		expect(blockKinds(ctx)).toEqual(["user", "Container", "inject"]);
-	});
-
-	it("keeps the notice out of a replay whose run is already collapsed", () => {
-		const { ctx, helpers } = makeHarness();
-		const summary = new Container();
-		collapsedRunProjections.add(summary);
-		const injection = createContextInjectionMessage([AGENTS_MD], Date.now());
-		const request = userMessage("hello");
-
-		// A collapsed replay leaves the request and the summary row only; the
-		// notice belongs to the hidden span and must not resurface below it.
-		helpers.renderSessionContext({ messages: [injection, request] } as SessionContext, {
-			insertAfterMessage: message => (message === request ? summary : undefined),
-		});
-
-		expect(blockKinds(ctx)).toEqual(["user", "Container"]);
-	});
-
-	it("holds a resumed session's own context until the user submits there", () => {
-		const { ctx, helpers } = makeHarness();
-		const replayed = createContextInjectionMessage([AGENTS_MD], Date.now());
-		const request = userMessage("hello");
-		// The resumed session replays its journal: the previous session's context
-		// notice and the request it belonged to are history on screen.
-		helpers.renderSessionContext({ messages: [replayed, request] } as SessionContext);
-		const startup = createContextInjectionMessage([SKILLS], Date.now());
-
-		// The resumed process assembles its own context on launch. Its notice is
-		// not a reaction to anything the user did here, so it must wait even
-		// though the replayed transcript already shows a user request.
-		helpers.addMessageToChat(startup);
+		helpers.renderSessionContext(context([createContextInjectionMessage([AGENTS_MD], 0), userMessage("hello")]));
+		helpers.addMessageToChat(createContextInjectionMessage([SKILLS], 3));
 		helpers.presentInjectNotice([SKILLS]);
-		expect(notices(ctx)).toHaveLength(1);
-
+		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
 		helpers.addMessageToChat(userMessage("second"));
 		helpers.flushDeferredInjectNotice();
-
-		expect(notices(ctx)).toHaveLength(2);
 		expect(blockKinds(ctx)).toEqual(["user", "inject", "user", "inject"]);
+	});
+
+	it("folds notices added after the flag changed and restores their unchanged previews", () => {
+		const { ctx, helpers } = makeHarness();
+		ctx.foldToolRows = true;
+		helpers.addMessageToChat(userMessage("hello"));
+		helpers.flushDeferredInjectNotice();
+		helpers.presentInjectNotice([AGENTS_MD]);
+		const folded = renderTranscript(ctx, 48);
+		expect(folded.filter(row => row.includes("Inject:"))).toHaveLength(1);
+		expect(folded.join("\n")).not.toContain("Project rules");
+		ctx.toolOutputExpanded = true;
+		expect(renderTranscript(ctx).join("\n")).toContain("Project rules");
+		ctx.toolActivity = "hidden";
+		expect(renderTranscript(ctx).join("\n")).not.toContain("AGENTS.md");
 	});
 });

@@ -1,244 +1,259 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { toolWireSchema } from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockCall, type MockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import type { Model } from "@oh-my-pi/pi-ai";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import type { MockCall, MockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { type SettingPath, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import {
-	ANCHOR_BASH_DESCRIPTION,
-	ANCHOR_STR_REPLACE_DESCRIPTION,
-	anchorStrReplaceEditorTool,
-} from "@oh-my-pi/pi-coding-agent/tools/anchor-tools";
+import { anchorStrReplaceEditorTool } from "@oh-my-pi/pi-coding-agent/tools/anchor-tools";
 import { assistantMsg } from "./utilities";
 
-// The session stream (settingsAwareStreamFn -> streamSimple) and the title
-// generation path both dispatch MockModel through the global custom-API
-// registry; register it once so every mock call is recorded deterministically.
-registerMockApi();
-
-const ANCHOR_SYSTEM_PROMPT = "You are a helpful software engineer assistant.";
-const ANCHOR_MAX_TOKENS = 256000;
-
-type AnchorHarness = {
+interface AnchorHarness {
 	session: AgentSession;
 	mock: MockModel;
-	authStorage: AuthStorage;
-	tempDir: string;
-};
+	auth: AuthStorage;
+	dir: string;
+	apiSource: string;
+}
+const harnesses: AnchorHarness[] = [];
 
-const activeHarnesses: AnchorHarness[] = [];
-
-/**
- * Fresh top-level session factory: DeepSeek-family mock model, in-memory
- * session storage, extension/MCP/LSP disabled, optional resume history and
- * taskDepth (subagent) overrides.
- */
-async function createAnchorSession(options: {
-	enabled: boolean;
-	modelId?: string;
-	taskDepth?: number;
-	resume?: boolean;
-	settingsOverrides?: Partial<Record<SettingPath, unknown>>;
-}): Promise<AnchorHarness> {
-	const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "first-turn-anchor-"));
-	await fs.mkdir(path.join(tempDir, "agent"), { recursive: true });
-	const authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-	const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
+/** Every provider request is captured by an isolated real custom API registration. */
+async function createAnchorSession(
+	options: {
+		enabled?: boolean;
+		modelId?: string;
+		taskDepth?: number;
+		resume?: boolean;
+		toolNames?: readonly string[];
+		settings?: Record<string, unknown>;
+		autoApprove?: boolean;
+	} = {},
+): Promise<AnchorHarness> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "first-turn-anchor-"));
+	const api = `anchor-test-${Bun.randomUUIDv7()}`;
+	const auth = await AuthStorage.create(":memory:");
+	const registry = new ModelRegistry(auth, path.join(dir, "models.yml"));
 	const mock = createMockModel({
 		provider: "deepseek",
 		id: options.modelId ?? "deepseek-v4-pro",
-		// Leave room for both the anchor's output budget and its input so the
-		// request's context-window safety cap does not truncate the anchor budget.
 		contextWindow: 1_000_000,
-		handler: () => ({ content: ["ok"] }),
+		handler: { content: ["ok"] },
 	});
-	authStorage.keys.setRuntime("deepseek", "test-key");
-	const sessionManager = SessionManager.inMemory(tempDir);
-	if (options.resume) {
-		// Pre-seed assistant history so the session looks resumed.
-		sessionManager.appendMessage(assistantMsg("hi"));
-	}
+	registerCustomApi(api, (_model, context, streamOptions) => mock.stream(mock, context, streamOptions), api);
+	auth.keys.setRuntime("deepseek", "test-key");
+	const manager = SessionManager.inMemory(dir);
+	if (options.resume) manager.appendMessage(assistantMsg("earlier answer"));
+	const model: Model = { ...mock, api };
 	const settings = Settings.isolated({
-		"experimental.firstTurnAnchor": options.enabled,
+		"experimental.firstTurnAnchor": options.enabled ?? true,
+		"tools.format": "native",
+		"tools.approvalMode": "yolo",
 		"compaction.enabled": false,
 		"todo.enabled": false,
 		"retry.enabled": false,
-		...options.settingsOverrides,
+		"title.icons": "boring",
+		...options.settings,
 	});
-	const { session } = await createAgentSession({
-		cwd: tempDir,
-		agentDir: path.join(tempDir, "agent"),
-		sessionManager,
-		authStorage,
-		modelRegistry,
-		settings,
-		model: mock.model,
-		disableExtensionDiscovery: true,
-		skills: [],
-		contextFiles: [],
-		workspaceTree: {
-			rootPath: tempDir,
-			rendered: "",
-			truncated: false,
-			totalLines: 0,
-			agentsMdFiles: [],
-		},
-		promptTemplates: [],
-		slashCommands: [],
-		enableMCP: false,
-		enableLsp: false,
-		skipPythonPreflight: true,
-		...(options.taskDepth !== undefined ? { taskDepth: options.taskDepth, agentId: "SubAgent" } : {}),
-	});
-	const harness = { session, mock, authStorage, tempDir };
-	activeHarnesses.push(harness);
-	return harness;
+	try {
+		const { session } = await createAgentSession({
+			cwd: dir,
+			agentDir: dir,
+			model,
+			sessionManager: manager,
+			authStorage: auth,
+			modelRegistry: registry,
+			settings,
+			disableExtensionDiscovery: true,
+			skills: [],
+			contextFiles: [],
+			promptTemplates: [],
+			slashCommands: [],
+			workspaceTree: { rootPath: dir, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			enableMCP: false,
+			enableLsp: false,
+			skipPythonPreflight: true,
+			cacheWarming: "off",
+			autoTitle: false,
+			autoApprove: options.autoApprove ?? true,
+			...(options.toolNames ? { toolNames: [...options.toolNames] } : {}),
+			...(options.taskDepth === undefined
+				? {}
+				: { taskDepth: options.taskDepth, agentId: `anchor-child-${Bun.randomUUIDv7()}` }),
+		});
+		const harness = { session, mock, auth, dir, apiSource: api };
+		harnesses.push(harness);
+		return harness;
+	} catch (error) {
+		unregisterCustomApis(api);
+		auth.close();
+		await manager.close();
+		await fs.rm(dir, { recursive: true, force: true });
+		throw error;
+	}
 }
 
 afterEach(async () => {
-	while (activeHarnesses.length > 0) {
-		const { session, authStorage, tempDir } = activeHarnesses.pop()!;
-		await session.dispose();
-		authStorage.close();
-		await fs.rm(tempDir, { recursive: true, force: true });
+	for (const { session, auth, dir, apiSource } of harnesses.splice(0).reverse()) {
+		try {
+			await session.dispose();
+		} finally {
+			unregisterCustomApis(apiSource);
+			auth.close();
+			await fs.rm(dir, { recursive: true, force: true });
+		}
 	}
+	vi.restoreAllMocks();
 });
 
-/** Tool names declared in a recorded provider context. */
-function toolNames(context: MockCall["context"]): string[] {
-	return (context.tools ?? []).map(tool => tool.name);
+function expectRegular(call: MockCall): void {
+	expect(call.context.tools?.some(tool => tool.name === "str_replace_editor") ?? false).toBe(false);
+	expect(call.options?.maxTokens).not.toBe(256000);
 }
-
-/** Assert a provider call used the regular full configuration (not anchored). */
-function expectNotAnchored(call: MockCall): void {
-	const names = toolNames(call.context);
-	expect(names).toContain("read");
-	expect(names).toContain("bash");
-	expect(names.length).toBeGreaterThan(2);
-	expect(call.context.systemPrompt).not.toEqual([ANCHOR_SYSTEM_PROMPT]);
-}
-
-/** Extract the text of a tool result's first content block. */
 function textOf(result: AgentToolResult): string {
 	const block = result.content[0];
-	if (block?.type !== "text") throw new Error("expected a text content block");
+	if (block?.type !== "text") throw new Error("expected text");
 	return block.text;
 }
 
-describe("first-turn anchor (experimental.firstTurnAnchor)", () => {
-	it("anchors the first DeepSeek request with the two-tool minimal catalog", async () => {
-		const { session, mock } = await createAnchorSession({ enabled: true });
-		await session.prompt("hello");
-
-		expect(mock.calls.length).toBeGreaterThanOrEqual(1);
-		const call = mock.calls[0]!;
-
-		// Tool catalog is exactly bash + str_replace_editor.
-		expect(toolNames(call.context)).toEqual(["bash", "str_replace_editor"]);
-
-		// bash: dsh Minimal description + single-`command` wire schema.
-		const bash = call.context.tools?.find(tool => tool.name === "bash");
-		expect(bash).toBeDefined();
-		expect(bash?.description).toBe(ANCHOR_BASH_DESCRIPTION);
-		const bashWire = toolWireSchema(bash!);
-		expect(Object.keys((bashWire.properties ?? {}) as Record<string, unknown>)).toEqual(["command"]);
-		expect(bashWire.required).toEqual(["command"]);
-
-		// str_replace_editor: dsh DEFAULT_DESCRIPTION text.
-		const editor = call.context.tools?.find(tool => tool.name === "str_replace_editor");
-		expect(editor).toBeDefined();
-		expect(editor?.description).toBe(ANCHOR_STR_REPLACE_DESCRIPTION);
-		// str_replace_editor wire schema mirrors dsh's schemastery declaration:
-		// field order, enum values, integer/array types, and required set.
-		const editorWire = toolWireSchema(editor!);
-		const editorProps = (editorWire.properties ?? {}) as Record<string, unknown>;
-		expect(Object.keys(editorProps)).toEqual([
-			"command",
-			"path",
-			"file_text",
-			"insert_line",
-			"new_str",
-			"old_str",
-			"view_range",
-		]);
-		expect(editorWire.required).toEqual(["command", "path"]);
-		expect((editorProps.command as Record<string, unknown>).enum).toEqual([
-			"view",
-			"create",
-			"str_replace",
-			"insert",
-		]);
-		expect((editorProps.insert_line as Record<string, unknown>).type).toBe("integer");
-		expect((editorProps.view_range as Record<string, unknown>).type).toBe("array");
-		expect(((editorProps.view_range as Record<string, unknown>).items as Record<string, unknown>).type).toBe(
-			"integer",
-		);
-
-		// One-line system prompt, 256000 output budget, no injected messages.
-		expect(call.context.systemPrompt).toEqual([ANCHOR_SYSTEM_PROMPT]);
-		expect(call.options?.maxTokens).toBe(ANCHOR_MAX_TOKENS);
-		expect(call.context.messages.length).toBeGreaterThanOrEqual(1);
-		for (const message of call.context.messages) {
-			expect(message.role).toBe("user");
-		}
+describe("first user request projection", () => {
+	it("projects only the first request, restores later requests and keeps full model history", async () => {
+		const { session, mock } = await createAnchorSession();
+		const fullPrompt = [...session.agent.state.systemPrompt];
+		const fullTools = session.agent.state.tools.map(tool => tool.name);
+		await session.prompt("Investigate the repository");
+		const first = mock.calls[0]!;
+		expect(first.context.tools?.map(tool => tool.name)).toEqual(["bash", "str_replace_editor"]);
+		expect(first.options?.maxTokens).toBe(256000);
+		expect(first.context.messages.every(message => message.role === "user")).toBe(true);
+		expect(session.agent.state.messages.some(message => message.role === "assistant")).toBe(true);
+		expect(session.agent.state.systemPrompt).toEqual(fullPrompt);
+		expect(session.agent.state.tools.map(tool => tool.name)).toEqual(fullTools);
+		await session.prompt("Continue the investigation");
+		expectRegular(mock.calls[1]!);
+		expect(mock.calls[1]!.context.tools?.some(tool => tool.name === "read")).toBe(true);
+		expect(mock.calls[1]!.context.tools?.some(tool => tool.name === "bash")).toBe(true);
+		expect(mock.calls[1]!.context.messages.some(message => message.role === "assistant")).toBe(true);
+		expect(session.agent.state.systemPrompt).toEqual(fullPrompt);
 	});
 
-	it("restores the full configuration from the second request on", async () => {
-		const { session, mock } = await createAnchorSession({ enabled: true });
-		await session.prompt("hello");
-		await session.prompt("hello again");
-
-		expect(mock.calls.length).toBeGreaterThanOrEqual(2);
-		// The first request is anchored...
-		expect(toolNames(mock.calls[0]!.context)).toEqual(["bash", "str_replace_editor"]);
-		// ...and the second request runs with the full catalog again.
-		const second = mock.calls[1]!;
-		expectNotAnchored(second);
-		expect(second.options?.maxTokens).not.toBe(ANCHOR_MAX_TOKENS);
+	it.each([
+		{ enabled: false },
+		{ modelId: "ordinary-model" },
+		{ resume: true },
+		{ taskDepth: 1 },
+		{ toolNames: ["read", "bash"] },
+		{ toolNames: ["read", "edit"] },
+	])("leaves legitimate non-projecting requests unchanged (%j)", async options => {
+		const { session, mock } = await createAnchorSession(options);
+		await session.prompt("Inspect the repository");
+		expectRegular(mock.calls[0]!);
+		if ("resume" in options)
+			expect(mock.calls[0]!.context.messages.some(message => message.role === "assistant")).toBe(true);
 	});
 
-	it("does not anchor when the setting is off", async () => {
-		const { session, mock } = await createAnchorSession({ enabled: false });
-		await session.prompt("hello");
-
-		expect(mock.calls.length).toBeGreaterThanOrEqual(1);
-		expectNotAnchored(mock.calls[0]!);
+	it("does not consume the projection or output cap on a side request", async () => {
+		const { session, mock } = await createAnchorSession();
+		const history = structuredClone(session.agent.state.messages);
+		await session.runEphemeralTurn({ promptText: "Side question", maxTokens: 321, tools: false });
+		expectRegular(mock.calls[0]!);
+		expect(mock.calls[0]!.options?.maxTokens).toBe(321);
+		expect(session.agent.state.messages).toEqual(history);
+		await session.prompt("Primary question");
+		expect(mock.calls[1]!.context.tools?.map(tool => tool.name)).toEqual(["bash", "str_replace_editor"]);
+		expect(mock.calls[1]!.options?.maxTokens).toBe(256000);
 	});
 
-	it("does not anchor non-deepseek models even when the setting is on", async () => {
-		const { session, mock } = await createAnchorSession({ enabled: true, modelId: "mock-model" });
-		await session.prompt("hello");
-
-		expect(mock.calls.length).toBeGreaterThanOrEqual(1);
-		expectNotAnchored(mock.calls[0]!);
+	it("does not consume the projection with a real title request", async () => {
+		const { session, mock } = await createAnchorSession();
+		const model = session.model;
+		if (!model) throw new Error("fixture has no model");
+		vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([model]);
+		session.settings.setModelRole("tiny", `${model.provider}/${model.id}`);
+		mock.push({ content: ["<title>Investigate repository</title>"] });
+		expect(await session.generateTitle("Investigate the repository")).toBe("Investigate repository");
+		expect(mock.calls).toHaveLength(1);
+		expectRegular(mock.calls[0]!);
+		await session.prompt("Primary investigation");
+		const primary = mock.calls.at(-1)!;
+		expect(primary.context.tools?.map(tool => tool.name)).toEqual(["bash", "str_replace_editor"]);
+		expect(primary.options?.maxTokens).toBe(256000);
 	});
 
-	it("does not anchor resumed sessions with assistant history", async () => {
-		const { session, mock } = await createAnchorSession({ enabled: true, resume: true });
-		await session.prompt("hello");
-
-		expect(mock.calls.length).toBeGreaterThanOrEqual(1);
-		const call = mock.calls[0]!;
-		expectNotAnchored(call);
-		// The seeded assistant history participates in the request.
-		expect(call.context.messages.some(message => message.role === "assistant")).toBe(true);
+	it("executes the projected editor through the actual tool approval boundary and clears it next request", async () => {
+		const { session, mock, dir } = await createAnchorSession();
+		const file = path.join(dir, "notes.txt");
+		mock.push({
+			content: [
+				{
+					type: "toolCall",
+					name: "str_replace_editor",
+					arguments: { command: "create", path: file, file_text: "created by the real editor" },
+				},
+			],
+		});
+		mock.push({ content: ["done"] });
+		await session.prompt("Create the requested note");
+		expect(await Bun.file(file).text()).toBe("created by the real editor");
+		expectRegular(mock.calls[1]!);
+		const results = session.agent.state.messages.filter(message => message.role === "toolResult");
+		expect(results).toHaveLength(1);
+		expect(results[0]).toMatchObject({ toolName: "str_replace_editor", isError: false });
 	});
 
-	it("does not anchor subagent sessions (taskDepth > 0)", async () => {
-		const { session, mock } = await createAnchorSession({ enabled: true, taskDepth: 1 });
-		await session.prompt("hello");
-
-		expect(mock.calls.length).toBeGreaterThanOrEqual(1);
-		expectNotAnchored(mock.calls[0]!);
+	it("does not let the projected editor bypass an explicit operator denial", async () => {
+		const { session, mock, dir } = await createAnchorSession({
+			settings: { "tools.approval": { str_replace_editor: "deny" } },
+		});
+		const file = path.join(dir, "denied.txt");
+		mock.push({
+			content: [
+				{
+					type: "toolCall",
+					name: "str_replace_editor",
+					arguments: { command: "create", path: file, file_text: "must not be written" },
+				},
+			],
+		});
+		mock.push({ content: ["denied"] });
+		await session.prompt("Try creating the note");
+		expect(mock.calls[0]!.context.tools?.map(tool => tool.name)).toEqual(["bash", "str_replace_editor"]);
+		expect(await Bun.file(file).exists()).toBe(false);
+		const result = session.agent.state.messages.find(message => message.role === "toolResult");
+		expect(result).toMatchObject({ toolName: "str_replace_editor", isError: true });
 	});
 
+	it("fails closed when a projected write requires unavailable interactive approval", async () => {
+		const { session, mock, dir } = await createAnchorSession({
+			autoApprove: false,
+			settings: { "tools.approvalMode": "always-ask" },
+		});
+		const file = path.join(dir, "unapproved.txt");
+		mock.push({
+			content: [
+				{
+					type: "toolCall",
+					name: "str_replace_editor",
+					arguments: { command: "create", path: file, file_text: "must not be written" },
+				},
+			],
+		});
+		mock.push({ content: ["approval unavailable"] });
+		await session.prompt("Create only after approval");
+		expect(await Bun.file(file).exists()).toBe(false);
+		const result = session.agent.state.messages.find(message => message.role === "toolResult");
+		expect(result).toMatchObject({ toolName: "str_replace_editor", isError: true });
+	});
+});
+
+describe("projected editor file behavior", () => {
 	it("implements str_replace_editor with dsh semantics", async () => {
 		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "first-turn-anchor-tool-"));
 		try {
@@ -323,19 +338,5 @@ describe("first-turn anchor (experimental.firstTurnAnchor)", () => {
 		} finally {
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}
-	});
-
-	it("does not consume the anchor with title generation", async () => {
-		const { session, mock } = await createAnchorSession({ enabled: true });
-		await session.generateTitle("Implement the login flow");
-		await session.prompt("hello");
-
-		expect(mock.calls.length).toBeGreaterThanOrEqual(1);
-		// The prompt's request (the last recorded call) is still anchored even
-		// though title generation ran a model request first.
-		const last = mock.calls[mock.calls.length - 1]!;
-		expect(toolNames(last.context)).toEqual(["bash", "str_replace_editor"]);
-		expect(last.context.systemPrompt).toEqual([ANCHOR_SYSTEM_PROMPT]);
-		expect(last.options?.maxTokens).toBe(ANCHOR_MAX_TOKENS);
 	});
 });

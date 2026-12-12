@@ -1,4 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -13,7 +14,7 @@ import {
 	CONTEXT_INJECTION_ENTRY_TYPE,
 	type ContextInjectionItem,
 	contextInjectionItemsFromData,
-} from "@oh-my-pi/pi-tui/chat/context-injection";
+} from "@oh-my-pi/pi-coding-agent/session/transcript/context-injection";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -21,23 +22,27 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 const AGENTS_MD = "# Project rules\nAlways run bun check.\n";
 
 describe("context injection recording", () => {
+	let sharedDir: TempDir;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	let model: Model;
 	let tempDir: TempDir;
 	let session: AgentSession | undefined;
+	const managers: SessionManager[] = [];
 
 	beforeAll(() => {
+		sharedDir = TempDir.createSync("pi-context-injection-shared-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, sharedDir.join("models.yml"));
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
 		model = bundled;
 	});
 
-	afterAll(() => {
+	afterAll(async () => {
 		authStorage.close();
+		await sharedDir.remove();
 	});
 
 	beforeEach(() => {
@@ -47,6 +52,7 @@ describe("context injection recording", () => {
 	afterEach(async () => {
 		await session?.dispose();
 		session = undefined;
+		for (const manager of managers.splice(0)) await manager.close();
 		await tempDir.remove();
 	});
 
@@ -62,16 +68,17 @@ describe("context injection recording", () => {
 	}
 
 	async function createSession(contextFiles?: ReadonlyArray<{ path: string; content: string }>): Promise<void> {
+		const manager = SessionManager.create(tempDir.path(), tempDir.path());
+		managers.push(manager);
 		session = (
 			await createAgentSession({
 				cwd: tempDir.path(),
 				agentDir: tempDir.path(),
-				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+				sessionManager: manager,
 				agentRegistry: new AgentRegistry(),
 				authStorage,
 				modelRegistry,
 				settings: Settings.isolated({
-					"async.enabled": false,
 					"advisor.enabled": false,
 					"compaction.enabled": false,
 					"memory.backend": "off",
@@ -135,6 +142,43 @@ describe("context injection recording", () => {
 		expect(events.filter(event => event.type === "context_injected")).toHaveLength(1);
 	});
 
+	it("persists the journal before publishing an event without appending an LLM message", async () => {
+		await createSession([{ path: "/project/AGENTS.md", content: AGENTS_MD }]);
+		await session!.sessionManager.ensureOnDisk();
+		const received = Promise.withResolvers<{ records: ContextInjectionItem[][]; file: string }>();
+		const before = [...session!.agent.state.messages];
+		const items: ContextInjectionItem[] = [{ kind: "skill", label: "Skills", count: 3 }];
+		const unsubscribe = session!.subscribe(event => {
+			if (event.type !== "context_injected") return;
+			try {
+				received.resolve({ records: recordedInjections(), file: fs.readFileSync(session!.sessionFile!, "utf8") });
+			} catch (error) {
+				received.reject(error);
+			}
+		});
+		try {
+			session!.recordContextInjection(items);
+			const observed = await received.promise;
+
+			expect(observed.records).toHaveLength(2);
+			expect(observed.records.at(-1)).toEqual(items);
+			const entries = observed.file
+				.split("\n")
+				.filter(Boolean)
+				.map(line => JSON.parse(line));
+			expect(
+				entries.filter(entry => entry.type === "custom" && entry.customType === CONTEXT_INJECTION_ENTRY_TYPE).at(-1)
+					.data.items,
+			).toEqual(items);
+			expect(session!.agent.state.messages).toEqual(before);
+			expect(session!.sessionManager.buildSessionContext().messages).not.toContainEqual(
+				expect.objectContaining({ customType: CONTEXT_INJECTION_ENTRY_TYPE }),
+			);
+		} finally {
+			unsubscribe();
+		}
+	});
+
 	it("re-reads the injected instruction files after a command the user ran", async () => {
 		await Bun.write(path.join(tempDir.path(), "AGENTS.md"), "# v1\n");
 		await createSession();
@@ -159,5 +203,29 @@ describe("context injection recording", () => {
 		const after = recordedInjections();
 		expect(after).toHaveLength(2);
 		expect(after[1]!.some(item => item.preview === "# v2\n\nRun bun check before pushing.")).toBe(true);
+	});
+	it("stays silent when a reconnect reorders the same MCP and non-MCP source set", async () => {
+		await createSession([{ path: "/project/AGENTS.md", content: AGENTS_MD }]);
+		const items: ContextInjectionItem[] = [
+			{ kind: "context-file", label: "AGENTS.md", detail: "root", preview: AGENTS_MD.trim() },
+			{ kind: "guidance", label: "MCP first", detail: "1 tool", preview: "search" },
+			{ kind: "guidance", label: "MCP second", detail: "1 tool", preview: "query" },
+		];
+		const emitted = Promise.withResolvers<void>();
+		const unsubscribe = session!.subscribe(event => {
+			if (event.type === "context_injected") emitted.resolve();
+		});
+		session!.recordContextInjection(items);
+		await emitted.promise;
+		unsubscribe();
+		const count = recordedInjections().length;
+		const events: AgentSessionEvent[] = [];
+		const stop = session!.subscribe(event => events.push(event));
+		const reordered = [items[2]!, items[0]!, items[1]!];
+		session!.recordContextInjection(reordered);
+		expect(recordedInjections()).toHaveLength(count);
+		expect(events.filter(event => event.type === "context_injected")).toEqual([]);
+		expect(reordered).toEqual([items[2], items[0], items[1]]);
+		stop();
 	});
 });

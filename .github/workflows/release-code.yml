@@ -50,7 +50,7 @@ jobs:
    # Linux release targets share most Bazel action outputs with targets built
    # on the same host image. Populate one cache per host OS/architecture, then
    # fan binary compilation back out through artifacts. The x64 host builds
-   # four targets, so persisting its downloaded repository/toolchain cache
+   # three targets, so persisting its downloaded repository/toolchain cache
    # pushes the archive over the repository's GitHub cache quota; retain only
    # its compilation outputs. Serial target builds avoid concurrent rustc links
    # exhausting hosted-runner memory while preserving one action-cache archive
@@ -65,7 +65,7 @@ jobs:
                  host_group: linux-x64
                  cache_scope: code-linux-host-x64
                  persist_repository_cache: "false"
-                 native_targets: linux-x64-baseline linux-x64-modern linux-musl-x64-baseline win32-x64-baseline
+                 native_targets: linux-x64 linux-musl-x64 win32-x64
                - os: ubuntu-24.04-arm
                  host_group: linux-arm64
                  cache_scope: code-linux-host-arm64
@@ -120,13 +120,13 @@ jobs:
                - os: ubuntu-22.04
                  target_id: linux-x64
                  binary_path: packages/coding-agent/binaries/omp-linux-x64
-                 native_targets: linux-x64-baseline linux-x64-modern
+                 native_targets: linux-x64
                  smoke: linux
                  native_artifact: native-addons-linux-x64
                - os: ubuntu-22.04
                  target_id: linux-musl-x64
                  binary_path: packages/coding-agent/binaries/omp-linux-musl-x64
-                 native_targets: linux-musl-x64-baseline
+                 native_targets: linux-musl-x64
                  smoke: musl
                  native_artifact: native-addons-linux-x64
                - os: ubuntu-24.04-arm
@@ -144,7 +144,7 @@ jobs:
                - os: ubuntu-22.04
                  target_id: win32-x64
                  binary_path: packages/coding-agent/binaries/omp-windows-x64.exe
-                 native_targets: win32-x64-baseline
+                 native_targets: win32-x64
                  smoke: cross
                  native_artifact: native-addons-linux-x64
       runs-on: ${{ matrix.os }}
@@ -219,7 +219,7 @@ jobs:
                - os: macos-15-intel
                  target_id: darwin-x64
                  binary_path: packages/coding-agent/binaries/omp-darwin-x64
-                 native_targets: darwin-x64-baseline
+                 native_targets: darwin-x64
                  smoke: darwin
                  cache_scope: release-darwin-x64
                - os: macos-14

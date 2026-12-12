@@ -135,18 +135,31 @@ try {
 	const warning = await reported;
 	assert.equal(warning.type, "log");
 	if (warning.type !== "log") throw new Error("expected late rejection warning");
-	assert.equal(warning.msg, "Unhandled rejection from a finished eval cell (missing await?)");
+	assert.equal(warning.level, "warn");
 	assert.equal(warning.meta?.filename, "[issue23-busy].js");
 	assert.equal((warning.meta?.error as { message?: string } | undefined)?.message, "Download timed out");
 
-	const text = waitFor(message => message.type === "text" && message.runId === "issue23-resume");
-	const [resumed, output] = await Promise.all([run("issue23-resume", "print(issue23SavedTab.name);"), text]);
+	const diagnostic = waitFor(
+		message =>
+			message.type === "text" && message.runId === "issue23-resume" && message.chunk.includes("Download timed out"),
+	);
+	const text = waitFor(
+		message => message.type === "text" && message.runId === "issue23-resume" && message.chunk === "download-tab\n",
+	);
+	const [resumed, output, lateDiagnostic] = await Promise.all([
+		run("issue23-resume", "print(issue23SavedTab.name);"),
+		text,
+		diagnostic,
+	]);
 	assert.equal(resumed.type, "result");
 	if (resumed.type !== "result") throw new Error("expected resumed result");
 	assert.equal(resumed.ok, true);
 	assert.equal(output.type, "text");
 	if (output.type !== "text") throw new Error("expected retained tab name");
 	assert.equal(output.chunk, "download-tab\n");
+	assert.equal(lateDiagnostic.type, "text");
+	if (lateDiagnostic.type !== "text") throw new Error("expected late rejection diagnostic");
+	assert.match(lateDiagnostic.chunk, /\[issue23-busy\]\.js/);
 	console.log("late bridge rejection contained; earlier binding retained");
 
 	// Install an idle, unattributed rejection only after its configuring run

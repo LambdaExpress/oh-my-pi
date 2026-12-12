@@ -10,7 +10,6 @@ import type {
 	AgentToolUpdateCallback,
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
-import type { Component } from "@oh-my-pi/pi-tui";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import {
 	type AdbBinaryResult,
@@ -31,15 +30,10 @@ import {
 } from "../adb/emulator-manager";
 import { AdbUiAutomation } from "../adb/ui-automation";
 import type { AdbUiClickResult, AdbUiObservation, AdbUiWaitUntil } from "../adb/ui-types";
-import type { RenderResultOptions } from "../extensibility/custom-tools/types";
 import { t } from "../i18n";
-import { decodeStreamedToolArgs } from "../modes/controllers/tool-args-reveal";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import adbDescription from "../prompts/tools/adb.md" with { type: "text" };
-import { CachedOutputBlock, markFramedBlockComponent } from "@oh-my-pi/pi-tui/render/output-block";
-import { renderStatusLine } from "@oh-my-pi/pi-tui/render/status-line";
-import { DEFAULT_MAX_BYTES, OutputSink, streamTailUpdates, TailBuffer } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import type { ToolSession } from ".";
+import { DEFAULT_MAX_BYTES, OutputSink, streamTailUpdates, TailBuffer } from "./streaming-output";
+import type { ToolSession } from "./registry";
 import { replaceFileAtomically } from "../utils/atomic-file";
 import { quotePosixArgument } from "../utils/shell-quote";
 import { truncateForPrompt } from "./approval";
@@ -49,11 +43,8 @@ import {
 	resolveOutputSinkSpillThreshold,
 	resolveOutputSinkTailBytes,
 } from "./output-meta";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { formatStyledTruncationWarning, stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { capPreviewLines, replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ToolAbortError, throwIfAborted } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import type { OutputMeta } from "./output-meta-format";
+import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
 
@@ -550,19 +541,9 @@ export class AdbTool implements AgentTool<typeof adbSchema, AdbToolDetails> {
 	readonly parameters = adbSchema;
 	readonly strict = true;
 	readonly concurrency = "exclusive" as const;
-	readonly mergeCallAndResult = true;
-	readonly renderCallBeforeExecution = true;
 	readonly approval = adbApproval;
 	readonly formatApprovalDetails = formatApprovalDetails;
 	readonly description = prompt.render(adbDescription);
-	readonly renderCall = (args: AdbToolParams, options: RenderResultOptions, renderTheme: unknown): Component =>
-		adbToolRenderer.renderCall(args, options, renderTheme as Theme);
-	readonly renderResult = (
-		result: AgentToolResult<AdbToolDetails>,
-		options: RenderResultOptions,
-		renderTheme: unknown,
-		args?: AdbToolParams,
-	): Component => adbToolRenderer.renderResult(result, options, renderTheme as Theme, args);
 
 	readonly #dependencies: AdbToolDependencies;
 	readonly #ui: AdbUiAutomation;
@@ -838,10 +819,8 @@ export class AdbTool implements AgentTool<typeof adbSchema, AdbToolDetails> {
 		details: AdbToolDetails,
 		observation: AdbUiObservation,
 	): Promise<AgentToolResult<AdbToolDetails>> {
-		const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("adb")) ?? {};
 		const sink = new OutputSink({
-			artifactPath,
-			artifactId,
+			allocateArtifact: this.session.allocateOutputArtifact,
 			spillThreshold: resolveOutputSinkSpillThreshold(this.session.settings),
 			tailBytes: resolveOutputSinkTailBytes(this.session.settings),
 			headBytes: resolveOutputSinkHeadBytes(this.session.settings),
@@ -1078,7 +1057,6 @@ export class AdbTool implements AgentTool<typeof adbSchema, AdbToolDetails> {
 		maxLines?: number,
 	): Promise<AdbCommandResult> {
 		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES);
-		const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("adb")) ?? {};
 		const outputOptions = {
 			spillThreshold: resolveOutputSinkSpillThreshold(this.session.settings),
 			tailBytes: resolveOutputSinkTailBytes(this.session.settings),
@@ -1113,16 +1091,14 @@ export class AdbTool implements AgentTool<typeof adbSchema, AdbToolDetails> {
 				timeoutMs,
 				signal,
 				...outputOptions,
-				artifactPath: maxLines === undefined ? artifactPath : undefined,
-				artifactId: maxLines === undefined ? artifactId : undefined,
+				allocateArtifact: maxLines === undefined ? this.session.allocateOutputArtifact : undefined,
 				onChunk: maxLines === undefined ? update : captureRecent,
 			});
 			if (maxLines !== undefined) {
 				if (!receivedChunks) captureRecent(result.output);
 				const sink = new OutputSink({
 					...outputOptions,
-					artifactPath,
-					artifactId,
+					allocateArtifact: this.session.allocateOutputArtifact,
 					onChunk: update,
 				});
 				try {
@@ -1219,227 +1195,3 @@ export class AdbTool implements AgentTool<typeof adbSchema, AdbToolDetails> {
 		}
 	}
 }
-
-interface AdbRenderArgs extends Record<string, unknown> {
-	op?: string;
-	device?: string;
-	avd?: string;
-	until?: string;
-	waitUntil?: string;
-	command?: string;
-	action?: string;
-	package?: string;
-	activity?: string;
-	localPath?: string;
-	remotePath?: string;
-	apkPath?: string;
-	filter?: string;
-	lines?: number;
-	follow?: boolean;
-	selector?: unknown;
-	longClick?: boolean;
-	__partialJson?: string;
-}
-
-interface AdbRenderContext {
-	visualLines?: string[];
-	skippedCount?: number;
-	totalVisualLines?: number;
-}
-
-function renderDescription(args: AdbRenderArgs | undefined, details?: AdbToolDetails): string {
-	const serial = details?.serial ?? (typeof args?.device === "string" ? args.device : undefined);
-	const avd = details?.avd ?? (typeof args?.avd === "string" ? args.avd : undefined);
-	const state =
-		details?.state ??
-		(typeof args?.until === "string" ? args.until : typeof args?.waitUntil === "string" ? args.waitUntil : undefined);
-	const values = [
-		serial && `[${replaceTabs(serial)}]`,
-		avd && `AVD ${replaceTabs(avd)}`,
-		state && replaceTabs(state),
-	].filter((value): value is string => !!value);
-	return values.join(" ");
-}
-
-function renderArgumentLines(args: AdbRenderArgs | undefined, details?: AdbToolDetails): string[] {
-	const op = details?.op ?? args?.op ?? "…";
-	const lines = [replaceTabs(String(op))];
-	const fields: Array<[string, unknown]> = [
-		["command", args?.command],
-		["action", args?.action],
-		["package", details?.package ?? args?.package],
-		["activity", details?.activity ?? args?.activity],
-		["local", details?.localPath ?? args?.localPath ?? args?.apkPath],
-		["remote", details?.remotePath ?? args?.remotePath],
-		["filter", args?.filter],
-		["lines", args?.lines],
-		["follow", args?.follow],
-		["selector", args?.selector === undefined ? undefined : JSON.stringify(args.selector)],
-		["longClick", args?.longClick],
-	];
-	for (const [label, value] of fields) {
-		if (value !== undefined) lines.push(`${label}: ${replaceTabs(String(value))}`);
-	}
-	if (details?.mimeType) lines.push(`mime: ${details.mimeType}`);
-	if (details?.bytes !== undefined) lines.push(`bytes: ${details.bytes}`);
-	if (details?.width !== undefined && details.height !== undefined) {
-		lines.push(`dimensions: ${details.width}x${details.height}`);
-	}
-	return lines;
-}
-
-function hasStreamedRenderArgs(args: unknown): boolean {
-	return !!args && typeof args === "object" && "__partialJson" in args;
-}
-
-function decodeAdbRenderArgs(args: AdbRenderArgs): AdbRenderArgs {
-	const partialJson = args.__partialJson;
-	if (!partialJson) return args;
-	return decodeStreamedToolArgs(partialJson, { rawInput: false, fullArgs: args });
-}
-
-function renderAdbCall(args: AdbRenderArgs, options: RenderResultOptions, uiTheme: Theme): Component {
-	const outputBlock = new CachedOutputBlock();
-	return markFramedBlockComponent({
-		render: (width: number): readonly string[] => {
-			const running = options.spinnerFrame !== undefined;
-			const header = renderStatusLine(
-				{
-					icon: running ? "running" : "pending",
-					spinnerFrame: options.spinnerFrame,
-					title: t("ADB"),
-					description: renderDescription(args) || undefined,
-				},
-				uiTheme,
-			);
-			return outputBlock.render(
-				{
-					header,
-					state: running ? "running" : "pending",
-					sections: [
-						{
-							lines: capPreviewLines(
-								renderArgumentLines(args).map(line => uiTheme.fg("toolOutput", line)),
-								uiTheme,
-								{ expanded: options.expanded },
-							),
-						},
-					],
-					width,
-				},
-				uiTheme,
-			);
-		},
-		invalidate: () => outputBlock.invalidate(),
-	});
-}
-
-export const adbToolRenderer = {
-	animatedPendingPreview: true,
-	renderCallBeforeExecution: true,
-	renderCall(args: AdbRenderArgs, options: RenderResultOptions, uiTheme: Theme): Component {
-		return renderAdbCall(decodeAdbRenderArgs(args), options, uiTheme);
-	},
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: AdbToolDetails; isError?: boolean },
-		options: RenderResultOptions & { renderContext?: AdbRenderContext },
-		uiTheme: Theme,
-		args?: AdbRenderArgs,
-	): Component {
-		const decodedArgs = args ? decodeAdbRenderArgs(args) : undefined;
-		const outputBlock = new CachedOutputBlock();
-		const details = result.details;
-		const isPartial = options.isPartial === true;
-		const isError = result.isError === true;
-		const isUnconfirmed = details?.inputDispatch === "unconfirmed";
-		return markFramedBlockComponent({
-			render: (width: number): readonly string[] => {
-				const running = isPartial && options.spinnerFrame !== undefined;
-				const state = running
-					? "running"
-					: isPartial
-						? "pending"
-						: isError
-							? "error"
-							: isUnconfirmed
-								? "warning"
-								: "success";
-				const header = renderStatusLine(
-					{
-						icon: state,
-						spinnerFrame: options.spinnerFrame,
-						title: t("ADB"),
-						description: renderDescription(decodedArgs, details) || undefined,
-						badge: state === "warning" ? { label: t("Input dispatch unconfirmed"), color: "warning" } : undefined,
-					},
-					uiTheme,
-				);
-				const rawText = result.content.find(content => content.type === "text")?.text ?? "";
-				const output = replaceTabs(stripOutputNotice(rawText, details?.meta).trimEnd());
-				const outputLines: string[] = [];
-				if (output) {
-					if (options.expanded) {
-						outputLines.push(...output.split("\n").map(line => uiTheme.fg("toolOutput", line)));
-					} else if (options.renderContext?.visualLines) {
-						const {
-							visualLines,
-							skippedCount = 0,
-							totalVisualLines = visualLines.length,
-						} = options.renderContext;
-						if (skippedCount > 0) {
-							outputLines.push(
-								uiTheme.fg(
-									"dim",
-									t("… ({count} earlier lines, showing {shown} of {total}) (ctrl+o to expand)", {
-										count: skippedCount,
-										shown: visualLines.length,
-										total: totalVisualLines,
-									}),
-								),
-							);
-						}
-						outputLines.push(...visualLines.map(line => uiTheme.fg("toolOutput", replaceTabs(line))));
-					} else {
-						const rawLines = output.split("\n");
-						outputLines.push(...rawLines.slice(0, 8).map(line => uiTheme.fg("toolOutput", line)));
-						if (rawLines.length > 8) {
-							outputLines.push(
-								uiTheme.fg(
-									"dim",
-									t("… ({count} more lines) (ctrl+o to expand)", { count: rawLines.length - 8 }),
-								),
-							);
-						}
-					}
-				}
-				if (details?.path && !output.includes(details.path)) {
-					outputLines.push(uiTheme.fg("toolOutput", t("Screenshot: {path}", { path: replaceTabs(details.path) })));
-				}
-				const warning = formatStyledTruncationWarning(details?.meta, uiTheme);
-				if (warning) outputLines.push(warning);
-				return outputBlock.render(
-					{
-						header,
-						state,
-						sections: [
-							{
-								lines: capPreviewLines(
-									renderArgumentLines(decodedArgs, details).map(line => uiTheme.fg("toolOutput", line)),
-									uiTheme,
-									{ expanded: options.expanded },
-								),
-							},
-							{ label: uiTheme.fg("toolTitle", t("Output")), lines: outputLines },
-						],
-						width,
-					},
-					uiTheme,
-				);
-			},
-			invalidate: () => outputBlock.invalidate(),
-		});
-	},
-	mergeCallAndResult: true,
-	forceFirstResultViewportRepaint: hasStreamedRenderArgs,
-	forceResultViewportRepaintOnSettle: true,
-};

@@ -3,32 +3,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { createCanvas, GlobalFonts, loadImage } from "@napi-rs/canvas";
+import * as zod from "@oh-my-pi/omptype/zod";
+import { PtySession } from "@oh-my-pi/pi-natives";
 import createTool, { Screen, type TuiParams } from "./tui";
-
-interface TestSchema {
-	describe(): TestSchema;
-	optional(): TestSchema;
-}
-
-const schema: TestSchema = {
-	describe() {
-		return schema;
-	},
-	optional() {
-		return schema;
-	},
-};
 
 function testTool() {
 	return createTool({
 		cwd: path.resolve(import.meta.dir, "../.."),
-		zod: {
-			object: () => schema,
-			string: () => schema,
-			boolean: () => schema,
-			number: () => schema,
-			array: () => schema,
-		},
+		zod,
 	});
 }
 
@@ -90,6 +72,31 @@ if (process.stdin.isTTY) process.stdin.setRawMode(true);
 `;
 }
 
+function reactiveHost(text: string, onQuit: string): string {
+	const tuiPath = path.resolve(import.meta.dir, "../../packages/tui/src/index.ts");
+	const themePath = path.resolve(import.meta.dir, "../../packages/tui/src/theme/loader.ts");
+	return `
+import { createSurface, startHost, UiNode } from ${JSON.stringify(tuiPath)};
+import { loadThemeSync } from ${JSON.stringify(themePath)};
+const theme = loadThemeSync("dark");
+const surface = createSurface(() => ({
+	main: new UiNode("text", { text: ${JSON.stringify(text)} }),
+}));
+const host = await startHost({
+	surface,
+	theme: () => theme,
+	// These IPC regressions inspect the real terminal renderer's presented frame.
+	native: false,
+	onKey: key => {
+		if (key.id === "q") {
+			${onQuit}
+		}
+		return true;
+	},
+});
+`;
+}
+
 test("start waits for a painted protocol response before text queries can use the session", async () => {
 	await withChild(
 		debugHost(`
@@ -141,17 +148,30 @@ test("concurrent stop and owner shutdown release the same terminal once", async 
 
 test("queued PTY output after stop cannot reach disposed or replacement terminals", async () => {
 	type DataCallback = (terminal: unknown, chunk: Uint8Array) => void;
-	const callbacks: DataCallback[] = [];
-	const spawn = new Proxy(Bun.spawn, {
-		apply(original, receiver, args) {
-			const options = (Array.isArray(args[0]) ? args[1] : args[0]) as {
-				terminal?: { data?: DataCallback };
-			};
-			if (options?.terminal?.data) callbacks.push(options.terminal.data);
-			return Reflect.apply(original, receiver, args);
-		},
-	});
-	const spy = vi.spyOn(Bun, "spawn").mockImplementation(spawn);
+	const callbacks: ((chunk: Uint8Array) => void)[] = [];
+	const spy =
+		process.platform === "win32"
+			? vi.spyOn(PtySession.prototype, "startArgv").mockImplementation(
+					new Proxy(PtySession.prototype.startArgv, {
+						apply(original, receiver, args) {
+							const onChunk = args[1] as Parameters<PtySession["startArgv"]>[1];
+							if (onChunk) callbacks.push(chunk => onChunk(null, Buffer.from(chunk).toString("utf8")));
+							return Reflect.apply(original, receiver, args);
+						},
+					}),
+				)
+			: vi.spyOn(Bun, "spawn").mockImplementation(
+					new Proxy(Bun.spawn, {
+						apply(original, receiver, args) {
+							const options = (Array.isArray(args[0]) ? args[1] : args[0]) as {
+								terminal?: { data?: DataCallback };
+							};
+							const data = options?.terminal?.data;
+							if (data) callbacks.push(chunk => data(undefined, chunk));
+							return Reflect.apply(original, receiver, args);
+						},
+					}),
+				);
 	try {
 		await withChild(
 			debugHost(
@@ -160,11 +180,12 @@ test("queued PTY output after stop cannot reach disposed or replacement terminal
 			),
 			async execute => {
 				await execute({ op: "start", timeout: 3 });
-				const lateOutput = callbacks.at(-1)!;
+				const lateOutput = callbacks.at(-1);
+				if (!lateOutput) throw new Error("the real PTY data callback was not captured");
 				await execute({ op: "stop" });
-				lateOutput(undefined, Buffer.from("OLD SESSION OUTPUT\r\n\x1b[6n"));
+				lateOutput(Buffer.from("OLD SESSION OUTPUT\r\n\x1b[6n"));
 				await execute({ op: "start", timeout: 3 });
-				lateOutput(undefined, Buffer.from("OLD SESSION OUTPUT\r\n"));
+				lateOutput(Buffer.from("OLD SESSION OUTPUT\r\n"));
 				const result = await execute({ op: "screen" });
 				expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("fresh terminal") });
 				expect(result.content[0]).toMatchObject({
@@ -257,18 +278,8 @@ test("start includes the initial protocol response in its timeout", async () => 
 }, 5_000);
 
 test("quiet quit keys acknowledge a real TUI shutdown instead of timing out", async () => {
-	const tuiPath = path.resolve(import.meta.dir, "../../packages/tui/src/index.ts");
 	await withChild(
-		`
-		import { ProcessTerminal, Text, TUI } from ${JSON.stringify(tuiPath)};
-		const tui = new TUI(new ProcessTerminal());
-		tui.addChild(new Text("ready to quit"));
-		tui.addInputListener(data => {
-			if (data === "q") tui.stop();
-			return { consume: true };
-		});
-		tui.start();
-	`,
+		reactiveHost("ready to quit", "void host.stop();"),
 		async execute => {
 			await execute({ op: "start", timeout: 3 });
 			const quit = await execute({ op: "keys", keys: "q", quiet: true });
@@ -281,21 +292,8 @@ test("quiet quit keys acknowledge a real TUI shutdown instead of timing out", as
 
 for (const exit of [0, 7]) {
 	test(`quiet input distinguishes an immediate process exit ${exit} from an acknowledgement`, async () => {
-		const tuiPath = path.resolve(import.meta.dir, "../../packages/tui/src/index.ts");
 		await withChild(
-			`
-			import { ProcessTerminal, Text, TUI } from ${JSON.stringify(tuiPath)};
-			const tui = new TUI(new ProcessTerminal());
-			tui.addChild(new Text("ready to quit immediately"));
-			tui.addInputListener(data => {
-				if (data === "q") {
-					tui.stop();
-					process.exit(${exit});
-				}
-				return { consume: true };
-			});
-			tui.start();
-		`,
+			reactiveHost("ready to quit immediately", `void host.stop(); process.exit(${exit});`),
 			async execute => {
 				await execute({ op: "start", timeout: 3 });
 				if (exit === 0) {

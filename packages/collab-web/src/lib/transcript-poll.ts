@@ -7,7 +7,7 @@
  * cursor, so retrying would loop hot without ever surfacing the failure.
  */
 
-import type { SessionEntry } from "@oh-my-pi/pi-wire";
+import type { SessionEntry, TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
 import type { TranscriptResult } from "./client";
 import { parseJsonl } from "./jsonl";
 
@@ -17,13 +17,26 @@ export type TranscriptPollDecision =
 	| { action: "retry" }
 	/** Terminal host error: stop polling and surface the message (prior rows stay). */
 	| { action: "stop"; message: string }
+	/** Rewritten or truncated file: discard the old rows and restart from byte zero. */
+	| { action: "reset" }
 	/** Rows read: advance the cursor and append the parsed entries. */
-	| { action: "advance"; newSize: number; carry: string; fresh: readonly SessionEntry[] };
+	| {
+			action: "advance";
+			newSize: number;
+			carry: string;
+			fresh: readonly SessionEntry[];
+			file?: TranscriptFileIdentity;
+	  };
 
 /** Maps one {@link TranscriptResult} reply to a polling decision. */
-export function decideTranscriptPoll(reply: TranscriptResult | null, carry: string): TranscriptPollDecision {
+export function decideTranscriptPoll(
+	reply: TranscriptResult | null,
+	carry: string,
+	fromByte: number,
+): TranscriptPollDecision {
 	if (reply === null) return { action: "retry" };
 	if (reply.kind === "error") return { action: "stop", message: reply.message };
+	if (reply.newSize < fromByte) return { action: "reset" };
 	const parsed = parseJsonl(reply.text, carry);
 	const fresh: SessionEntry[] = [];
 	for (const item of parsed.items) {
@@ -31,5 +44,11 @@ export function decideTranscriptPoll(reply: TranscriptResult | null, carry: stri
 		if ("type" in item && item.type === "session") continue;
 		fresh.push(item as SessionEntry);
 	}
-	return { action: "advance", newSize: reply.newSize, carry: parsed.carry, fresh };
+	return {
+		action: "advance",
+		newSize: reply.newSize,
+		carry: parsed.carry,
+		fresh,
+		...(reply.file ? { file: reply.file } : {}),
+	};
 }

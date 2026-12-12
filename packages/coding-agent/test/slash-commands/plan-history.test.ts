@@ -1,52 +1,53 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
-import { getEditorTheme, initTheme } from "@oh-my-pi/pi-tui/theme";
+import { attachTerminal, createInteractiveModeContext } from "../helpers/interactive-mode-context";
+import { useControllerEnv } from "../helpers/ucodingagen14";
 
-beforeAll(async () => {
-	await initTheme();
-});
+useControllerEnv();
 
 for (const command of ["plan", "goal"] as const) {
 	describe(`/${command} draft lifecycle`, () => {
-		it("clears the submitted text while awaiting a mode decision without recording a prompt", async () => {
-			const editor = new CustomEditor(getEditorTheme());
+		it("clears the draft while awaiting a mode decision without persisting a prompt", async () => {
 			const image: ImageContent = { type: "image", data: "aW1hZ2U=", mimeType: "image/png" };
 			const imageLinks = ["file:///fixture.png"];
 			const decision = Promise.withResolvers<boolean>();
-			editor.addToHistory("earlier prompt");
-			editor.setText(`/${command} hello world`);
-			editor.pendingImages = [image];
-			editor.pendingImageLinks = [...imageLinks];
-			editor.imageLinks = editor.pendingImageLinks;
-			const ctx = {
-				editor,
+			const ctx = createInteractiveModeContext({
 				handlePlanModeCommand: () => decision.promise,
 				handleGoalModeCommand: () => decision.promise,
-			} as unknown as InteractiveModeContext;
-
+			});
+			const composer = ctx.composer;
+			const persist = vi.fn((_text: string) => {});
+			composer.setHistory(["earlier prompt"], persist);
+			composer.setRichText([`/${command} hello world `, { type: "image", n: 1 }], [image], imageLinks);
+			const term = attachTerminal(ctx);
 			const pending = executeBuiltinSlashCommand(`/${command} hello world`, {
 				ctx,
 				input: { images: [image], imageLinks },
 			});
 			try {
-				expect(editor.getText()).toBe("");
-				expect(editor.pendingImages).toEqual([]);
-				expect(editor.pendingImageLinks).toEqual([]);
+				expect(composer.text()).toBe("");
+				expect(composer.pendingImages).toEqual([]);
+				expect(composer.pendingImageLinks).toEqual([]);
+				term.render();
+				expect(term.screen().join("\n")).not.toContain("hello world");
+				expect(persist).not.toHaveBeenCalled();
+
+				decision.resolve(false);
+				await pending;
+				expect(composer.text()).not.toContain("hello world");
+				expect(composer.pendingImages).toEqual([image]);
+				expect(composer.pendingImageLinks).toEqual(imageLinks);
+				// Clearing a draft may keep local recall, but an unsent mode decision is never prompt history.
+				expect(persist).not.toHaveBeenCalled();
 			} finally {
 				decision.resolve(false);
 				await pending;
+				term.dispose();
+				ctx.shell.transcript.clear();
+				ctx.shell.overlays.closeAll();
+				ctx.shell.surface.dispose();
 			}
-
-			// An exit/cancel decision did not submit a prompt: retain the attachments
-			// and leave the prior prompt as the newest recallable history entry.
-			expect(editor.getText()).toBe("");
-			expect(editor.pendingImages).toEqual([image]);
-			expect(editor.pendingImageLinks).toEqual(imageLinks);
-			editor.handleInput("\x1b[A");
-			expect(editor.getText()).toBe("earlier prompt");
 		});
 	});
 }

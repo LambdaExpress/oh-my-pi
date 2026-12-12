@@ -1,5 +1,5 @@
 import { type SSHHost as CapabilitySSHHost, sshCapability } from "../capability/ssh";
-import { loadCapability } from "../discovery";
+import { loadCapability } from "../capability";
 import type { SessionSshConfig } from "../session/session-ssh-config";
 
 type SSHHostSource = Omit<CapabilitySSHHost["_source"], "level"> & {

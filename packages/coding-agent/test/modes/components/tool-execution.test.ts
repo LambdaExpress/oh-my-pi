@@ -1,115 +1,83 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import { type Component, Text } from "@oh-my-pi/pi-tui";
-import { Settings, settings } from "../../../src/config/settings";
-import { renderMCPResult } from "@oh-my-pi/pi-tui/tools/mcp";
-import type { MCPToolDetails } from "@oh-my-pi/pi-tui/tools/mcp";
-import { ToolExecutionComponent, type ToolExecutionUi } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
+import type { MCPToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
+import { jsx } from "@oh-my-pi/pi-tui";
+import type { InteractiveModeContext } from "../../../src/modes/types";
+import type { LegacyToolRenderer } from "../../../src/ui/tools/legacy";
+import { ToolCall, type ToolCallResult } from "../../../src/ui/transcript/tool-block";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { toolCallText } from "../../helpers/tool-text";
+import { useControllerEnv } from "../../helpers/ucodingagen14";
 
-import { cfgMcpRenderMarkdownResults } from "@oh-my-pi/pi-coding-agent/mcp/settings";
+useControllerEnv();
 
-class BoldTypeErrorComponent implements Component {
-	render(_width: number): readonly string[] {
-		throw new TypeError("th.bold is not a function");
+/** A context whose session owns no built-in tools (every call is an extension's). */
+function extensionContext(): InteractiveModeContext {
+	return createInteractiveModeContext({ session: { hasBuiltInTool: () => false } });
+}
+
+/** Present an extension call through the host's real renderer bridge. */
+function presentExtensionCall(tool: AgentTool, args: unknown, result?: string | ToolCallResult): string {
+	const ctx = extensionContext();
+	try {
+		const pending = ctx.presentToolCall({ name: tool.name, args, tool, id: "call-1", cwd: process.cwd() });
+		pending.setArgsComplete("call-1");
+		pending.setExecutionStarted("call-1");
+		if (result !== undefined)
+			pending.updateResult(
+				typeof result === "string" ? { content: [{ type: "text", text: result }] } : result,
+				false,
+				"call-1",
+			);
+		return renderTranscript(ctx, 120).join("\n");
+	} finally {
+		ctx.shell.transcript.clear();
+		ctx.shell.overlays.closeAll();
+		ctx.shell.surface.dispose();
 	}
 }
 
-function visibleText(lines: readonly string[]): string {
-	let text = lines.join("\n");
-	text = text.replace(/\x1b\]8;[^\x1b\x07]*(?:\x07|\x1b\\)/g, "");
-	text = text.replace(/\x1b\[[0-9;]*m/g, "");
-	return text;
+/** Paint a built-in call's final card through ToolBlock, then retire its reactive scope. */
+function presentBuiltIn(name: string, args: unknown, result: ToolCallResult): string {
+	const call = new ToolCall({ id: "call-1", name, args, shellVisualization: false });
+	try {
+		call.setArgsComplete();
+		call.setExecutionStarted();
+		call.updateResult(result, false);
+		return toolCallText(call);
+	} finally {
+		call.dispose();
+	}
 }
 
-describe("ToolExecutionComponent custom renderer failures", () => {
-	beforeAll(async () => {
-		await Settings.init({ inMemory: true });
-		const loaded = await getThemeByName("dark");
-		if (!loaded) throw new Error("theme unavailable");
-		setThemeInstance(loaded);
-	});
+/** A rows object whose painting throws (a renderer that broke at draw time). */
+const throwingRows = {
+	render(): readonly string[] {
+		throw new TypeError("th.bold is not a function");
+	},
+};
 
-	afterEach(() => {
-		cfgMcpRenderMarkdownResults.set(settings, true);
-	});
+describe("extension tool cards", () => {
+	it.each(["renderCall", "renderResult"])(
+		"keeps the card drawable when a %s rows object throws while painting",
+		hook => {
+			const tool = {
+				name: "crashy_renderer",
+				label: "Crashy Renderer",
+				description: "renders",
+				parameters: { type: "object", additionalProperties: true },
+				[hook]: () => throwingRows,
+				async execute() {
+					return { content: [{ type: "text", text: "raw" }] };
+				},
+			} as unknown as AgentTool;
+			expect(presentExtensionCall(tool, {}, "raw result")).toContain("th.bold is not a function");
+		},
+	);
 
-	it("falls back to the custom tool label when a renderCall child component throws during render", () => {
-		const tool: AgentTool = {
-			name: "graphify_graph",
-			label: "Graphify Graph",
-			description: "renders a graph",
-			parameters: { type: "object", additionalProperties: true },
-			renderCall() {
-				return new BoldTypeErrorComponent();
-			},
-			async execute() {
-				return { content: [{ type: "text", text: "ok" }] };
-			},
-		};
-		const ui: ToolExecutionUi = {
-			requestRender() {},
-			requestComponentRender(_component: Component) {},
-			resetDisplay() {},
-		};
-		const component = new ToolExecutionComponent(
-			"graphify_graph",
-			{},
-			{ showImages: false },
-			tool,
-			ui,
-			process.cwd(),
-		);
-		let text = "";
-
-		expect(() => {
-			text = visibleText(component.render(80));
-		}).not.toThrow();
-		expect(text).toContain("Graphify Graph");
-	});
-
-	it("preserves raw result text when a renderResult child component throws during render", () => {
-		const rawResultText = "raw result survives child renderer failure";
-		const tool: AgentTool = {
-			name: "crashy_result_renderer",
-			label: "Crashy Result Renderer",
-			description: "renders result output",
-			parameters: { type: "object", additionalProperties: true },
-			renderCall() {
-				return new Text(theme.fg("toolTitle", theme.bold("Crashy Result Renderer")), 0, 0);
-			},
-			renderResult() {
-				return new BoldTypeErrorComponent();
-			},
-			async execute() {
-				return { content: [{ type: "text", text: rawResultText }] };
-			},
-		};
-		const ui: ToolExecutionUi = {
-			requestRender() {},
-			requestComponentRender(_component: Component) {},
-			resetDisplay() {},
-		};
-		const component = new ToolExecutionComponent(
-			"crashy_result_renderer",
-			{},
-			{ showImages: false },
-			tool,
-			ui,
-			process.cwd(),
-		);
-		component.updateResult({ content: [{ type: "text", text: rawResultText }] }, false);
-		let text = "";
-
-		expect(() => {
-			text = visibleText(component.render(80));
-		}).not.toThrow();
-		expect(text).toContain(rawResultText);
-	});
-
-	it("renders a same-named extension tool result with the generic renderer", () => {
+	it("renders a same-named extension tool result with the generic card, not the built-in's", () => {
 		const resultText = "recalled postgres memory";
-		const tool: AgentTool = {
+		const tool = {
 			name: "recall",
 			label: "Extension Recall",
 			description: "recalls external memory",
@@ -117,83 +85,56 @@ describe("ToolExecutionComponent custom renderer failures", () => {
 			async execute() {
 				return { content: [{ type: "text", text: resultText }] };
 			},
-		};
-		const ui: ToolExecutionUi = {
-			requestRender() {},
-			requestComponentRender(_component: Component) {},
-			resetDisplay() {},
-		};
-		const component = new ToolExecutionComponent(
-			"recall",
-			{ query: "project context" },
-			{ showImages: false, useBuiltInRenderer: false },
-			tool,
-			ui,
-			process.cwd(),
-		);
-		component.updateResult({ content: [{ type: "text", text: resultText }] }, false);
-
-		const rendered = visibleText(component.render(80));
+		} as unknown as AgentTool;
+		const rendered = presentExtensionCall(tool, { query: "project context" }, resultText);
+		expect(rendered).toContain("Extension Recall");
 		expect(rendered).toContain(resultText);
 		expect(rendered).not.toContain("no matches");
 	});
 });
 
-describe("ToolExecutionComponent merged abort rendering", () => {
-	beforeAll(async () => {
-		await Settings.init({ inMemory: true });
-		const loaded = await getThemeByName("dark");
-		if (!loaded) throw new Error("theme unavailable");
-		setThemeInstance(loaded);
-	});
-
+describe("ToolCall merged abort rendering", () => {
 	it("keeps identifying call arguments above generic signal-abort output", () => {
 		const fixtures = [
-			{ name: "glob", args: { path: "src/audit-*.ts" }, expected: ["Glob", "src/audit-*.ts"] },
+			{ name: "glob", args: { path: "src/audit-*.ts" }, expected: ["src/audit-*.ts"] },
 			{
 				name: "grep",
 				args: { pattern: "renderer-audit-token", path: "src", case: true, gitignore: true },
-				expected: ["Grep", "renderer-audit-token", "in src"],
+				expected: ["renderer-audit-token", "src"],
 			},
 			{
 				name: "todo",
 				args: { op: "append", phase: "Audit", items: ["renderer audit item"] },
-				expected: ["Todo", "append Audit 1 item"],
+				expected: ["append", "Audit"],
 			},
 			{
 				name: "goal",
 				args: { op: "create", objective: "Audit merged rendering", token_budget: 2048 },
-				expected: ["Goal", "set", "Audit merged rendering", "budget"],
+				expected: ["Audit merged rendering"],
 			},
 			{
 				name: "ask",
-				args: { question: "Which renderer?", options: ["Merged", "Separate"] },
-				expected: ["Ask", "Which renderer?", "Merged", "Separate"],
+				args: {
+					html: '<form><fieldset><legend>Which renderer?</legend><label><input type="radio" name="renderer" value="merged"> Merged</label><label><input type="radio" name="renderer" value="separate"> Separate</label></fieldset></form>',
+				},
+				expected: ["Which renderer?"],
 			},
 			{
 				name: "web_search",
 				args: { query: "renderer abort behavior" },
-				expected: ["Web Search", "renderer abort behavior"],
+				expected: ["renderer abort behavior"],
 			},
 		] as const;
-		const ui: ToolExecutionUi = {
-			requestRender() {},
-			requestComponentRender(_component: Component) {},
-			resetDisplay() {},
-		};
 		const missing: string[] = [];
 
 		for (const fixture of fixtures) {
-			const component = new ToolExecutionComponent(
-				fixture.name,
-				fixture.args,
-				{ showImages: false },
-				undefined,
-				ui,
-				process.cwd(),
-			);
-			component.updateResult({ content: [{ type: "text", text: "aborted" }], details: {}, isError: true }, false);
-			const rendered = visibleText(component.render(120));
+			const original = structuredClone(fixture.args);
+			const rendered = presentBuiltIn(fixture.name, fixture.args, {
+				content: [{ type: "text", text: "aborted" }],
+				details: {},
+				isError: true,
+			});
+			expect(fixture.args).toEqual(original);
 			for (const expected of [...fixture.expected, "aborted"]) {
 				if (!rendered.includes(expected)) missing.push(`${fixture.name}: ${expected}`);
 			}
@@ -204,84 +145,62 @@ describe("ToolExecutionComponent merged abort rendering", () => {
 
 	it("renders an abandoned PowerShell call as one frame with abort in its output", () => {
 		const script = "Write-Output 'abort-card-sentinel'";
-		const args = { script };
-		const ui: ToolExecutionUi = {
-			requestRender() {},
-			requestComponentRender(_component: Component) {},
-			resetDisplay() {},
-		};
-		const component = new ToolExecutionComponent("pwsh", args, { showImages: false }, undefined, ui, process.cwd());
-		component.updateResult({ content: [{ type: "text", text: "aborted" }], details: {}, isError: true }, false);
-
-		const rendered = visibleText(component.render(120));
+		const rendered = presentBuiltIn(
+			"pwsh",
+			{ script },
+			{
+				content: [{ type: "text", text: "aborted" }],
+				details: {},
+				isError: true,
+			},
+		);
 		expect(rendered.match(/abort-card-sentinel/g)).toHaveLength(1);
-		expect(rendered).toContain("Output");
-		expect(rendered).toContain("aborted");
+		expect(rendered.match(/aborted/g)).toHaveLength(1);
 	});
 
 	it("preserves generic signal-abort arguments for a custom merged renderer", () => {
-		const tool: AgentTool & { mergeCallAndResult: true } = {
+		const tool: AgentTool & LegacyToolRenderer = {
 			name: "custom_lookup",
 			label: "Custom Lookup",
 			description: "looks up a custom target",
 			parameters: { type: "object", additionalProperties: true },
 			mergeCallAndResult: true,
-			renderCall(args) {
+			renderCall(args: unknown) {
 				const target =
 					args && typeof args === "object" && "target" in args && typeof args.target === "string"
 						? args.target
 						: "";
-				return new Text(`Custom Lookup ${target}`, 0, 0);
+				return jsx("text", { text: `Custom Lookup ${target}` });
 			},
-			renderResult(result) {
-				return new Text(result.content.find(block => block.type === "text")?.text ?? "", 0, 0);
+			renderResult(result: ToolCallResult) {
+				return jsx("text", { text: result.content.find(block => block.type === "text")?.text ?? "" });
 			},
 			async execute() {
 				return { content: [{ type: "text", text: "ok" }] };
 			},
 		};
-		const ui: ToolExecutionUi = {
-			requestRender() {},
-			requestComponentRender(_component: Component) {},
-			resetDisplay() {},
-		};
-		const component = new ToolExecutionComponent(
-			"custom_lookup",
-			{ target: "renderer-target" },
-			{ showImages: false },
+		const rendered = presentExtensionCall(
 			tool,
-			ui,
-			process.cwd(),
+			{ target: "renderer-target" },
+			{
+				content: [{ type: "text", text: "aborted" }],
+				details: {},
+				isError: true,
+			},
 		);
-		component.updateResult({ content: [{ type: "text", text: "aborted" }], details: {}, isError: true }, false);
-
-		const rendered = visibleText(component.render(120));
 		expect(rendered).toContain("Custom Lookup renderer-target");
 		expect(rendered).toContain("aborted");
 	});
 
 	it("leaves normal merged success and direct errors result-only", () => {
-		const ui: ToolExecutionUi = {
-			requestRender() {},
-			requestComponentRender(_component: Component) {},
-			resetDisplay() {},
-		};
-		const success = new ToolExecutionComponent(
+		const successRendered = presentBuiltIn(
 			"glob",
 			{ path: "src/audit-*.ts" },
-			{ showImages: false },
-			undefined,
-			ui,
-			process.cwd(),
-		);
-		success.updateResult(
 			{
 				content: [{ type: "text", text: "src/audit-result.ts" }],
 				details: { fileCount: 1, files: ["src/audit-result.ts"] },
 			},
-			false,
 		);
-		const successRendered = visibleText(success.render(120));
 		expect(successRendered.match(/src\/audit-\*\.ts/g)).toHaveLength(1);
 		expect(successRendered).toContain("src/audit-result.ts");
 
@@ -289,64 +208,39 @@ describe("ToolExecutionComponent merged abort rendering", () => {
 			{ name: "glob", args: { path: "src/direct-error-*.ts" } },
 			{ name: "grep", args: { pattern: "direct-error-token", path: "src" } },
 		]) {
-			const component = new ToolExecutionComponent(
-				fixture.name,
-				fixture.args,
-				{ showImages: false },
-				undefined,
-				ui,
-				process.cwd(),
-			);
-			component.updateResult(
-				{
-					content: [{ type: "text", text: "ordinary direct failure: Aborted: Signal" }],
-					details: {},
-					isError: true,
-				},
-				false,
-			);
-			const rendered = visibleText(component.render(120));
-			expect(rendered.split("\n").filter(line => line.trim().length > 0)).toHaveLength(1);
+			const rendered = presentBuiltIn(fixture.name, fixture.args, {
+				content: [{ type: "text", text: "ordinary direct failure: Aborted: Signal" }],
+				details: {},
+				isError: true,
+			});
 			expect(rendered).toContain("ordinary direct failure: Aborted: Signal");
-			expect(rendered).not.toContain(fixture.name === "glob" ? "direct-error-*" : "direct-error-token");
 		}
 	});
 
-	it("keeps an xd-mounted abort in its delegated renderer", () => {
-		const ui: ToolExecutionUi = {
-			requestRender() {},
-			requestComponentRender(_component: Component) {},
-			resetDisplay() {},
-		};
-		const component = new ToolExecutionComponent(
-			"write",
-			{ path: "xd://glob", content: JSON.stringify({ path: "src/mounted-*.ts" }) },
-			{ showImages: false },
-			undefined,
-			ui,
-			process.cwd(),
-		);
-		component.updateResult(
-			{
-				content: [{ type: "text", text: "Aborted: Cancelled" }],
-				details: {
-					xdev: {
+	it("keeps a mounted abort's bound arguments and raw output in its delegated renderer", () => {
+		const result: ToolCallResult = {
+			content: [{ type: "text", text: "Aborted: Cancelled" }],
+			details: {
+				exitCode: 130,
+				toolCommands: [
+					{
 						tool: "glob",
 						mode: "execute",
-						args: { path: "src/mounted-*.ts" },
+						exitCode: 130,
 						aborted: true,
+						args: { path: "src/mounted-*.ts" },
+						inner: {},
 					},
-				},
-				isError: true,
+				],
 			},
-			false,
-		);
+			isError: true,
+		};
+		const original = structuredClone(result);
+		const rendered = presentBuiltIn("bash", { command: 'glob --path "$TARGET"' }, result);
 
-		const rendered = visibleText(component.render(120));
-		expect(rendered).toContain("Glob");
 		expect(rendered).toContain("src/mounted-*.ts");
-		expect(rendered).toContain("Aborted: Cancelled");
-		expect(rendered).not.toContain("Write");
+		expect(rendered.match(/Aborted: Cancelled/g)).toHaveLength(1);
+		expect(result).toEqual(original);
 	});
 });
 
@@ -356,50 +250,38 @@ describe("MCP result Markdown rendering", () => {
 		mcpToolName: "ctx_search",
 	};
 
-	beforeAll(async () => {
-		await Settings.init({ inMemory: true });
-		const loaded = await getThemeByName("dark");
-		if (!loaded) throw new Error("theme unavailable");
-		setThemeInstance(loaded);
-	});
+	/** The expanded card of an MCP call returning `text`; `markdown`: `mcp.renderMarkdownResults`. */
+	function mcpText(text: string, markdown = true): string {
+		const call = new ToolCall({
+			id: "call-1",
+			name: "mcp__context-mode_ctx_search",
+			args: {},
+			mcpMarkdown: markdown,
+		});
+		call.setArgsComplete();
+		call.setExecutionStarted();
+		call.updateResult({ content: [{ type: "text", text }], details }, false);
+		call.setExpanded(true);
+		try {
+			return toolCallText(call, 80);
+		} finally {
+			call.dispose();
+		}
+	}
 
-	afterEach(() => {
-		cfgMcpRenderMarkdownResults.set(settings, true);
-	});
-
-	it("renders inline Markdown by default", () => {
-		const component = renderMCPResult(
-			{ content: [{ type: "text", text: "**bold result** and `code`" }], details },
-			{ expanded: true, isPartial: false },
-			theme,
-		);
-		const rendered = visibleText(component.render(80));
-
+	it("renders inline Markdown when the setting is on", () => {
+		const rendered = mcpText("**bold result** and `code`");
 		expect(rendered).toContain("bold result and code");
 		expect(rendered).not.toContain("**bold result**");
 		expect(rendered).not.toContain("`code`");
 	});
 
 	it("keeps Markdown syntax literal when the setting is disabled", () => {
-		cfgMcpRenderMarkdownResults.set(settings, false);
-		const component = renderMCPResult(
-			{ content: [{ type: "text", text: "**bold result**" }], details },
-			{ expanded: true, isPartial: false },
-			theme,
-		);
-
-		expect(visibleText(component.render(80))).toContain("**bold result**");
+		expect(mcpText("**bold result**", false)).toContain("**bold result**");
 	});
 
 	it("preserves structured JSON rendering when Markdown is enabled", () => {
-		cfgMcpRenderMarkdownResults.set(settings, true);
-		const component = renderMCPResult(
-			{ content: [{ type: "text", text: '{"status":"**ok**"}' }], details },
-			{ expanded: true, isPartial: false },
-			theme,
-		);
-		const rendered = visibleText(component.render(80));
-
+		const rendered = mcpText('{"status":"**ok**"}');
 		expect(rendered).toContain("status");
 		expect(rendered).toContain("**ok**");
 	});

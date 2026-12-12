@@ -4,21 +4,21 @@
  * Handles `omp setup` for onboarding and `omp setup <component>` for optional dependencies.
  */
 import * as path from "node:path";
-import { APP_NAME, getProjectDir, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { getProjectDir, getPythonEnvDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/key-hint-format";
+import { formatKeyHint } from "../ui/keys/hints";
 import { Settings } from "../config/settings";
 import { ModelRegistry } from "../config/model-registry";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import { t } from "../i18n";
-import { discoverAuthStorage } from "../sdk";
-import { theme } from "@oh-my-pi/pi-tui/theme";
+import { discoverSessionAuthStorage } from "../session/auth-broker-config";
 import { downloadSttModel, isSttModelCached } from "../stt/downloader";
 import { isSttModelKey, STT_MODEL_OPTIONS } from "../stt/models";
 import { downloadTtsModel, isTtsLocalModelKey, isTtsModelCached, TTS_LOCAL_MODELS } from "../tts";
-import { selectSetupModel } from "@oh-my-pi/pi-tui/apps/setup-model-picker";
+import { selectStandaloneItem } from "../ui/apps/standalone-picker";
 
 import { cfgPythonInterpreter } from "../eval/settings";
 
@@ -32,47 +32,7 @@ export interface SetupCommandArgs {
 	};
 }
 
-const VALID_COMPONENTS: SetupComponent[] = ["python", "speech"];
-
 const MANAGED_PYTHON_ENV = getPythonEnvDir();
-
-/**
- * Parse setup subcommand arguments.
- * Returns undefined if not a setup command.
- */
-export function parseSetupArgs(args: string[]): SetupCommandArgs | undefined {
-	if (args.length === 0 || args[0] !== "setup") {
-		return undefined;
-	}
-
-	if (args.length < 2) {
-		console.error(chalk.red(t("Usage: {app} setup <component>", { app: APP_NAME })));
-		console.error(t("Valid components: {components}", { components: VALID_COMPONENTS.join(", ") }));
-		process.exit(1);
-	}
-
-	const component = args[1];
-	if (!VALID_COMPONENTS.includes(component as SetupComponent)) {
-		console.error(chalk.red(t("Unknown component: {component}", { component })));
-		console.error(t("Valid components: {components}", { components: VALID_COMPONENTS.join(", ") }));
-		process.exit(1);
-	}
-
-	const flags: SetupCommandArgs["flags"] = {};
-	for (let i = 2; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--json") {
-			flags.json = true;
-		} else if (arg === "--check" || arg === "-c") {
-			flags.check = true;
-		}
-	}
-
-	return {
-		component: component as SetupComponent,
-		flags,
-	};
-}
 
 export interface PythonCheckResult {
 	available: boolean;
@@ -135,7 +95,7 @@ async function handlePythonSetup(flags: { json?: boolean; check?: boolean }): Pr
 	}
 
 	if (!check.pythonPath) {
-		console.error(chalk.red(`${theme.status.error} ${t("Python not found")}`));
+		console.error(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t("Python not found")}`));
 		console.error(chalk.dim(t("Install Python 3.8+ or set python.interpreter to its executable path")));
 		process.exit(1);
 	}
@@ -146,11 +106,15 @@ async function handlePythonSetup(flags: { json?: boolean; check?: boolean }): Pr
 	}
 
 	if (check.available) {
-		console.log(chalk.green(`\n${theme.status.success} ${t("Python execution is ready")}`));
+		console.log(
+			chalk.green(`\n${currentTheme().symbols.symbol("status.success")} ${t("Python execution is ready")}`),
+		);
 		return;
 	}
 
-	console.error(chalk.red(`\n${theme.status.error} ${t("Python interpreter reported failure")}`));
+	console.error(
+		chalk.red(`\n${currentTheme().symbols.symbol("status.error")} ${t("Python interpreter reported failure")}`),
+	);
 	process.exit(1);
 }
 
@@ -197,7 +161,10 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
 			},
 			pick: async () => {
 				const current = resolveLocalSpeechModelId("dictation", settings, registry);
-				const chosen = await selectSetupModel("Speech-to-Text model", sttOptions, current);
+				const chosen = await selectStandaloneItem("Speech-to-Text model", sttOptions, {
+					currentValue: current,
+					noun: "models",
+				});
 				if (chosen === null) return false;
 				if (isSttModelKey(chosen)) {
 					settings.setModelRole("dictation", `local/${chosen}`);
@@ -218,11 +185,14 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
 			isReady: () => isTtsModelCached(resolveLocalSpeechModelId("speech", settings, registry)),
 			status: async () => {
 				const key = resolveLocalSpeechModelId("speech", settings, registry);
-				return (await isTtsModelCached(key)) ? key : `${key} — model/runtime not installed`;
+				return (await isTtsModelCached(key)) ? key : `${key} — not downloaded`;
 			},
 			pick: async () => {
 				const current = resolveLocalSpeechModelId("speech", settings, registry);
-				const chosen = await selectSetupModel("Text-to-Speech model", ttsOptions, current);
+				const chosen = await selectStandaloneItem("Text-to-Speech model", ttsOptions, {
+					currentValue: current,
+					noun: "models",
+				});
 				if (chosen === null) return false;
 				if (isTtsLocalModelKey(chosen)) {
 					settings.setModelRole("speech", `local/${chosen}`);
@@ -248,7 +218,7 @@ function buildSpeechComponents(settings: Settings, registry: ModelRegistry): Spe
  */
 async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Promise<void> {
 	const settings = await Settings.init({ cwd: getProjectDir() });
-	const authStorage = await discoverAuthStorage(undefined, { settings });
+	const authStorage = await discoverSessionAuthStorage(undefined, { settings });
 	const registry = new ModelRegistry(authStorage, undefined, { settings });
 	const components = buildSpeechComponents(settings, registry);
 
@@ -284,7 +254,7 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 			await component.pick();
 		}
 		if (await component.isReady()) {
-			console.log(chalk.green(`${theme.status.success} ${component.name} ${t("ready")}`));
+			console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${component.name} ${t("ready")}`));
 			continue;
 		}
 		console.log(chalk.dim(t("Preparing {name}...", { name: component.name })));
@@ -297,12 +267,12 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 		} catch (err) {
 			process.stdout.write("\n");
 			const msg = err instanceof Error ? err.message : t("Failed to set up {name}", { name: component.name });
-			console.error(chalk.red(`${theme.status.error} ${msg}`));
+			console.error(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${msg}`));
 			process.exit(1);
 		}
 	}
 
-	console.log(chalk.green(`\n${theme.status.success} ${t("Speech is ready")}`));
+	console.log(chalk.green(`\n${currentTheme().symbols.symbol("status.success")} ${t("Speech is ready")}`));
 	console.log(
 		chalk.dim(
 			t(
@@ -311,31 +281,4 @@ async function handleSpeechSetup(flags: { json?: boolean; check?: boolean }): Pr
 			),
 		),
 	);
-}
-
-/**
- * Print setup command help.
- */
-export function printSetupHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} setup`)} - ${t("Run onboarding or install dependencies for optional features")}
-
-${chalk.bold(t("Usage:"))}
-  ${APP_NAME} setup                     ${t("Run the onboarding wizard")}
-  ${APP_NAME} setup <component> [options]
-
-${chalk.bold(t("Components:"))}
-  python    ${t("Verify a Python 3 interpreter is reachable for code execution")}
-  speech    ${t("Pick and download speech-to-text and text-to-speech models")}
-
-${chalk.bold(t("Options:"))}
-  -c, --check   ${t("Check if dependencies are installed without installing")}
-  --json        ${t("Output status as JSON")}
-
-${chalk.bold(t("Examples:"))}
-  ${APP_NAME} setup                  ${t("Run the onboarding wizard")}
-  ${APP_NAME} setup python           ${t("Check Python execution dependencies")}
-  ${APP_NAME} setup speech           ${t("Pick and download the STT and TTS models")}
-  ${APP_NAME} setup speech --check   ${t("Check if speech dependencies are available")}
-  ${APP_NAME} setup python --check   ${t("Check if Python execution is available")}
-`);
 }

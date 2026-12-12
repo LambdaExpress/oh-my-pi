@@ -5,6 +5,7 @@
  */
 
 import * as path from "node:path";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { APP_NAME, getPluginsNodeModules, getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { resolveOrDefaultProjectRegistryPath } from "../discovery/helpers";
@@ -19,8 +20,8 @@ import {
 	parsePluginId,
 } from "../extensibility/plugins/marketplace/index.js";
 import type { InstalledPlugin } from "../extensibility/plugins/types";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import { t } from "../i18n";
+import { classifyInstallTarget, handleMarketplaceInstall } from "./classify-install-target";
 
 // =============================================================================
 // Types
@@ -56,97 +57,27 @@ export interface PluginCommandArgs {
 	};
 }
 
-// =============================================================================
-// Argument Parser
-// =============================================================================
-
-const VALID_ACTIONS: PluginAction[] = [
-	"install",
-	"uninstall",
-	"list",
-	"link",
-	"doctor",
-	"features",
-	"config",
-	"enable",
-	"disable",
-	"marketplace",
-	"discover",
-	"upgrade",
-];
-
-/**
- * Parse plugin subcommand arguments.
- * Returns undefined if not a plugin command.
- */
-export function parsePluginArgs(args: string[]): PluginCommandArgs | undefined {
-	if (args.length === 0 || args[0] !== "plugin") {
-		return undefined;
-	}
-
-	if (args.length < 2) {
-		return { action: "list", args: [], flags: {} };
-	}
-
-	const action = args[1];
-	if (!VALID_ACTIONS.includes(action as PluginAction)) {
-		console.error(chalk.red(t("Unknown plugin command: {action}", { action })));
-		console.error(t("Valid commands: {commands}", { commands: VALID_ACTIONS.join(", ") }));
-		process.exit(1);
-	}
-
-	const result: PluginCommandArgs = {
-		action: action as PluginAction,
-		args: [],
-		flags: {},
-	};
-
-	// Parse remaining arguments
-	for (let i = 2; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--json") {
-			result.flags.json = true;
-		} else if (arg === "--fix") {
-			result.flags.fix = true;
-		} else if (arg === "--force") {
-			result.flags.force = true;
-		} else if (arg === "--dry-run") {
-			result.flags.dryRun = true;
-		} else if (arg === "-l" || arg === "--local") {
-			result.flags.local = true;
-		} else if (arg === "--enable" && i + 1 < args.length) {
-			result.flags.enable = args[++i];
-		} else if (arg === "--disable" && i + 1 < args.length) {
-			result.flags.disable = args[++i];
-		} else if (arg === "--set" && i + 1 < args.length) {
-			result.flags.set = args[++i];
-		} else if (arg === "--scope" && i + 1 < args.length && !args[i + 1].startsWith("-")) {
-			const s = args[++i];
-			if (s === "user" || s === "project") {
-				result.flags.scope = s;
-			} else {
-				console.error(chalk.red(t('Invalid --scope value: "{value}". Must be "user" or "project".', { value: s })));
-				process.exit(1);
-			}
-		} else if (arg === "--scope") {
-			// --scope with no value following
-			console.error(chalk.red(t('--scope requires a value: "user" or "project".')));
-			process.exit(1);
-		} else if (!arg.startsWith("-")) {
-			result.args.push(arg);
-		}
-	}
-
-	return result;
-}
-
-import { classifyInstallTarget, handleMarketplaceInstall } from "./classify-install-target";
-
 export { classifyInstallTarget } from "./classify-install-target";
 
 // =============================================================================
 // Command Handlers
 // =============================================================================
+
+/**
+ * Stop a mutating command that has no preview mode before it applies its change under `--dry-run`.
+ */
+function refuseDryRun(flags: { dryRun?: boolean }, command: string): void {
+	if (!flags.dryRun) return;
+	console.error(
+		chalk.red(
+			t("--dry-run is not supported by '{app} plugin {command}'. Nothing was changed.", {
+				app: APP_NAME,
+				command,
+			}),
+		),
+	);
+	process.exit(1);
+}
 
 /**
  * Run a plugin command.
@@ -208,7 +139,7 @@ async function makeMarketplaceManager(): Promise<MarketplaceManager> {
 	});
 }
 
-async function handleMarketplace(args: string[], _flags: PluginCommandArgs["flags"]): Promise<void> {
+async function handleMarketplace(args: string[], flags: PluginCommandArgs["flags"]): Promise<void> {
 	const subcommand = args[0] ?? "list";
 	const manager = await makeMarketplaceManager();
 
@@ -219,12 +150,19 @@ async function handleMarketplace(args: string[], _flags: PluginCommandArgs["flag
 				console.error(chalk.red(t("Usage: {app} plugin marketplace add <source>", { app: APP_NAME })));
 				process.exit(1);
 			}
+			refuseDryRun(flags, "marketplace add");
 			try {
 				await manager.addMarketplace(source);
-				console.log(chalk.green(`${theme.status.success} ${t("Added marketplace: {name}", { name: source })}`));
+				console.log(
+					chalk.green(
+						`${currentTheme().symbols.symbol("status.success")} ${t("Added marketplace: {name}", { name: source })}`,
+					),
+				);
 			} catch (err) {
 				console.error(
-					chalk.red(`${theme.status.error} ${t("Failed to add marketplace: {error}", { error: err })}`),
+					chalk.red(
+						`${currentTheme().symbols.symbol("status.error")} ${t("Failed to add marketplace: {error}", { error: err })}`,
+					),
 				);
 				process.exit(1);
 			}
@@ -237,34 +175,48 @@ async function handleMarketplace(args: string[], _flags: PluginCommandArgs["flag
 				console.error(chalk.red(t("Usage: {app} plugin marketplace remove <name>", { app: APP_NAME })));
 				process.exit(1);
 			}
+			refuseDryRun(flags, "marketplace remove");
 			try {
 				await manager.removeMarketplace(name);
-				console.log(chalk.green(`${theme.status.success} ${t("Removed marketplace: {name}", { name })}`));
+				console.log(
+					chalk.green(
+						`${currentTheme().symbols.symbol("status.success")} ${t("Removed marketplace: {name}", { name })}`,
+					),
+				);
 			} catch (err) {
 				console.error(
-					chalk.red(`${theme.status.error} ${t("Failed to remove marketplace: {error}", { error: err })}`),
+					chalk.red(
+						`${currentTheme().symbols.symbol("status.error")} ${t("Failed to remove marketplace: {error}", { error: err })}`,
+					),
 				);
 				process.exit(1);
 			}
 			break;
 		}
 		case "update": {
+			refuseDryRun(flags, "marketplace update");
 			try {
 				const name = args[1];
 				if (name) {
 					await manager.updateMarketplace(name);
-					console.log(chalk.green(`${theme.status.success} ${t("Updated marketplace: {name}", { name })}`));
+					console.log(
+						chalk.green(
+							`${currentTheme().symbols.symbol("status.success")} ${t("Updated marketplace: {name}", { name })}`,
+						),
+					);
 				} else {
 					const results = await manager.updateAllMarketplaces();
 					console.log(
 						chalk.green(
-							`${theme.status.success} ${t("Updated {count} marketplace(s)", { count: results.length })}`,
+							`${currentTheme().symbols.symbol("status.success")} ${t("Updated {count} marketplace(s)", { count: results.length })}`,
 						),
 					);
 				}
 			} catch (err) {
 				console.error(
-					chalk.red(`${theme.status.error} ${t("Failed to update marketplace: {error}", { error: err })}`),
+					chalk.red(
+						`${currentTheme().symbols.symbol("status.error")} ${t("Failed to update marketplace: {error}", { error: err })}`,
+					),
 				);
 				process.exit(1);
 			}
@@ -289,7 +241,9 @@ async function handleMarketplace(args: string[], _flags: PluginCommandArgs["flag
 				}
 			} catch (err) {
 				console.error(
-					chalk.red(`${theme.status.error} ${t("Failed to list marketplaces: {error}", { error: err })}`),
+					chalk.red(
+						`${currentTheme().symbols.symbol("status.error")} ${t("Failed to list marketplaces: {error}", { error: err })}`,
+					),
 				);
 				process.exit(1);
 			}
@@ -325,7 +279,11 @@ async function handleDiscover(args: string[], _flags: PluginCommandArgs["flags"]
 			}
 		}
 	} catch (err) {
-		console.error(chalk.red(`${theme.status.error} ${t("Failed to discover plugins: {error}", { error: err })}`));
+		console.error(
+			chalk.red(
+				`${currentTheme().symbols.symbol("status.error")} ${t("Failed to discover plugins: {error}", { error: err })}`,
+			),
+		);
 		process.exit(1);
 	}
 }
@@ -335,39 +293,66 @@ async function handleUpgrade(
 	args: string[],
 	flags: PluginCommandArgs["flags"],
 ): Promise<void> {
-	let pluginId = args[0];
 	const manager = await makeMarketplaceManager();
-	// Marketplace IDs are `name@marketplace`; anything else is either a bare
-	// marketplace plugin name or an npm/git-installed plugin (e.g. `ida-mcp`
-	// from `github:HexRaysSA/ida-mcp#latest`, or a scoped `@scope/pkg`).
-	if (pluginId && !parsePluginId(pluginId)) {
-		const bareName = pluginId;
-		const candidates = (await manager.listInstalledPlugins())
-			.map(p => p.id)
-			.filter(id => id.slice(0, id.lastIndexOf("@")) === bareName);
-		const uniqueCandidates = [...new Set(candidates)];
-		if (uniqueCandidates.length > 1) {
-			console.error(
-				chalk.red(
-					t("{name} is installed from {count} marketplaces. Qualify it: {candidates}", {
-						name: bareName,
-						count: uniqueCandidates.length,
-						candidates: uniqueCandidates.join(", "),
-					}),
-				),
-			);
-			process.exit(1);
-		}
-		if (uniqueCandidates.length === 1) {
-			pluginId = uniqueCandidates[0] as string;
-		} else {
-			await upgradePackagePlugin(pluginManager, bareName, flags);
+	try {
+		if (args.length === 0) {
+			if (flags.scope) {
+				console.error(
+					chalk.yellow(
+						t(
+							"Warning: --scope is ignored when upgrading all plugins. Use 'omp plugin upgrade <id> --scope {scope}' to target a specific plugin and scope.",
+							{ scope: flags.scope },
+						),
+					),
+				);
+			}
+			if (flags.dryRun) {
+				await previewMarketplaceUpgradeAll(manager);
+				return;
+			}
+			const results = await manager.upgradeAllPlugins();
+			if (results.length === 0) {
+				console.log(t("All marketplace plugins are up to date."));
+			} else {
+				for (const r of results) {
+					console.log(chalk.green(`  ${r.pluginId} (${r.scope}): ${r.from} -> ${r.to}`));
+				}
+			}
 			return;
 		}
-	}
-	try {
-		if (pluginId) {
-			if (flags.scope) {
+
+		for (let pluginId of args) {
+			// Marketplace IDs are `name@marketplace`; anything else is either a bare
+			// marketplace plugin name or an npm/git-installed plugin (e.g. `ida-mcp`
+			// from `github:HexRaysSA/ida-mcp#latest`, or a scoped `@scope/pkg`).
+			if (!parsePluginId(pluginId)) {
+				const bareName = pluginId;
+				const candidates = (await manager.listInstalledPlugins())
+					.map(p => p.id)
+					.filter(id => id.slice(0, id.lastIndexOf("@")) === bareName);
+				const uniqueCandidates = [...new Set(candidates)];
+				if (uniqueCandidates.length > 1) {
+					console.error(
+						chalk.red(
+							t("{name} is installed from {count} marketplaces. Qualify it: {candidates}", {
+								name: bareName,
+								count: uniqueCandidates.length,
+								candidates: uniqueCandidates.join(", "),
+							}),
+						),
+					);
+					process.exit(1);
+				}
+				if (uniqueCandidates.length === 1) {
+					pluginId = uniqueCandidates[0];
+				} else {
+					await upgradePackagePlugin(pluginManager, bareName, flags);
+					continue;
+				}
+			}
+			if (flags.dryRun) {
+				await previewMarketplaceReinstall(manager, pluginId, flags.scope);
+			} else if (flags.scope) {
 				const result = await manager.upgradePlugin(pluginId, flags.scope);
 				console.log(
 					chalk.green(
@@ -392,29 +377,62 @@ async function handleUpgrade(
 					);
 				}
 			}
-		} else {
-			if (flags.scope) {
-				console.error(
-					chalk.yellow(
-						t(
-							"Warning: --scope is ignored when upgrading all plugins. Use 'omp plugin upgrade <id> --scope {scope}' to target a specific plugin and scope.",
-							{ scope: flags.scope },
-						),
-					),
-				);
-			}
-			const results = await manager.upgradeAllPlugins();
-			if (results.length === 0) {
-				console.log(t("All marketplace plugins are up to date."));
-			} else {
-				for (const r of results) {
-					console.log(chalk.green(`  ${r.pluginId} (${r.scope}): ${r.from} -> ${r.to}`));
-				}
-			}
 		}
 	} catch (err) {
 		console.error(chalk.red(t("Failed to upgrade: {error}", { error: err })));
 		process.exit(1);
+	}
+}
+
+/**
+ * `upgrade --dry-run` with no id: the rows `upgradeAllPlugins` would reinstall, which are the
+ * outdated rows of `checkForUpdates` without the ones whose install the current state refuses.
+ */
+async function previewMarketplaceUpgradeAll(manager: MarketplaceManager): Promise<void> {
+	const updates = await manager.previewUpgradeAllPlugins();
+	if (updates.length === 0) {
+		console.log(chalk.dim(t("[dry-run] All marketplace plugins are up to date")));
+		return;
+	}
+	for (const u of updates) {
+		console.log(
+			chalk.dim(
+				t("[dry-run] Would upgrade {plugin} ({scope}): {from} -> {to}", {
+					plugin: u.pluginId,
+					scope: u.scope,
+					from: u.from,
+					to: u.to,
+				}),
+			),
+		);
+	}
+}
+
+/**
+ * `upgrade <id> --dry-run`: one row per scope the real command reinstalls. `upgradePlugin` and
+ * `upgradePluginAcrossScopes` force a reinstall of the catalog's current version whatever it is,
+ * so a same or older catalog version is reported as a reinstall or downgrade, not skipped.
+ */
+async function previewMarketplaceReinstall(
+	manager: MarketplaceManager,
+	pluginId: string,
+	scope: "user" | "project" | undefined,
+): Promise<void> {
+	for (const row of await manager.previewUpgradePlugin(pluginId, scope)) {
+		const label = `${pluginId} (${row.scope})`;
+		const line =
+			row.to && row.change
+				? t("Would {change} {label}: {from} -> {to}", {
+						change: t(row.change),
+						label,
+						from: row.from ?? "?",
+						to: row.to,
+					})
+				: t("Would reinstall {label} from {from}; the new version is known only after fetching its source", {
+						label,
+						from: row.from ?? "?",
+					});
+		console.log(chalk.dim(`[dry-run] ${line}`));
 	}
 }
 
@@ -424,6 +442,22 @@ async function upgradePackagePlugin(
 	name: string,
 	flags: PluginCommandArgs["flags"],
 ): Promise<void> {
+	if (flags.dryRun) {
+		try {
+			await manager.validateUpgrade(name);
+		} catch (err) {
+			console.error(
+				chalk.red(
+					t("Failed to upgrade {name}: {error}", {
+						name,
+						error: err instanceof Error ? err.message : err,
+					}),
+				),
+			);
+			process.exit(1);
+		}
+		refuseDryRun(flags, `upgrade ${name}`);
+	}
 	if (flags.scope === "project") {
 		console.error(
 			chalk.yellow(
@@ -479,7 +513,7 @@ function printLinkPreview(pluginPath: string, json?: boolean): void {
 async function handleInstall(
 	manager: PluginManager,
 	packages: string[],
-	flags: { json?: boolean; force?: boolean; dryRun?: boolean; scope?: "user" | "project" },
+	flags: { json?: boolean; force?: boolean; dryRun?: boolean; local?: boolean; scope?: "user" | "project" },
 ): Promise<void> {
 	if (packages.length === 0) {
 		console.error(chalk.red(t("Usage: {app} plugin install <source>[features] ...", { app: APP_NAME })));
@@ -495,6 +529,30 @@ async function handleInstall(
 	// Build known marketplace set for classification
 	const mktMgr = await makeMarketplaceManager();
 	const knownMarketplaces = new Set((await mktMgr.listMarketplaces()).map(m => m.name));
+
+	// Validate every spec before mutating anything: npm and local-path installs
+	// always land in the user plugin registry, so a project destination cannot be honored.
+	if (flags.local) {
+		console.error(
+			chalk.red(
+				`${currentTheme().symbols.symbol("status.error")} ${t("--local is not supported for install. Use --scope project with a marketplace install (name@marketplace).")}`,
+			),
+		);
+		process.exit(1);
+	}
+	if (flags.scope === "project") {
+		const unsupported = packages.filter(
+			spec => classifyInstallTarget(spec, knownMarketplaces).type !== "marketplace",
+		);
+		if (unsupported.length > 0) {
+			console.error(
+				chalk.red(
+					`${currentTheme().symbols.symbol("status.error")} ${t("--scope project is only supported for marketplace installs (name@marketplace). Unsupported: {sources}", { sources: unsupported.join(", ") })}`,
+				),
+			);
+			process.exit(1);
+		}
+	}
 
 	for (const spec of packages) {
 		const target = classifyInstallTarget(spec, knownMarketplaces);
@@ -516,7 +574,9 @@ async function handleInstall(
 				if (handled) continue;
 			} catch (err) {
 				console.error(
-					chalk.red(`${theme.status.error} ${t("Failed to install {spec}: {error}", { spec, error: err })}`),
+					chalk.red(
+						`${currentTheme().symbols.symbol("status.error")} ${t("Failed to install {spec}: {error}", { spec, error: err })}`,
+					),
 				);
 				process.exit(1);
 			}
@@ -527,16 +587,21 @@ async function handleInstall(
 				});
 				console.log(
 					chalk.green(
-						`${theme.status.success} ${t("Installed {name} from {marketplace} ({version})", {
-							name: target.name,
-							marketplace: target.marketplace,
-							version: entry.version,
-						})}`,
+						`${currentTheme().symbols.symbol("status.success")} ${t(
+							"Installed {name} from {marketplace} ({version})",
+							{
+								name: target.name,
+								marketplace: target.marketplace,
+								version: entry.version,
+							},
+						)}`,
 					),
 				);
 			} catch (err) {
 				console.error(
-					chalk.red(`${theme.status.error} ${t("Failed to install {spec}: {error}", { spec, error: err })}`),
+					chalk.red(
+						`${currentTheme().symbols.symbol("status.error")} ${t("Failed to install {spec}: {error}", { spec, error: err })}`,
+					),
 				);
 				process.exit(1);
 			}
@@ -547,16 +612,6 @@ async function handleInstall(
 			// Local paths route to link(): symlink the directory into the plugins
 			// node_modules tree so source edits show up without a reinstall. Matches
 			// `omp plugin link <path>` so users can use either verb interchangeably.
-			if (flags.scope) {
-				console.error(
-					chalk.yellow(
-						t(
-							"Warning: --scope is only supported for marketplace installs (name@marketplace). Ignoring for {spec}.",
-							{ spec },
-						),
-					),
-				);
-			}
 			if (flags.force) {
 				console.error(
 					chalk.yellow(
@@ -577,7 +632,9 @@ async function handleInstall(
 					console.log(JSON.stringify(result, null, 2));
 				} else {
 					console.log(
-						chalk.green(`${theme.status.success} ${t("Linked {name} from {spec}", { name: result.name, spec })}`),
+						chalk.green(
+							`${currentTheme().symbols.symbol("status.success")} ${t("Linked {name} from {spec}", { name: result.name, spec })}`,
+						),
 					);
 					if (result.manifest.description) {
 						console.log(chalk.dim(`  ${result.manifest.description}`));
@@ -585,23 +642,13 @@ async function handleInstall(
 				}
 			} catch (err) {
 				console.error(
-					chalk.red(`${theme.status.error} ${t("Failed to install {spec}: {error}", { spec, error: err })}`),
+					chalk.red(
+						`${currentTheme().symbols.symbol("status.error")} ${t("Failed to install {spec}: {error}", { spec, error: err })}`,
+					),
 				);
 				process.exit(1);
 			}
 			continue;
-		}
-
-		// --scope only applies to marketplace installs; warn when it would be silently no-op'd for npm.
-		if (flags.scope) {
-			console.error(
-				chalk.yellow(
-					t(
-						"Warning: --scope is only supported for marketplace installs (name@marketplace). Ignoring for {spec}.",
-						{ spec },
-					),
-				),
-			);
 		}
 
 		// npm path
@@ -616,7 +663,7 @@ async function handleInstall(
 				} else {
 					console.log(
 						chalk.green(
-							`${theme.status.success} ${t("Installed {name}@{version}", {
+							`${currentTheme().symbols.symbol("status.success")} ${t("Installed {name}@{version}", {
 								name: result.name,
 								version: result.version,
 							})}`,
@@ -632,7 +679,9 @@ async function handleInstall(
 			}
 		} catch (err) {
 			console.error(
-				chalk.red(`${theme.status.error} ${t("Failed to install {spec}: {error}", { spec, error: err })}`),
+				chalk.red(
+					`${currentTheme().symbols.symbol("status.error")} ${t("Failed to install {spec}: {error}", { spec, error: err })}`,
+				),
 			);
 			process.exit(1);
 		}
@@ -671,7 +720,7 @@ async function handleUninstall(
 			} else if (candidates.length > 1) {
 				console.error(
 					chalk.red(
-						`${theme.status.error} ${t(
+						`${currentTheme().symbols.symbol("status.error")} ${t(
 							"{name} is installed from {count} marketplaces. Qualify it: {candidates}",
 							{
 								name: rawName,
@@ -693,7 +742,9 @@ async function handleUninstall(
 					await mktMgr.uninstallPlugin(name, flags.scope, { dryRun: true });
 				} catch (err) {
 					console.error(
-						chalk.red(`${theme.status.error} ${t("Failed to uninstall {name}: {error}", { name, error: err })}`),
+						chalk.red(
+							`${currentTheme().symbols.symbol("status.error")} ${t("Failed to uninstall {name}: {error}", { name, error: err })}`,
+						),
 					);
 					process.exit(1);
 				}
@@ -719,10 +770,14 @@ async function handleUninstall(
 			// Exact match against installed marketplace plugin IDs (name@marketplace)
 			try {
 				await mktMgr.uninstallPlugin(name, flags.scope);
-				console.log(chalk.green(`${theme.status.success} ${t("Uninstalled {name}", { name })}`));
+				console.log(
+					chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("Uninstalled {name}", { name })}`),
+				);
 			} catch (err) {
 				console.error(
-					chalk.red(`${theme.status.error} ${t("Failed to uninstall {name}: {error}", { name, error: err })}`),
+					chalk.red(
+						`${currentTheme().symbols.symbol("status.error")} ${t("Failed to uninstall {name}: {error}", { name, error: err })}`,
+					),
 				);
 				process.exit(1);
 			}
@@ -733,7 +788,11 @@ async function handleUninstall(
 		// unknown name would otherwise print a success line having removed nothing.
 		const npmPlugins = await manager.list();
 		if (!npmPlugins.some(p => p.name === name)) {
-			console.error(chalk.red(`${theme.status.error} ${t("{name} is not installed", { name: rawName })}`));
+			console.error(
+				chalk.red(
+					`${currentTheme().symbols.symbol("status.error")} ${t("{name} is not installed", { name: rawName })}`,
+				),
+			);
 			process.exit(1);
 		}
 
@@ -742,11 +801,15 @@ async function handleUninstall(
 			if (flags.json) {
 				console.log(JSON.stringify({ uninstalled: name }));
 			} else {
-				console.log(chalk.green(`${theme.status.success} ${t("Uninstalled {name}", { name })}`));
+				console.log(
+					chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("Uninstalled {name}", { name })}`),
+				);
 			}
 		} catch (err) {
 			console.error(
-				chalk.red(`${theme.status.error} ${t("Failed to uninstall {name}: {error}", { name, error: err })}`),
+				chalk.red(
+					`${currentTheme().symbols.symbol("status.error")} ${t("Failed to uninstall {name}: {error}", { name, error: err })}`,
+				),
 			);
 			process.exit(1);
 		}
@@ -772,7 +835,9 @@ async function handleList(manager: PluginManager, flags: { json?: boolean }): Pr
 	if (npmPlugins.length > 0) {
 		console.log(chalk.bold(t("npm Plugins:\n")));
 		for (const plugin of npmPlugins) {
-			const status = plugin.enabled ? chalk.green(theme.status.enabled) : chalk.dim(theme.status.disabled);
+			const status = plugin.enabled
+				? chalk.green(currentTheme().symbols.symbol("status.enabled"))
+				: chalk.dim(currentTheme().symbols.symbol("status.disabled"));
 			const nameVersion = `${plugin.name}@${plugin.version}`;
 			console.log(`${status} ${nameVersion}`);
 			if (plugin.manifest.description) {
@@ -830,17 +895,23 @@ async function handleLink(
 		} else {
 			console.log(
 				chalk.green(
-					`${theme.status.success} ${t("Linked {name} from {spec}", { name: result.name, spec: paths[0] })}`,
+					`${currentTheme().symbols.symbol("status.success")} ${t("Linked {name} from {spec}", { name: result.name, spec: paths[0] })}`,
 				),
 			);
 		}
 	} catch (err) {
-		console.error(chalk.red(`${theme.status.error} ${t("Failed to link: {error}", { error: err })}`));
+		console.error(
+			chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t("Failed to link: {error}", { error: err })}`),
+		);
 		process.exit(1);
 	}
 }
 
-async function handleDoctor(manager: PluginManager, flags: { json?: boolean; fix?: boolean }): Promise<void> {
+async function handleDoctor(
+	manager: PluginManager,
+	flags: { json?: boolean; fix?: boolean; dryRun?: boolean },
+): Promise<void> {
+	if (flags.fix) refuseDryRun(flags, "doctor --fix");
 	const checks = await manager.doctor({ fix: flags.fix });
 
 	if (flags.json) {
@@ -853,13 +924,13 @@ async function handleDoctor(manager: PluginManager, flags: { json?: boolean; fix
 	for (const check of checks) {
 		const icon =
 			check.status === "ok"
-				? chalk.green(theme.status.success)
+				? chalk.green(currentTheme().symbols.symbol("status.success"))
 				: check.status === "warning"
-					? chalk.yellow(theme.status.warning)
-					: chalk.red(theme.status.error);
+					? chalk.yellow(currentTheme().symbols.symbol("status.warning"))
+					: chalk.red(currentTheme().symbols.symbol("status.error"));
 		console.log(`${icon} ${check.name}: ${check.message}`);
 		if (check.fixed) {
-			console.log(chalk.dim(`  ${theme.nav.cursor} ${t("Fixed")}`));
+			console.log(chalk.dim(`  ${currentTheme().symbols.symbol("nav.cursor")} ${t("Fixed")}`));
 		}
 	}
 
@@ -889,7 +960,7 @@ async function handleDoctor(manager: PluginManager, flags: { json?: boolean; fix
 async function handleFeatures(
 	manager: PluginManager,
 	args: string[],
-	flags: { json?: boolean; enable?: string; disable?: string; set?: string },
+	flags: { json?: boolean; enable?: string; disable?: string; set?: string; dryRun?: boolean },
 ): Promise<void> {
 	if (args.length === 0) {
 		console.error(
@@ -941,8 +1012,13 @@ async function handleFeatures(
 			}
 		}
 
+		refuseDryRun(flags, "features");
 		await manager.setEnabledFeatures(pluginName, [...currentFeatures]);
-		console.log(chalk.green(`${theme.status.success} ${t("Updated features for {plugin}", { plugin: pluginName })}`));
+		console.log(
+			chalk.green(
+				`${currentTheme().symbols.symbol("status.success")} ${t("Updated features for {plugin}", { plugin: pluginName })}`,
+			),
+		);
 	}
 
 	// Display current state
@@ -973,7 +1049,9 @@ async function handleFeatures(
 	const enabledSet = new Set(updatedFeatures ?? []);
 	for (const [name, feat] of Object.entries(plugin.manifest.features)) {
 		const enabled = enabledSet.has(name);
-		const icon = enabled ? chalk.green(theme.status.enabled) : chalk.dim(theme.status.disabled);
+		const icon = enabled
+			? chalk.green(currentTheme().symbols.symbol("status.enabled"))
+			: chalk.dim(currentTheme().symbols.symbol("status.disabled"));
 		const defaultLabel = feat.default ? chalk.dim(t(" (default)")) : "";
 		console.log(`${icon} ${name}${defaultLabel}`);
 		if (feat.description) {
@@ -985,7 +1063,7 @@ async function handleFeatures(
 async function handleConfig(
 	manager: PluginManager,
 	args: string[],
-	flags: { json?: boolean; local?: boolean },
+	flags: { json?: boolean; local?: boolean; dryRun?: boolean },
 ): Promise<void> {
 	if (args.length === 0) {
 		console.error(
@@ -1090,8 +1168,9 @@ async function handleConfig(
 				}
 			}
 
+			refuseDryRun(flags, "config set");
 			await manager.setPluginSetting(pluginName, key, value);
-			console.log(chalk.green(`${theme.status.success} ${t("Set {key}", { key })}`));
+			console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("Set {key}", { key })}`));
 			break;
 		}
 
@@ -1101,8 +1180,9 @@ async function handleConfig(
 				process.exit(1);
 			}
 
+			refuseDryRun(flags, "config delete");
 			await manager.deletePluginSetting(pluginName, key);
-			console.log(chalk.green(`${theme.status.success} ${t("Deleted {key}", { key })}`));
+			console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("Deleted {key}", { key })}`));
 			break;
 		}
 
@@ -1162,10 +1242,10 @@ async function handleConfigValidate(manager: PluginManager, flags: { json?: bool
 	}
 
 	if (results.length === 0) {
-		console.log(chalk.green(`${theme.status.success} ${t("All settings valid")}`));
+		console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t("All settings valid")}`));
 	} else {
 		for (const { plugin, key, error } of results) {
-			console.log(chalk.red(`${theme.status.error} ${plugin}.${key}: ${error}`));
+			console.log(chalk.red(`${currentTheme().symbols.symbol("status.error")} ${plugin}.${key}: ${error}`));
 		}
 		process.exit(1);
 	}
@@ -1174,7 +1254,7 @@ async function handleConfigValidate(manager: PluginManager, flags: { json?: bool
 async function handleEnable(
 	manager: PluginManager,
 	plugins: string[],
-	flags: { json?: boolean; scope?: "user" | "project" },
+	flags: { json?: boolean; scope?: "user" | "project"; dryRun?: boolean },
 ): Promise<void> {
 	return handleSetEnabled(manager, plugins, flags, true);
 }
@@ -1182,7 +1262,7 @@ async function handleEnable(
 async function handleDisable(
 	manager: PluginManager,
 	plugins: string[],
-	flags: { json?: boolean; scope?: "user" | "project" },
+	flags: { json?: boolean; scope?: "user" | "project"; dryRun?: boolean },
 ): Promise<void> {
 	return handleSetEnabled(manager, plugins, flags, false);
 }
@@ -1190,7 +1270,7 @@ async function handleDisable(
 async function handleSetEnabled(
 	manager: PluginManager,
 	plugins: string[],
-	flags: { json?: boolean; scope?: "user" | "project" },
+	flags: { json?: boolean; scope?: "user" | "project"; dryRun?: boolean },
 	enabled: boolean,
 ): Promise<void> {
 	const action = enabled ? "enable" : "disable";
@@ -1202,6 +1282,8 @@ async function handleSetEnabled(
 		console.error(chalk.red(t("Usage: {app} plugin {action} <plugin> ...", { app: APP_NAME, action })));
 		process.exit(1);
 	}
+
+	refuseDryRun(flags, action);
 
 	const mktMgr = await makeMarketplaceManager();
 	const installedPlugins = new Set((await mktMgr.listInstalledPlugins()).map(p => p.id));
@@ -1218,71 +1300,15 @@ async function handleSetEnabled(
 			if (flags.json) {
 				console.log(JSON.stringify({ [jsonKey]: name }));
 			} else {
-				console.log(chalk.green(`${theme.status.success} ${t(successKey, { name })}`));
+				console.log(chalk.green(`${currentTheme().symbols.symbol("status.success")} ${t(successKey, { name })}`));
+				if (!enabled)
+					console.log(chalk.dim(`  ${t("Running sessions keep {name} until they restart.", { name })}`));
 			}
 		} catch (err) {
-			console.error(chalk.red(`${theme.status.error} ${t(failureKey, { name, error: err })}`));
+			console.error(
+				chalk.red(`${currentTheme().symbols.symbol("status.error")} ${t(failureKey, { name, error: err })}`),
+			);
 			process.exit(1);
 		}
 	}
-}
-
-// =============================================================================
-// Help
-// =============================================================================
-
-export function printPluginHelp(): void {
-	console.log(`${chalk.bold(`${APP_NAME} plugin`)} - ${t("Plugin lifecycle management")}
-
-${chalk.bold(t("Commands:"))}
-${t("  install <source>[features]     Install plugins from npm, GitHub, or git URL")}
-${t("  uninstall <pkg>                Remove plugins")}
-${t("  list                           Show installed plugins")}
-${t("  link <path>                    Link local plugin for development")}
-${t("  doctor                         Check plugin health")}
-${t("  features <pkg>                 View/modify enabled features")}
-${t("  config <cmd> <pkg> [key] [val] Manage plugin settings")}
-${t("  enable <pkg>                   Enable a disabled plugin")}
-${t("  disable <pkg>                  Disable plugin without uninstalling")}
-${t("  marketplace <cmd>            Manage marketplace sources (add, remove, update, list)")}
-${t("  discover [marketplace]        Browse available marketplace plugins")}
-${t("  upgrade [plugin]              Upgrade marketplace or npm/git-installed plugins")}
-
-${chalk.bold(t("Feature Syntax:"))}
-${t("  pkg                Install with default features")}
-${t("  pkg[feat1,feat2]   Install with specific features")}
-${t("  pkg[*]             Install with all features")}
-${t("  pkg[]              Install with no optional features")}
-
-${chalk.bold(t("Sources:"))}
-${t("  pkg, pkg@1.2.3                  npm package (optionally pinned)")}
-${t("  github:user/repo[#ref]          GitHub shorthand (also gitlab:, bitbucket:, codeberg:, sourcehut:)")}
-${t("  https://github.com/user/repo    Full git URL (https, ssh, or git protocol)")}
-${t("  name@marketplace                Marketplace plugin (see marketplace command)")}
-${t("  ./path, ../path, /abs, ~/path   Local plugin directory (symlinked, same as plugin link)")}
-
-${chalk.bold(t("Config Subcommands:"))}
-${t("  config list <pkg>              List all settings")}
-${t("  config get <pkg> <key>         Get a setting value")}
-${t("  config set <pkg> <key> <val>   Set a setting value")}
-${t("  config delete <pkg> <key>      Delete a setting")}
-${t("  config validate                Validate all plugin settings")}
-
-${chalk.bold(t("Options:"))}
-${t("  --json           Output as JSON")}
-${t("  --fix            Attempt automatic fixes (doctor)")}
-${t("  --force          Overwrite without prompting (install)")}
-${t("  --scope <scope>  Install scope: user (default) or project (install name@marketplace)")}
-${t("  --dry-run        Preview changes without applying (install, link, uninstall)")}
-${t("  -l, --local      Use project-local overrides")}
-
-${chalk.bold(t("Examples:"))}
-  ${APP_NAME} plugin install @oh-my-pi/exa[search]
-  ${APP_NAME} plugin list --json
-  ${APP_NAME} plugin features my-plugin --enable search,web
-  ${APP_NAME} plugin config set my-plugin apiKey sk-xxx
-  ${APP_NAME} plugin doctor --fix
-  ${APP_NAME} plugin install --scope project name@marketplace
-  ${APP_NAME} plugin install github:user/repo#v1.0
-`);
 }

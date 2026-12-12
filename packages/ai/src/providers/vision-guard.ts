@@ -43,22 +43,6 @@ export function isOpenAICompletionsVisionSupported(model: Model<"openai-completi
 }
 
 /**
- * Whether this model's transport actually puts image parts on the wire.
- *
- * `model.input` declares what the model can consume; a per-endpoint wire guard can
- * still drop image parts (the chat-completions encoder honors
- * `compat.stripImageInput`, e.g. for DeepSeek-family ids). Callers that decide
- * whether to compensate for a dropped image MUST use this instead of `model.input`
- * alone — otherwise a model declaring vision whose endpoint strips images silently
- * loses the attachment.
- */
-export function modelCarriesImageInput(model: Model<Api>): boolean {
-	if (!model.input.includes("image")) return false;
-	if (model.api !== "openai-completions") return true;
-	return (model.compat as { stripImageInput?: boolean } | undefined)?.stripImageInput !== true;
-}
-
-/**
  * Whether the transport that will carry `model` sends image content on the wire.
  *
  * The `pi-native` transport forwards the original context (images included) to

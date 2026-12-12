@@ -2,91 +2,43 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
-import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
-import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
-import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { SingleResult, TaskParams } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
+import { getAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import { shortenPath } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
+import type { TaskParams } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { mockDiscovery, taskResult, taskText, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
 
-const taskAgent: AgentDefinition = {
-	name: "task",
-	description: "General-purpose task agent",
-	systemPrompt: "You are a task agent.",
-	source: "bundled",
-};
+let tempDir: TempDir;
+const taskAgent = testAgent();
 
 function createSession(options: {
 	manager: AsyncJobManager;
 	settings?: Record<string, unknown>;
-	spawns?: string | boolean;
-	cwd: string;
+	spawns?: string | null;
+	cwd?: string;
 }): ToolSession {
 	return {
-		cwd: options.cwd,
+		cwd: options.cwd ?? tempDir.path(),
 		hasUI: false,
-		settings: Settings.isolated({ "async.enabled": true, ...options.settings }),
+		settings: Settings.isolated(options.settings),
 		getSessionFile: () => null,
-		getSessionSpawns: () => options.spawns ?? "*",
+		getSessionSpawns: () => (options.spawns === undefined ? "*" : options.spawns),
 		asyncJobManager: options.manager,
-	} as unknown as ToolSession;
-}
-
-function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
-	const content = result.content.find(part => part.type === "text");
-	return content?.type === "text" ? (content.text ?? "") : "";
-}
-
-function resultFor(id: string): SingleResult {
-	return {
-		index: 0,
-		id,
-		agent: "task",
-		agentSource: "bundled",
-		task: "prompt",
-		assignment: "work",
-		exitCode: 0,
-		output: "done",
-		stderr: "",
-		truncated: false,
-		durationMs: 1,
-		tokens: 0,
-		requests: 1,
-	};
-}
-
-function mockDiscovery(agents: AgentDefinition[] = [taskAgent]): void {
-	vi.spyOn(discoveryModule, "discoverAgents").mockResolvedValue({ agents, projectAgentsDir: null });
+	} satisfies ToolSession;
 }
 
 describe("task async preflight", () => {
-	const managers: AsyncJobManager[] = [];
-	let tempDir: TempDir;
-
+	const manager = useJobManagers();
 	beforeEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		AgentLifecycleManager.resetGlobalForTests();
-		tempDir = TempDir.createSync("@pi-task-preflight-");
+		tempDir = TempDir.createSync("pi-task-preflight-");
 	});
-
 	afterEach(async () => {
-		vi.restoreAllMocks();
-		for (const manager of managers.splice(0)) await manager.dispose({ timeoutMs: 1_000 });
-		AgentLifecycleManager.resetGlobalForTests();
-		AgentRegistry.resetGlobalForTests();
-		tempDir[Symbol.dispose]();
+		await tempDir.remove();
 	});
-
-	function manager(): AsyncJobManager {
-		const result = new AsyncJobManager({ onJobComplete: () => {} });
-		managers.push(result);
-		return result;
-	}
 
 	it.each([
 		{
@@ -109,73 +61,62 @@ describe("task async preflight", () => {
 	])(
 		"returns $name policy errors before registering an async job",
 		async ({ name, params, settings, spawns, expectation }) => {
-			mockDiscovery();
+			mockDiscovery([taskAgent]);
 			const jobs = manager();
 			const tool = await TaskTool.create(createSession({ manager: jobs, settings, spawns, cwd: tempDir.path() }));
 
 			const result = await tool.execute("preflight", params as TaskParams);
 
-			expect(textOf(result)).toContain(expectation);
+			expect(taskText(result)).toContain(expectation);
 			expect(result.isError).toBe(true);
 			expect(jobs.getJob(name)).toBeUndefined();
 		},
 	);
 
-	it("rejects an invalid async batch atomically before dispatching any item", async () => {
-		mockDiscovery();
-		const runSubprocess = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(resultFor("unexpected"));
+	it.each([false, true])("rejects invalid batches before dispatching (managed=%s)", async managed => {
+		mockDiscovery([taskAgent]);
+		const dispatch = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(taskResult("unexpected"));
 		const jobs = manager();
 		const register = vi.spyOn(jobs, "register");
-		const tool = await TaskTool.create(
-			createSession({ manager: jobs, settings: { "task.batch": true }, cwd: tempDir.path() }),
-		);
-
-		const result = await tool.execute("mixed-preflight", {
+		const session: ToolSession = createSession({ manager: jobs, settings: { "task.batch": true } });
+		if (!managed) session.asyncJobManager = undefined;
+		const tool = await TaskTool.create(session);
+		const result = await tool.execute("batch-preflight", {
 			context: "Shared context.",
 			tasks: [
-				{ name: "Invalid", agent: "missing", task: "Do invalid work." },
-				{ name: "AlsoInvalid", agent: "also-missing", task: "Do more invalid work." },
-				{ name: "Valid", agent: "task", task: "Do valid work." },
+				{ name: "Invalid", agent: "missing", task: "Invalid work." },
+				{ name: "AlsoInvalid", agent: "also-missing", task: "More invalid work." },
+				{ name: "Valid", agent: "task", task: "Valid work." },
 			],
-		} as TaskParams);
+		});
 
-		const text = textOf(result);
-		expect(text).toContain('Task Invalid failed preflight: Unknown agent "missing"');
+		const text = taskText(result);
 		expect(result.isError).toBe(true);
+		expect(text).toContain('Task Invalid failed preflight: Unknown agent "missing"');
 		expect(text).toContain('Task AlsoInvalid failed preflight: Unknown agent "also-missing"');
 		expect(register).not.toHaveBeenCalled();
-		expect(runSubprocess).not.toHaveBeenCalled();
-		expect(jobs.getJob("Invalid")).toBeUndefined();
-		expect(jobs.getJob("AlsoInvalid")).toBeUndefined();
-		expect(jobs.getJob("Valid")).toBeUndefined();
+		expect(dispatch).not.toHaveBeenCalled();
 	});
 
-	it("rejects an invalid synchronous batch before running any item", async () => {
-		mockDiscovery();
-		const runSubprocess = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(resultFor("unexpected"));
-		const jobs = manager();
-		const register = vi.spyOn(jobs, "register");
-		const tool = await TaskTool.create(
-			createSession({
-				manager: jobs,
-				settings: { "async.enabled": false, "task.batch": true },
-				cwd: tempDir.path(),
-			}),
+	it.each([false, true])("treats a blank per-call model as omitted (batch=%s)", async batch => {
+		mockDiscovery([{ ...taskAgent, blocking: true }]);
+		const runSubprocess = vi.spyOn(executorModule, "runSubprocess").mockResolvedValue(taskResult("BlankModel"));
+		const tool = await TaskTool.create(createSession({ manager: manager(), settings: { "task.batch": batch } }));
+
+		const result = await tool.execute(
+			"blank-model",
+			(batch
+				? {
+						context: "Shared context.",
+						tasks: [{ name: "BlankModel", agent: "task", task: "Do work.", model: "" }],
+					}
+				: { name: "BlankModel", agent: "task", task: "Do work.", model: "" }) as TaskParams,
 		);
 
-		const result = await tool.execute("sync-preflight", {
-			context: "Shared context.",
-			tasks: [
-				{ name: "Invalid", agent: "missing", task: "Do invalid work." },
-				{ name: "Valid", agent: "task", task: "Do valid work." },
-			],
-		} as TaskParams);
-
-		expect(textOf(result)).toContain('Task Invalid failed preflight: Unknown agent "missing"');
-		expect(register).not.toHaveBeenCalled();
-		expect(runSubprocess).not.toHaveBeenCalled();
-		expect(jobs.getJob("Invalid")).toBeUndefined();
-		expect(jobs.getJob("Valid")).toBeUndefined();
+		expect(result.isError).toBeFalsy();
+		expect(runSubprocess).toHaveBeenCalledTimes(1);
+		// A blank selector is absence: the task uses its configured model, not a per-call route.
+		expect(runSubprocess.mock.calls[0]?.[0]?.perCallModelGrants).toBeUndefined();
 	});
 
 	it("names the searched agent directories, home-shortened, when the agent is unknown", async () => {
@@ -192,9 +133,9 @@ describe("task async preflight", () => {
 				task: "Work.",
 			} as TaskParams);
 
-			const text = textOf(result);
-			const searchedDirectories = text.match(/~[\\/][^,\n]+/g)?.map(directory => directory.replaceAll("\\", "/"));
-			expect(searchedDirectories).toEqual(["~/project/.omp/agents", "~/.omp/agent/agents"]);
+			const text = taskText(result);
+			expect(text).toContain("~/project/.omp/agents");
+			expect(text).toContain(shortenPath(path.join(getAgentDir(), "agents")));
 			expect(text).not.toContain(home);
 		} finally {
 			vi.restoreAllMocks();

@@ -1,8 +1,15 @@
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
+import {
+	type ApiKey,
+	type ApiKeyResolution,
+	resolvedApiKeyBearer,
+	seedApiKeyResolver,
+} from "@oh-my-pi/pi-ai/auth-retry";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
+import { cfgOffline } from "../config/auxiliary-model-policy";
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
@@ -10,14 +17,14 @@ import {
 	resolveModelFromString,
 } from "../config/model-resolver";
 import imageQuestionSystemPromptTemplate from "../prompts/tools/image-question-system.md" with { type: "text" };
-import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { journalCompletion } from "../session/model-usage-journal";
+import { concreteThinkingLevel, resolveThinkingLevelForModel, toReasoningEffort } from "../thinking/levels";
 import type { ToolSession } from "../tools";
-import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
 import type { LoadedImageInput } from "./image-loading";
 
 import { cfgImagesBlockImages } from "../modes/settings";
-import { cfgImagesQuestionTimeoutMs } from "../tools/settings";
+import { cfgImagesQuestionRouting, cfgImagesQuestionTimeoutMs } from "../tools/settings";
 
 /** Vision-capable model selected for an explicit image question. */
 export interface ResolvedImageQuestionModel {
@@ -46,17 +53,45 @@ function assertImageQuestionsEnabled(session: ToolSession): void {
 	}
 }
 
-/** Resolve the vision model used by `read <image>?q=<question>`. */
+/**
+ * Resolve the vision model used by `read <image>?q=<question>`. Offline mode
+ * (`models.offline`) keeps every candidate on the active model's provider;
+ * `images.questionRouting: active` allows only the active model.
+ */
 export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQuestionModel {
 	assertImageQuestionsEnabled(session);
+	const activeModelPattern = session.getActiveModelString?.() ?? session.getModelString?.();
+	if (cfgImagesQuestionRouting.get(session.settings) === "active") {
+		const active = session.getActiveModel?.();
+		if (!active) {
+			throw new ToolError(
+				"Image questions are limited to the active model (images.questionRouting=active), and it could not be resolved.",
+			);
+		}
+		if (!sendsImageInputOnWire(active)) {
+			throw new ToolError(
+				`Active model ${active.provider}/${active.id} does not support image input, and images.questionRouting=active keeps image questions on the active model.`,
+			);
+		}
+		return { model: active, selectedPattern: activeModelPattern };
+	}
+
 	const modelRegistry = session.modelRegistry;
 	if (!modelRegistry) {
 		throw new ImageQuestionUnavailableError("Model registry is unavailable for image questions.");
 	}
 
-	const availableModels = modelRegistry.getAvailable();
-	if (availableModels.length === 0) {
-		throw new ImageQuestionUnavailableError("No models available for image questions.");
+	// Offline mode reads only the active provider's catalog; an empty one reaches the offline error below.
+	const offline = cfgOffline.get(session.settings);
+	const offlineProvider = offline ? session.getActiveModel?.()?.provider : undefined;
+	let availableModels: Model<Api>[] = [];
+	if (!offline) {
+		availableModels = modelRegistry.getAvailable();
+		if (availableModels.length === 0) {
+			throw new ImageQuestionUnavailableError("No models available for image questions.");
+		}
+	} else if (offlineProvider) {
+		availableModels = modelRegistry.getAvailableForProviders(new Set([offlineProvider]));
 	}
 
 	const matchPreferences = getModelMatchPreferences(session.settings);
@@ -66,7 +101,6 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 		return resolveModelFromString(expanded, availableModels, matchPreferences);
 	};
 
-	const activeModelPattern = session.getActiveModelString?.() ?? session.getModelString?.();
 	let model: Model<Api> | undefined;
 	let selectedPattern: string | undefined;
 	for (const pattern of ["@vision", "@default", activeModelPattern]) {
@@ -83,6 +117,13 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 		candidate => candidate.provider === activeProvider && sendsImageInputOnWire(candidate),
 	);
 	model ??= availableModels.find(candidate => sendsImageInputOnWire(candidate));
+	if (!model && offline) {
+		throw new ToolError(
+			offlineProvider
+				? `Offline mode (models.offline) keeps image questions on the active model's provider (${offlineProvider}), which has no image-capable model.`
+				: "Offline mode (models.offline) keeps image questions on the active model's provider, and there is no active model.",
+		);
+	}
 	if (!model) {
 		const textOnly = resolvePattern("@vision") ?? resolvePattern("@default") ?? resolvePattern(activeModelPattern);
 		if (!textOnly) throw new ImageQuestionUnavailableError("Unable to resolve a model for image questions.");
@@ -106,19 +147,19 @@ export async function askImageQuestion(
 	throwIfAborted(signal);
 	assertImageQuestionsEnabled(session);
 
-	const modelRegistry = session.modelRegistry;
-	if (!modelRegistry) {
+	const { model, selectedPattern } = resolved;
+	const useSessionKey = cfgImagesQuestionRouting.get(session.settings) === "active" && session.getApiKey;
+	if (!useSessionKey && !session.modelRegistry) {
 		throw new ImageQuestionUnavailableError("Model registry is unavailable for image questions.");
 	}
-	const availableModels = modelRegistry.getAvailable();
-	if (availableModels.length === 0) {
-		throw new ImageQuestionUnavailableError("No models available for image questions.");
-	}
-
-	const { model, selectedPattern } = resolved;
-	let apiKey: string | undefined;
+	let apiKey: ApiKey | undefined;
+	let initialKey: ApiKeyResolution;
 	try {
-		apiKey = await modelRegistry.getApiKey(model);
+		apiKey = useSessionKey
+			? await useSessionKey(model)
+			: session.modelRegistry?.resolver(model, session.getSessionId?.() ?? undefined);
+		initialKey =
+			typeof apiKey === "function" ? await apiKey({ lastChance: false, error: undefined, signal }) : apiKey;
 	} catch (error) {
 		throwIfAborted(signal);
 		if (
@@ -130,7 +171,7 @@ export async function askImageQuestion(
 		throw new ImageQuestionUnavailableError(IMAGE_QUESTION_REQUEST_FAILED);
 	}
 	throwIfAborted(signal);
-	if (!apiKey) {
+	if (!resolvedApiKeyBearer(initialKey)) {
 		throw new ImageQuestionUnavailableError(
 			`No API key available for ${model.provider}/${model.id}. Configure credentials for this provider or choose another vision-capable model.`,
 		);
@@ -149,17 +190,16 @@ export async function askImageQuestion(
 
 	const configuredThinking = concreteThinkingLevel(
 		extractExplicitThinkingSelector(selectedPattern, session.settings, {
-			isLiteralModelId: (provider, id) => {
-				if (provider !== undefined) {
-					return availableModels.some(candidate => candidate.provider === provider && candidate.id === id);
-				}
-				const lowerId = id.toLowerCase();
-				return availableModels.some(candidate => candidate.id.toLowerCase() === lowerId);
-			},
+			isLiteralModelId: (provider, id) =>
+				provider !== undefined
+					? model.provider === provider && model.id === id
+					: model.id.toLowerCase() === id.toLowerCase(),
 		}),
 	);
 	const reasoning = toReasoningEffort(resolveThinkingLevelForModel(model, configuredThinking));
 
+	session.costGate?.admit();
+	const journal = journalCompletion(session.sessionManager, { purpose: "image-question" });
 	let response: AssistantMessage;
 	try {
 		response = await instrumentedCompleteSimple(
@@ -178,12 +218,14 @@ export async function askImageQuestion(
 				],
 			},
 			{
-				apiKey: modelRegistry.resolver(model, session.getSessionId?.() ?? undefined),
+				apiKey: typeof apiKey === "function" ? seedApiKeyResolver(initialKey, apiKey) : apiKey,
 				signal: effectiveSignal,
 				reasoning,
 			},
 			{ telemetry, oneshotKind: "image_question", completeImpl },
 		);
+		session.costGate?.record(response.usage.cost.total);
+		journal?.(response, question);
 	} catch (error) {
 		throwIfAborted(signal);
 		if (timedOut()) throw new ToolError(formatTimeoutMessage());

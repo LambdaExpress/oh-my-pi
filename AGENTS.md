@@ -12,7 +12,7 @@ Oh My Pi（`omp`）是基于 Bun、TypeScript 与 Rust 的终端编码代理。�
 cli.ts → cli-commands.ts / commands/ → main.ts::runRootCommand
        → sdk.ts::createAgentSession → AgentSession → Agent / agentLoop
        → pi-ai 流式请求 → provider transport
-       ← assistant/tool 事件 → 会话持久化与 TUI / print / RPC / core 展示
+       ← assistant/tool 事件 → 会话持久化与 TUI / print / RPC / ACP 展示
 ```
 
 以上入口文件位于 `packages/coding-agent/src/`；循环位于 `packages/agent/src/`，传输位于 `packages/ai/src/`。
@@ -20,8 +20,8 @@ cli.ts → cli-commands.ts / commands/ → main.ts::runRootCommand
 - `Agent.state` 持有活动消息、流式消息和待执行工具；`AgentSession` 协调输入队列、工具、模型和生命周期。`SessionManager` 管理追加式会话日志及 `(id, parentId)` 分支树，默认存储为 JSONL；SDK 可注入其他存储后端。
 - 会话显示投影与 provider 上下文分离。MUST 通过既有 transcript/context 构建入口处理回放；NEVER 为折叠或隐藏 UI 改写模型历史。
 - 请求处理顺序为 `transformContext` → `convertToLlm` → provider 消息规范化 → `transformProviderContext` → `streamFn`。SHOULD 在对应扩展点处理宿主策略，避免在 transport 重建会话规则。
-- `createAgentSession` 装配配置、认证、模型注册表、工具和扩展；TUI、print、RPC/ACP、core 共享会话引擎。`packages/tui/` 负责共享呈现，coding-agent 的 controllers 负责宿主事件和会话语义。
-- 原生调用经过 `packages/natives/` 的 loader、`crates/pi-natives/` 的 N-API 适配层，再进入专门的 Rust engine。MUST 将算法改动放入所属 engine，将 JS 互操作留在适配层。
+- `createAgentSession` 装配配置、认证、模型注册表、工具和扩展；TUI、print、RPC/ACP 与桌面协作宿主共享会话引擎。`packages/tui/` 负责 reactive JSX 节点、终端/native 渲染、文本和主题；coding-agent 的 `ui/` 与 controllers 负责产品呈现、宿主事件和会话语义。
+- 原生调用经过 `packages/natives/` 的 loader、`crates/natives/` 的 N-API 适配层，再进入 `crates/edit`、`crates/ast`、`crates/shell` 等专门的 Rust engine。MUST 将算法改动放入所属 engine，将 JS 互操作留在适配层。
 
 ## Key Directories
 
@@ -31,7 +31,7 @@ cli.ts → cli-commands.ts / commands/ → main.ts::runRootCommand
 | `packages/agent/src/` | 通用 agent loop、工具调度、steering/follow-up、上下文压缩 |
 | `packages/ai/src/` | provider 请求、流式事件、认证及错误映射 |
 | `packages/catalog/src/` | 模型发现、身份、能力、限额、定价与声明式策略 |
-| `packages/tui/src/` | 终端输入与差分渲染，以及共享 chat、tool cards、overlays、theme |
+| `packages/tui/src/` | reactive JSX 节点、终端/native 渲染、输入、文本和主题；产品 chat、tool cards 与 overlays 位于 coding-agent 的 `ui/` |
 | `packages/utils/src/` | 日志、路径、进程、取消、流和 worker 公共能力 |
 | `packages/natives/`、`crates/` | 原生绑定；编辑、AST、遍历、VFS、shell、VCS 等 Rust engines |
 | `packages/collab-web/`、`packages/wire/`、`packages/tauri-shell/` | 协作网页、共享 JSON-safe 协议、桌面宿主；浏览器 SHOULD 依赖 wire，避免引入 coding-agent runtime |
@@ -57,11 +57,10 @@ cli.ts → cli-commands.ts / commands/ → main.ts::runRootCommand
 | 本地 TS 聚合测试 | `bun run test:ts` |
 | 本地 TS 与 Rust 聚合测试 | `bun run test` |
 | Rust nextest 与 doctest | `bun run test:rs` |
-| 脚本回归测试子集 | `bun run test:scripts` |
 | CLI、worker 与统计面板 smoke | `bun run ci:test:smoke` |
 | 自动格式化 / 修复 | `bun run fmt` / `bun run fix` |
 
-- `setup` 会安装依赖、构建原生 addon 并修改全局 `omp` 链接；`bun install` 也会通过 prepare 生成 tool views。SHOULD 仅在环境需要时执行。
+- `setup` 会安装依赖、构建原生 addon 并修改全局 `omp` 链接；`bun install` 的 prepare 生成导出 viewer 和 browser relay extension。隔离安装使用 `--ignore-scripts` 后，MUST 在验证前运行 `bun run prepare`。NEVER 链接其他工作树的 node_modules 代替本地安装。
 - `check`/`lint` 不自动修复源码；`fmt`/`fix` 会修改文件，`fix:all` 还会修改 changelog。根 `build` 聚合所有 workspace，包括网页和独立 Tauri 构建。SHOULD 选最小相关命令。
 - 本地 Rust wrapper 在非 CI 且没有相关未提交变更时会跳过。MUST 检查输出，NEVER 将跳过当作 Rust 验证通过。NEVER 直接运行 `cargo test`；使用 `bun run test:rs` 保留 nextest 与 doctest 两阶段。
 - NEVER 直接调用 `tsc`/`npx tsc`；使用上述检查入口，由包脚本选择编译器。
@@ -92,12 +91,12 @@ cli.ts → cli-commands.ts / commands/ → main.ts::runRootCommand
 - 规则分层与选择器见 `packages/catalog/src/compat/rules/README.md`。无法归类的精确 ID MUST 使用带注释的 residue rule；`AmbiguousOverlapError` MUST 通过显式 `priority=` 解决。
 - discovery MUST 保留权威上游字段；仅对上游缺失/误报且由 KDL correction axis 接管的字段填中性值。MUST 经 `buildModel` 验证策略修正；解析契约在原始 mapper 层验证。
 - NEVER 手改 `packages/catalog/src/models.json` 或 `packages/catalog/src/compat/rules.json`。模型条目修改 `provider-models/descriptors.ts`、`provider-models/openai-compat.ts` 或 `packages/catalog/scripts/generate-models.ts`；运行 `bun run gen:compat` / `bun run gen:models`，保留源与受版本管理的生成物同步。
-- 原生绑定声明与 export 生成区块 MUST 通过 `bun run build:native` 更新。修改 `packages/collab-web/src/tool-render/` 后 MUST 运行 `bun run gen:tool-views`；Cargo 依赖或 workspace lint 变化按需运行 `bun run gen:bazel-lock`、`bun run gen:clippy`。NEVER 一概提交或忽略所有 generated 文件。
+- 原生绑定声明与 export 生成区块 MUST 通过 `bun run build:native` 更新。导出 viewer 与 relay 的源变化分别运行 `bun run gen:export-viewer`、`bun run gen:relay-extension`；RPC 源变化运行 `bun run gen:rpc`，终端 glyph 源变化运行 `bun run gen:glyphs`。Cargo 依赖或 workspace lint 变化按需运行 `bun run gen:bazel-lock`、`bun run gen:clippy`。NEVER 一概提交或忽略所有 generated 文件。
 
 ### Prompts 与 Worker scripts
 
-- Prompts MUST 位于静态 `.md` 文件，动态内容使用 Handlebars，以 `import content from "./prompt.md" with { type: "text" }` 导入；NEVER 在代码中拼接 prompt 或运行时读取文件代替导入。
-- Judge 问题 MUST 按功能存入 `src/prompts/judge/<feature>.json`，以问题 ID 映射 `{ instructions, criteria? }`；使用 `@oh-my-pi/pi-ai` 的 `judgeQuestions(file)` 加载，以 `renderQuestion(question, context)` 填充 Handlebars。`criteria` 为级别列表时评分，省略或仅含 `true`/`false` 键时判断是非，其余标签表示选择（调用方提供标签时使用 `{}`）；选择标签与答案类型来自 JSON 键。
+- Prompts MUST 位于静态 `.md` 文件，动态内容使用 Jinja 风格模板，以 `import content from "./prompt.md" with { type: "text" }` 导入；NEVER 在代码中拼接 prompt 或运行时读取文件代替导入。
+- Judge 问题 MUST 按功能存入 `src/prompts/judge/<feature>.json`，以问题 ID 映射 `{ instructions, criteria? }`；使用 `@oh-my-pi/pi-ai` 的 `judgeQuestions(file)` 加载，以 `renderQuestion(question, context)` 填充模板。`criteria` 为级别列表时评分，省略或仅含 `true`/`false` 键时判断是非，其余标签表示选择（调用方提供标签时使用 `{}`）；选择标签与答案类型来自 JSON 键。
 - CLI worker MUST 经 `workerHostEntry()` 重新进入 `cli.ts`，使用 `__omp_worker_*` selector；SDK、测试和独立包入口 MUST 保留 direct-module fallback。新增 worker MUST 更新 CLI dispatcher，并在异步导入前同步安装 inbox，避免丢失首条消息。
 
 ```ts
@@ -127,7 +126,7 @@ const worker = hostEntry
 
 ## Runtime/Tooling Preferences
 
-- 仓库开发 MUST 使用根 `packageManager` 要求的 Bun，当前为 `bun@>=1.4`；部分包的 `>=1.3.14` 是较低兼容声明。MUST 使用 Bun 与 `bun.lock`，保留 workspace catalog 和 patched dependencies；NEVER 用 npm install 绕过它们。
+- 仓库开发 MUST 使用根 `packageManager` 要求的 Bun，当前为 `bun@>=1.4.4`。MUST 使用 Bun 与 `bun.lock`，保留 workspace catalog 和 patched dependencies；NEVER 用 npm install 绕过它们。
 - 日常 TS 包直接运行 ESM 源码，SHOULD 避免无必要的全仓构建。MUST 优先 Bun API：`Bun.file`/`Bun.write`、Bun Shell、`Bun.sleep`、`bun:sqlite`、`Bun.JSONL`、`Bun.stringWidth`、`Bun.wrapAnsi`。
 - 目录操作使用 `node:fs/promises`；异步代码 MUST 避免同步 I/O、先 exists 再读取，以及在 `Bun.write` 前重复 mkdir。MUST 捕获实际 I/O 错误并用 `isEnoent` 判断缺失，NEVER 吞掉其他错误。
 - 简单外部命令 SHOULD 使用 Bun Shell；长生命周期、流式 I/O 或信号控制使用 `Bun.spawn`。MUST 复用 stream helpers 与 `$which`；Promise 手动完成器使用 `Promise.withResolvers()`。

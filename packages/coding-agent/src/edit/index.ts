@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type {
@@ -17,6 +17,7 @@ import {
 	editGrammar,
 	editInspect,
 	type EditFileOutcome,
+	type EditFilePreview,
 	type EditInspection,
 	type EditPolicy,
 	type EditPreviewBatch,
@@ -24,15 +25,38 @@ import {
 	type EditWriteRequest,
 	type EditWriteResponse,
 } from "@oh-my-pi/pi-natives";
-import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
-import { extractUriScheme, InternalUrlRouter, type ResolveContext, sessionResolveContext } from "../internal-urls";
+import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
+import {
+	extractUriScheme,
+	InternalUrlRouter,
+	posixCksum,
+	RemoteEditConflictError,
+	type RemoteEditLocation,
+	type RemoteEditTarget,
+	type ResolveContext,
+	sessionResolveContext,
+	sessionWriteContext,
+} from "../internal-urls";
+import { unwrapHashlineHeaderPath } from "../tools/hashline-header-path";
+import {
+	isRemoteTextWritable,
+	remoteMirrorPath,
+	remoteMirrorUrl,
+	remoteVirtualUrl,
+	removeRemoteMirror,
+	writeRemoteMirror,
+} from "./remote-mirror";
 import { createLspWritethrough, flushLspWritethroughBatch, type WritethroughCallback, writethroughNoop } from "../lsp";
-import { type FileDiagnosticsResult } from "@oh-my-pi/pi-tui/tools/lsp";
-import { FileChangeType, notifyWorkspaceWatchedFiles } from "../lsp/client";
+import { type FileDiagnosticsResult } from "../tools/details/lsp";
+import { notifyWorkspaceWatchedFiles } from "../lsp/client";
+import { FileChangeType } from "../lsp/types";
 import { DeferredDiagnostics } from "../lsp/deferred-diagnostics";
 import { getDiagnosticsLedger } from "../lsp/diagnostics-ledger";
 import type { ToolSession } from "../tools";
 import { routeWriteThroughBridge } from "../tools/acp-bridge";
+import { earlierCalls, type FileTouchingTool, fileWriteOrder } from "../tools/earlier-calls";
+import { approvalTargetKey } from "../tools/approval-targets";
 import { strictestApproval, truncateForPrompt } from "../tools/approval";
 import {
 	deleteFileWithFallback,
@@ -40,26 +64,31 @@ import {
 	isPermissionDeniedError,
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
-import {
-	invalidateFsScanAfterDelete,
-	invalidateFsScanAfterRename,
-	invalidateFsScanAfterWrite,
-} from "../tools/fs-cache-invalidation";
-import { outputMeta } from "../tools/output-meta";
-import { unwrapHashlineHeaderPath } from "../tools/plan-mode-guard";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { type EditMode } from "@oh-my-pi/pi-tui/tools/edit";
-import { resolveEditMode } from "../utils/edit-mode";
+import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
+import { ToolError } from "../tools/tool-errors";
+import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
+import { type EditMode } from "../tools/details/edit";
+import { resolveEditMode, resolveEditToolMode } from "../utils/edit-mode";
 import { attemptEditAutoRepair, type EditAutoRepairOutcome, hasParseRegression } from "./auto-repair";
 import { type AppliedEditSnapshot, createEditBlackboxRecorder } from "./blackbox";
+import { createCheckoutNotice } from "./checkout-notice";
 import hashlineCompactPrompt from "./hashline-compact.md" with { type: "text" };
+import { MAGIC_EDIT_GRAMMAR, magicEditPaths, runMagicEdit } from "./magic";
+import magicEditDescription from "../prompts/tools/magic-edit.md" with { type: "text" };
 import { getLspBatchRequest } from "../lsp/batch";
-import { type EditToolDetails, type EditToolPerFileResult, type Operation } from "@oh-my-pi/pi-tui/tools/edit";
+import {
+	type EditToolDetails,
+	type EditToolPerFileResult,
+	type Operation,
+	type PerFileDiffPreview,
+} from "../tools/details/edit";
 import {
 	type ApplyPatchParams,
 	applyPatchSchema,
 	type HashlineParams,
 	hashlineEditParamsSchema,
+	type MagicEditParams,
+	magicEditSchema,
 	type PatchParams,
 	patchEditSchema,
 	type ReplaceBatchParams,
@@ -71,9 +100,9 @@ import {
 import { getEditStore } from "./store";
 import {
 	applyInternalEditWrite,
+	assertInternalEditMove,
 	type EditTargetContext,
 	type EditTargetOperation,
-	type EditVirtualResourceInput,
 	isHostBackedEditTargetPath,
 	type ResolvedEditVirtualResource,
 	resolveEditVirtualResource,
@@ -88,8 +117,10 @@ import {
 import {
 	cfgLspDiagnosticsDeduplicate,
 	cfgLspDiagnosticsOnEdit,
+	cfgLspEnabled,
 	cfgLspFormatOnWrite,
 	cfgLspRequestTimeout,
+	cfgOperatorLspSources,
 } from "../lsp/settings";
 
 export type {
@@ -98,38 +129,29 @@ export type {
 	EditToolPerFileResult,
 	Operation,
 	PerFileDiffPreview,
-} from "@oh-my-pi/pi-tui/tools/edit";
+} from "../tools/details/edit";
 export * from "./schemas";
 export * from "./store";
-export { type EditMode } from "@oh-my-pi/pi-tui/tools/edit";
+export { type EditMode } from "../tools/details/edit";
 
 type TInput =
 	| typeof replaceEditSchema
 	| typeof patchEditSchema
 	| typeof hashlineEditParamsSchema
 	| typeof applyPatchSchema
-	| typeof sloppyEditSchema;
+	| typeof sloppyEditSchema
+	| typeof magicEditSchema;
 
-type EditParams = ReplaceParams | ReplaceBatchParams | PatchParams | HashlineParams | ApplyPatchParams | SloppyParams;
-
-type NativeVirtualEditSession = EditSession & {
-	preloadVirtualResource(resource: EditVirtualResourceInput): Promise<void>;
-};
+type EditParams =
+	| ReplaceParams
+	| ReplaceBatchParams
+	| PatchParams
+	| HashlineParams
+	| ApplyPatchParams
+	| SloppyParams
+	| MagicEditParams;
 
 type ResolvedInternalEditTarget = ResolvedEditVirtualResource["target"];
-
-interface EditSessionState {
-	native: NativeVirtualEditSession;
-	resolveContext: ResolveContext;
-	rawInput: boolean;
-	streamedArgs: string;
-	pending: Promise<void>;
-	finished: boolean;
-	preloadError?: unknown;
-	targetContext?: Promise<EditTargetContext>;
-	preparedIntents: Set<string>;
-	internalTargets: Map<string, ResolvedInternalEditTarget>;
-}
 
 const PATCH_EXAMPLES = [
 	{
@@ -202,7 +224,7 @@ export function resolveEditToolDescription(
 
 /** Builds the LSP writethrough from the current `lsp.*` settings; called per write so changes apply immediately. */
 function createEditWritethrough(session: ToolSession): WritethroughCallback {
-	const enableLsp = session.enableLsp ?? true;
+	const enableLsp = (session.enableLsp ?? true) && cfgLspEnabled.get(session.settings);
 	const enableDiagnostics = enableLsp && cfgLspDiagnosticsOnEdit.get(session.settings);
 	const enableFormat = enableLsp && cfgLspFormatOnWrite.get(session.settings);
 	const deduplicate = enableDiagnostics && cfgLspDiagnosticsDeduplicate.get(session.settings);
@@ -214,12 +236,22 @@ function createEditWritethrough(session: ToolSession): WritethroughCallback {
 					? (filePath, result) => getDiagnosticsLedger(session).reduce(filePath, result)
 					: undefined,
 				requestTimeoutSec: cfgLspRequestTimeout.get(session.settings),
+				sourcePolicy: cfgOperatorLspSources.get(session.settings),
 			})
 		: writethroughNoop;
 }
 
 function operationFromNative(op: string): Operation | undefined {
 	return op === "create" || op === "delete" || op === "update" ? op : undefined;
+}
+
+/**
+ * Narrowest per-line cap, in UTF-8 bytes, at which any tool may have cut a line it displayed: grep's
+ * fixed byte cap or read's `tools.outputMaxColumns` (UTF-16 units, which never exceed UTF-8 bytes).
+ */
+function displayMaxColumns(settings: ToolSession["settings"]): number {
+	const readMaxColumns = resolveOutputMaxColumns(settings);
+	return readMaxColumns > 0 ? Math.min(readMaxColumns, DEFAULT_MAX_COLUMN) : DEFAULT_MAX_COLUMN;
 }
 
 function parseDiagnostics(json: string | undefined): FileDiagnosticsResult | undefined {
@@ -252,7 +284,7 @@ function mergeDiagnosticsWithWarnings(
 	};
 }
 
-function toPerFileResult(file: EditFileOutcome, mode: EditMode): EditToolPerFileResult {
+function toPerFileResult(file: EditFileOutcome, mode: EditMode, checkoutNotice?: string): EditToolPerFileResult {
 	let diagnostics = parseDiagnostics(file.diagnosticsJson);
 	if (mode === "patch" || mode === "apply_patch") {
 		diagnostics = mergeDiagnosticsWithWarnings(diagnostics, file.warnings);
@@ -260,6 +292,7 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode): EditToolPerFile
 	const resultPath = file.moveTo ?? file.path;
 	return {
 		path: resultPath,
+		checkoutNotice,
 		diff: file.diff,
 		firstChangedLine: file.firstChangedLine,
 		diagnostics,
@@ -275,9 +308,19 @@ function toPerFileResult(file: EditFileOutcome, mode: EditMode): EditToolPerFile
 	};
 }
 
-function aggregateDetails(files: readonly EditFileOutcome[], mode: EditMode): EditToolDetails | undefined {
+function mutationKey(sourcePath: string, moveTo?: string): string {
+	return `${sourcePath}\0${moveTo ?? ""}`;
+}
+
+function aggregateDetails(
+	files: readonly EditFileOutcome[],
+	mode: EditMode,
+	checkoutNotices: ReadonlyMap<string, string>,
+): EditToolDetails | undefined {
 	if (files.length === 0) return undefined;
-	const perFileResults = files.map(file => toPerFileResult(file, mode));
+	const perFileResults = files.map(file =>
+		toPerFileResult(file, mode, checkoutNotices.get(mutationKey(file.path, file.moveTo))),
+	);
 	if (perFileResults.length === 1) {
 		const [file] = perFileResults;
 		return {
@@ -288,6 +331,7 @@ function aggregateDetails(files: readonly EditFileOutcome[], mode: EditMode): Ed
 			move: file.move,
 			sourcePath: file.sourcePath,
 			path: file.path,
+			checkoutNotice: file.checkoutNotice,
 			oldText: file.oldText,
 			newText: file.newText,
 			snapshotsPruned: file.snapshotsPruned,
@@ -329,9 +373,37 @@ function capPerFileSnapshots(entries: EditToolPerFileResult[]): EditToolPerFileR
 
 async function mkdirAllowingFallback(directory: string): Promise<void> {
 	try {
-		await mkdir(directory, { recursive: true });
+		await fs.mkdir(directory, { recursive: true });
 	} catch (error) {
 		if (!hasFileWriteFallback() || !isPermissionDeniedError(error)) throw error;
+	}
+}
+
+/**
+ * Permission bits a move carries to its destination, or undefined where they cannot be read:
+ * Windows has no POSIX mode, and a source the process may not stat is moved by the
+ * privileged fallback writer, which keeps the destination's own mode.
+ */
+async function movedFileMode(filePath: string): Promise<number | undefined> {
+	if (process.platform === "win32") return undefined;
+	try {
+		return (await fs.stat(filePath)).mode & 0o7777;
+	} catch (error) {
+		if (isPermissionDeniedError(error)) return undefined;
+		throw error;
+	}
+}
+
+/**
+ * Give a moved file its source's mode. The content is already at the destination, possibly
+ * written by a privileged fallback writer, so a destination that denies mode changes keeps
+ * its own mode instead of failing the move halfway with both files left behind.
+ */
+async function chmodMovedFile(filePath: string, mode: number): Promise<void> {
+	try {
+		await fs.chmod(filePath, mode);
+	} catch (error) {
+		if (!isPermissionDeniedError(error)) throw error;
 	}
 }
 
@@ -342,22 +414,141 @@ interface InspectedArgs {
 	[kInspection]?: { mode: EditMode; inspection: EditInspection };
 }
 
+/** A native edit session paired with the router context its URL targets resolve with. */
+interface OpenEditSession {
+	native: EditSession;
+	finished: boolean;
+	/** Cached-only preview preloads must settle before execution installs its fresh remote resources. */
+	previewPreloads: Promise<void>;
+	targetContext?: Promise<EditTargetContext>;
+	internalTargets: Map<string, ResolvedInternalEditTarget>;
+	resolveContext: ResolveContext;
+	/** The arguments as far as they are known (partial while streaming), as JSON for {@link editInspect}. */
+	argsJson: () => string;
+	/** The authoritative arguments the native session finished with, used to detect pre-execution rewrites. */
+	finalArgsJson?: string;
+	/** Bumped whenever {@link argsJson} would return something new; keys {@link argsView}. */
+	argsVersion: number;
+	/** {@link argsJson} inspected and parsed once per {@link argsVersion} (`#callArgs`). */
+	argsView?: CallArgsView;
+	/** Set once the call runs (after approval): URL targets resolve from then on, never before. */
+	applying: boolean;
+	/** Fetched remote sources by opaque native key, with the destination and checksum their writes must match. */
+	fetched: Map<string, { url: string; checksum: string; location: RemoteEditLocation }>;
+	/** Remote URLs whose previews were deferred: no mirror existed before the call ran. */
+	deferred: Set<string>;
+}
+
+/** One version of an edit call's arguments, inspected and parsed. */
+interface CallArgsView {
+	version: number;
+	inspection: EditInspection;
+	args: Record<string, unknown> | undefined;
+}
+
+/** An edit call's state that URL resolution and writes consult. */
+type EditCall = Omit<OpenEditSession, "native"> & { native?: EditSession };
+
+/**
+ * Longest wait for a throwaway preview pass (`#previewOnce`). It only reads local
+ * files, so this bounds a pass that never reports rather than a slow one.
+ */
+const PREVIEW_PASS_TIMEOUT_MS = 5_000;
+
+/** The refusal that stands in for a remote file's deferred preview; `#settlePreview` turns it into a placeholder. */
+function deferredPreview(url: string): string {
+	return `Preview deferred: ${url} is fetched from the remote host when the edit runs`;
+}
+
+/** What a deferred remote file's preview entry says instead of a diff. */
+const DEFERRED_PREVIEW_NOTICE = "Preview deferred: fetched when the edit runs";
+
+/** A preview entry as emitted: the engine's, or a deferred remote file's notice. */
+type SettledPreviewFile = EditFilePreview | PerFileDiffPreview;
+
+/** A preview batch as emitted, deferred remote files shown as notices. */
+interface SettledPreviewBatch extends Omit<EditPreviewBatch, "files"> {
+	files: SettledPreviewFile[];
+}
+
+/**
+ * The preview entry shown for a deferred remote file. It carries a `notice`, not an
+ * `error`: renderers show it muted and `edit.streamingAbort` never counts it as failed.
+ */
+function deferredPlaceholder(path: string): PerFileDiffPreview {
+	return { path, notice: DEFERRED_PREVIEW_NOTICE };
+}
+
+/** Whether the authored edit target `authored` names the internal URL `url` as the native engine keys it. */
+function namesUrl(authored: string, url: string): boolean {
+	const normalized = InternalUrlRouter.instance().normalize(
+		unwrapHashlineHeaderPath(authored.trim()).replace(/^@/, ""),
+	);
+	const authority = (value: string) => value.indexOf("://") + 3;
+	return (
+		normalized.slice(0, authority(normalized)).toLowerCase() === url.slice(0, authority(url)).toLowerCase() &&
+		normalized.slice(authority(normalized)) === url.slice(authority(url))
+	);
+}
+
+/** Tool arguments as an object, or `undefined` while their JSON is still incomplete. */
+function parsePartialArgs(argsJson: string): Record<string, unknown> | undefined {
+	try {
+		const args: unknown = JSON.parse(argsJson);
+		return args !== null && typeof args === "object" ? (args as Record<string, unknown>) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+const PATCH_FILE_HEADER = /^\*\*\* (Add|Update|Delete) File: (.*)$/;
+
+/** The file headers of a `*** Begin Patch` payload (apply_patch, sloppy's patch form). */
+function patchFileHeaders(input: string): Array<{ kind: string; path: string }> {
+	const headers: Array<{ kind: string; path: string }> = [];
+	for (const line of input.split("\n")) {
+		const match = PATCH_FILE_HEADER.exec(line.replace(/\r$/, ""));
+		if (match) headers.push({ kind: match[1], path: match[2] });
+	}
+	return headers;
+}
+
+/** `input` without the file sections whose header path `drop` selects. */
+function stripPatchSections(input: string, drop: (path: string) => boolean): string {
+	const kept: string[] = [];
+	let skipping = false;
+	for (const line of input.split("\n")) {
+		const bare = line.replace(/\r$/, "");
+		const header = PATCH_FILE_HEADER.exec(bare);
+		if (header) skipping = drop(header[2]);
+		else if (bare.startsWith("*** End Patch")) skipping = false;
+		if (!skipping) kept.push(line);
+	}
+	return kept.join("\n");
+}
+
+/** Model-facing refusal of an edit operation other than an in-place update on a remote text URL. */
+function updateOnlyRefusal(scheme: string, operation: string, url: string): string {
+	if (operation === "create") {
+		return `${url} does not exist, and ${scheme}:// files can only be updated in place, so edit cannot create it; use \`write\` to create it.`;
+	}
+	return `${scheme}:// files can only be updated in place, so edit cannot ${operation} ${url}; use \`bash\` with a remote command to ${operation} it.`;
+}
+
 function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	// Zero-copy Buffer view: `equals` is a native memcmp.
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
-export class EditTool implements AgentTool<TInput> {
+export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 
 	readonly #editMode?: EditMode;
 	readonly #deferredDiagnostics: DeferredDiagnostics;
-	readonly #sessions = new Map<string, EditSessionState>();
-	readonly #streamedArgs = new Map<string, string>();
+	readonly #sessions = new Map<string, OpenEditSession>();
 
 	constructor(
 		private readonly session: ToolSession,
@@ -365,17 +556,36 @@ export class EditTool implements AgentTool<TInput> {
 	) {
 		this.#editMode = mode;
 		this.#deferredDiagnostics = new DeferredDiagnostics(session);
+		// A call that streamed its arguments but never executed (blocked, denied) is closed by nothing
+		// else, and an open native session roots the resolver that captures this tool and its session.
+		// Over the map alone: the session keeps this callback until it ends, and must not keep a tool
+		// the registry retired (an `edit.mode` change builds a new one) alive with it.
+		const sessions = this.#sessions;
+		session.registerDisposeCallback?.(() => {
+			for (const open of sessions.values()) open.native.close();
+			sessions.clear();
+		});
 	}
 
 	get mode(): EditMode {
-		return this.#editMode ?? resolveEditMode(this.session);
+		return this.#editMode ?? resolveEditToolMode(this.session);
+	}
+
+	/**
+	 * `edit.mode: magic`: calls carry described changes, which {@link runMagicEdit} turns
+	 * into one `replace` batch per file before anything reaches the native engine.
+	 */
+	get #magic(): boolean {
+		return this.#editMode === undefined && resolveEditMode(this.session) === "magic";
 	}
 
 	get description(): string {
+		if (this.#magic) return prompt.render(magicEditDescription);
 		return resolveEditToolDescription(this.mode, this.session.getActiveModel?.());
 	}
 
 	get parameters(): TInput {
+		if (this.#magic) return magicEditSchema;
 		switch (this.mode) {
 			case "replace":
 				return replaceEditSchema;
@@ -397,6 +607,7 @@ export class EditTool implements AgentTool<TInput> {
 	}
 
 	get customFormat(): { syntax: "lark"; definition: string } | undefined {
+		if (this.#magic) return MAGIC_EDIT_GRAMMAR;
 		const definition = editGrammar(this.mode);
 		return definition === null ? undefined : { syntax: "lark", definition };
 	}
@@ -404,6 +615,9 @@ export class EditTool implements AgentTool<TInput> {
 	get customWireName(): string | undefined {
 		return this.mode === "apply_patch" ? "apply_patch" : undefined;
 	}
+
+	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` edit needs none) (#22180). */
+	readonly effect = "write";
 
 	/**
 	 * Strictest write decision ({@link strictestApproval}) over every path the payload writes:
@@ -415,9 +629,8 @@ export class EditTool implements AgentTool<TInput> {
 	 * text in a hunk is content, not an additional write target.
 	 */
 	readonly approval = (args: unknown): ToolApprovalDecision => {
-		const { paths, fileOps } = this.#inspect(args);
-		const targets = [...paths];
-		for (const op of fileOps) if (op.kind === "move" && op.to !== undefined) targets.push(op.to);
+		const targets = this.#writtenTargets(args);
+		if (targets.length === 0) return "write";
 		const router = InternalUrlRouter.instance();
 		return targets.length === 0
 			? "write"
@@ -436,6 +649,32 @@ export class EditTool implements AgentTool<TInput> {
 		}
 		return lines.length === 0 ? ["File: (unknown)"] : lines;
 	};
+
+	/**
+	 * `always-ask-cached` keys: every file the payload writes — section targets
+	 * plus move/rename destinations, mirroring {@link approval}.
+	 */
+	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+		const keys: string[] = [];
+		for (const target of this.#writtenTargets(args)) {
+			const key = approvalTargetKey(this.session.cwd, target);
+			if (key !== undefined) keys.push(key);
+		}
+		return keys.length > 0 ? keys : undefined;
+	};
+
+	/** The files the payload writes, keyed as {@link approvalCacheTargets} keys them. */
+	touchedFiles(args: unknown): readonly string[] | undefined {
+		return this.approvalCacheTargets(args);
+	}
+
+	/** Every path the payload writes: section targets plus move/rename destinations. */
+	#writtenTargets(args: unknown): string[] {
+		const { paths, fileOps } = this.#inspect(args);
+		const targets = [...paths];
+		for (const op of fileOps) if (op.kind === "move" && op.to !== undefined) targets.push(op.to);
+		return targets;
+	}
 
 	matcherDigest(args: unknown): string | undefined {
 		const digest = this.#inspect(args)
@@ -458,65 +697,70 @@ export class EditTool implements AgentTool<TInput> {
 
 	openArgStream(init: AgentToolArgStreamInit): AgentToolArgStream {
 		this.#sessions.get(init.toolCallId)?.native.close();
-		this.#streamedArgs.delete(init.toolCallId);
-		// A call that arrived through the custom-tool wire streams the payload
-		// verbatim; JSON function calls stream JSON text.
 		const rawInput = init.customWireName !== undefined;
-		const state = this.#openSession(rawInput, undefined, (error, batch) => {
-			if (error) {
-				logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
-				return;
-			}
-			init.emit(batch);
-		});
+		let settled: Promise<void> = Promise.resolve();
+		const startPreview = (raw: boolean): OpenEditSession => {
+			const call = this.#openSession(raw, undefined, (error, batch) => {
+				if (error) {
+					logger.debug("Native edit preview failed", { error: error.message, toolCallId: init.toolCallId });
+					return;
+				}
+				// Settle batches in order. A failed deferral still emits placeholders so approval never waits on it.
+				settled = settled
+					.then(async () => {
+						if (call !== open || this.#sessions.get(init.toolCallId) !== call) return;
+						let settledBatch: SettledPreviewBatch;
+						try {
+							settledBatch = await this.#settlePreview(batch, call);
+						} catch (settleError) {
+							logger.debug("Edit preview settling failed", { error: String(settleError) });
+							settledBatch = { ...batch, files: this.#markDeferred(batch.files, call) };
+						}
+						if (call === open && this.#sessions.get(init.toolCallId) === call) init.emit(settledBatch);
+					})
+					.catch(emitError => logger.debug("Edit preview emit failed", { error: String(emitError) }));
+			});
+			return call;
+		};
+		let open = startPreview(rawInput);
+		let streamed = "";
+		open.argsJson = () => (rawInput ? JSON.stringify({ input: streamed }) : streamed);
 		this.#sessions.delete(init.toolCallId);
-		this.#sessions.set(init.toolCallId, state);
+		this.#sessions.set(init.toolCallId, open);
 		while (this.#sessions.size > 32) {
 			const oldestId = this.#sessions.keys().next().value;
 			if (oldestId === undefined) break;
 			this.#sessions.get(oldestId)?.native.close();
 			this.#sessions.delete(oldestId);
-			this.#streamedArgs.delete(oldestId);
 		}
 		return {
 			push: delta => {
-				state.streamedArgs += delta;
-				const inspection = this.#inspectSerialized(
-					state.rawInput ? JSON.stringify({ input: state.streamedArgs }) : state.streamedArgs,
-				);
-				state.pending = state.pending.then(async () => {
-					try {
-						await this.#preloadInspection(state, inspection, undefined, false);
-					} catch {
-						// A partial path may not resolve yet. The next delta retries it,
-						// and the complete payload is resolved strictly before apply.
-					}
-					state.native.push(delta);
-				});
+				streamed += delta;
+				open.argsVersion++;
+				open.native.push(delta);
 			},
 			end: args => {
-				const inspection =
-					args === undefined
-						? this.#inspectSerialized(
-								state.rawInput ? JSON.stringify({ input: state.streamedArgs }) : state.streamedArgs,
-							)
-						: this.#inspect(args);
-				state.pending = state.pending.then(async () => {
-					try {
-						await this.#preloadInspection(state, inspection, undefined, true);
-						state.preloadError = undefined;
-					} catch (error) {
-						state.preloadError = error;
+				if (this.#sessions.get(init.toolCallId) !== open) return;
+				const json = JSON.stringify(args);
+				const matches = rawInput ? isRecord(args) && args.input === streamed : json === streamed;
+				if (!matches) {
+					// Providers can omit or revise deltas. A raw session would treat JSON as patch text.
+					if (rawInput) {
+						open.native.close();
+						open = startPreview(false);
+						this.#sessions.set(init.toolCallId, open);
 					}
-					state.native.finish();
-					state.finished = true;
-				});
-				this.#streamedArgs.set(init.toolCallId, JSON.stringify(args));
+					open.native.setArgsJson(json);
+				}
+				open.finalArgsJson = json;
+				open.argsJson = () => json;
+				open.argsVersion++;
+				open.native.finish();
+				open.finished = true;
 			},
 			cancel: () => {
-				state.native.close();
-				if (this.#sessions.get(init.toolCallId) === state) this.#sessions.delete(init.toolCallId);
-				this.#streamedArgs.delete(init.toolCallId);
+				open.native.close();
+				if (this.#sessions.get(init.toolCallId) === open) this.#sessions.delete(init.toolCallId);
 			},
 		};
 	}
@@ -528,75 +772,127 @@ export class EditTool implements AgentTool<TInput> {
 		_onUpdate?: AgentToolUpdateCallback<EditToolDetails, TInput>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<EditToolDetails, TInput>> {
-		let state = this.#sessions.get(toolCallId);
+		const earlier = earlierCalls(context, signal, fileWriteOrder(this.touchedFiles(params), context?.toolCall));
+		if (earlier) await earlier;
+		if (this.#magic && "input" in params) {
+			return runMagicEdit({
+				session: this.session,
+				input: params.input,
+				signal,
+				apply: (path, edits, rawSnapshot) =>
+					this.#execute(toolCallId, { path, edits }, signal, context, rawSnapshot),
+			});
+		}
+		return this.#execute(toolCallId, params, signal, context);
+	}
+
+	async #execute(
+		toolCallId: string,
+		params: EditParams,
+		signal?: AbortSignal,
+		context?: AgentToolContext,
+		rawSnapshot?: string,
+	): Promise<AgentToolResult<EditToolDetails, TInput>> {
 		const argsJson = JSON.stringify(params);
-		if (state && this.#streamedArgs.get(toolCallId) !== argsJson) {
-			state.native.close();
+		let open = this.#sessions.get(toolCallId);
+		if (open && open.finalArgsJson !== argsJson) {
+			open.native.close();
 			this.#sessions.delete(toolCallId);
-			state = undefined;
+			open = undefined;
 		}
-		this.#streamedArgs.delete(toolCallId);
-		const streamed = Boolean(state);
-		if (state) {
-			// The streamed session was opened before any signal existed; URL targets
-			// resolved during apply honor this call's abort.
-			state.resolveContext.signal = signal;
-		} else {
-			// No deltas were streamed (non-streaming provider, inline recovery,
-			// Cursor batch frames), or a pre-execution hook revised the arguments:
-			// the parsed args are the whole effective payload.
-			state = this.#openSession(false, signal);
-		}
-		await state.pending;
-		try {
-			await this.#preloadInspection(state, this.#inspect(params), signal, true);
-			state.preloadError = undefined;
-		} catch (error) {
-			state.preloadError = error;
-		}
-		if (state.preloadError) {
-			state.native.close();
-			if (this.#sessions.get(toolCallId) === state) this.#sessions.delete(toolCallId);
-			throw state.preloadError;
-		}
-		if (!streamed) state.native.setArgsJson(JSON.stringify(params));
-		if (!state.finished) {
-			state.native.finish();
-			state.finished = true;
-		}
+		const streamed = open !== undefined;
+		open ??= this.#openSession(false, signal);
+		open.resolveContext.signal = signal;
+		open.argsJson = () => argsJson;
+		open.argsVersion++;
+		open.applying = true;
+		const current = open;
+		const editSession = current.native;
 		const batch = getLspBatchRequest(context?.toolCall);
+		const resolveCheckoutNotice = createCheckoutNotice(this.session.cwd);
+		const checkoutNotices = new Map<string, string>();
 		let outcome;
 		try {
-			outcome = await state.native.apply(
-				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
-				(_error, request) => this.#write(state, request, signal),
-			);
-			if (outcome.isError && batch?.flush) {
-				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+			await current.previewPreloads;
+			// Host-backed resources are fetched only after approval, and every move is admitted before any writer runs.
+			await this.#preloadInspection(current, this.#inspect(params), signal);
+			if (!streamed) editSession.setArgsJson(argsJson);
+			if (!current.finished) {
+				editSession.finish();
+				current.finished = true;
 			}
+			outcome = await editSession.apply(
+				{ lspBatchId: batch?.id, lspFlush: batch?.flush ?? false },
+				async (_error, request) => {
+					if (
+						rawSnapshot !== undefined &&
+						!current.internalTargets.has(request.path) &&
+						(await Bun.file(request.path).text()) !== rawSnapshot
+					) {
+						throw new ToolError("The file changed while the edit was being prepared; re-read and retry.", {
+							path: request.path,
+						});
+					}
+					const response = await this.#write(request, current, signal);
+					if (!current.internalTargets.has(request.path)) {
+						const notice = resolveCheckoutNotice?.({
+							path: request.path,
+							moveTo: request.moveTo,
+							followSymlinks: request.op !== "delete",
+						});
+						if (notice !== undefined) checkoutNotices.set(mutationKey(request.path, request.moveTo), notice);
+					}
+					return response;
+				},
+			);
+			if (outcome.isError && batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
 		} catch (error) {
 			if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
 			throw error;
 		} finally {
-			state.native.close();
-			if (this.#sessions.get(toolCallId) === state) this.#sessions.delete(toolCallId);
-			this.#streamedArgs.delete(toolCallId);
+			editSession.close();
+			if (this.#sessions.get(toolCallId) === current) this.#sessions.delete(toolCallId);
 		}
 
 		if (outcome.isError) {
-			return { content: [{ type: "text", text: outcome.text }], isError: true };
+			return {
+				content: [{ type: "text", text: outcome.text }],
+				details: { diff: "", errorKind: outcome.errorKind },
+				isError: true,
+			};
 		}
 
-		const details = aggregateDetails(outcome.files, this.mode);
+		const displayedFiles = outcome.files.map(file => {
+			const source = current.internalTargets.get(file.path);
+			const destination = file.moveTo ? current.internalTargets.get(file.moveTo) : undefined;
+			return source || destination
+				? { ...file, path: source?.displayPath ?? file.path, moveTo: destination?.displayPath ?? file.moveTo }
+				: file;
+		});
+		const details = aggregateDetails(displayedFiles, this.mode, checkoutNotices);
 		const result: AgentToolResult<EditToolDetails, TInput> = {
 			content: [{ type: "text", text: outcome.text }],
 			...(details ? { details } : {}),
 		};
 		const record = createEditBlackboxRecorder(this.session, this.mode, params);
 		const notes: string[] = [];
+		if (details?.checkoutNotice) notes.push(details.checkoutNotice);
+		for (const file of details?.perFileResults ?? []) {
+			if (file.checkoutNotice) {
+				const label = file.sourcePath
+					? `${path.relative(this.session.cwd, file.sourcePath)} → ${path.relative(this.session.cwd, file.path)}`
+					: path.relative(this.session.cwd, file.path);
+				notes.push(`${file.checkoutNotice} — ${label}`);
+			}
+		}
 		for (const file of outcome.files) {
 			if (!file.parseRegressed || file.oldText === undefined || file.newText === undefined) continue;
-			if (state.internalTargets.has(file.path) || (file.moveTo && state.internalTargets.has(file.moveTo))) continue;
+			if (
+				current.internalTargets.has(file.path) ||
+				(file.moveTo && current.internalTargets.has(file.moveTo)) ||
+				remoteMirrorUrl(file.path) !== undefined
+			)
+				continue;
 			const snapshot: AppliedEditSnapshot = {
 				path: file.moveTo ?? file.path,
 				prev: file.oldText,
@@ -626,11 +922,25 @@ export class EditTool implements AgentTool<TInput> {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
-			notes.push(
-				repaired
-					? `Note: ${display} stopped parsing after this edit; an automatic syntax repair (${repaired.model}) was applied on top:\n${repaired.diff}\nReview the repaired region; adjust it if the repair guessed wrong.`
-					: `Warning: ${display} no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.`,
-			);
+			if (repaired?.status === "repaired") {
+				notes.push(
+					`Note: ${display} stopped parsing after this edit; an automatic syntax repair (${repaired.model}) was applied on top:\n${repaired.diff}\nReview the repaired region; adjust it if the repair guessed wrong.`,
+				);
+			} else if (repaired?.status === "skipped") {
+				const detail =
+					repaired.reason === "removed"
+						? "was removed from disk"
+						: repaired.reason === "changed"
+							? "changed on disk"
+							: "could not be read from disk";
+				notes.push(
+					`Note: ${display} stopped parsing after this edit, but the file ${detail} while automatic syntax repair ran; the repair was skipped. Re-read the file before making further edits.`,
+				);
+			} else {
+				notes.push(
+					`Warning: ${display} no longer parses after this edit. The change was applied; re-read the edited region and fix the syntax, or revert if unintended.`,
+				);
+			}
 		}
 		if (notes.length > 0) result.content.push({ type: "text", text: notes.join("\n\n") });
 		return result;
@@ -643,6 +953,11 @@ export class EditTool implements AgentTool<TInput> {
 	 * so repeat lookups for one object pay once.
 	 */
 	#inspect(args: unknown): EditInspection {
+		if (this.#magic) {
+			// The payload names its files itself; the native inspectors do not know its syntax.
+			const input = (args as { input?: unknown } | null | undefined)?.input;
+			return { paths: typeof input === "string" ? magicEditPaths(input) : [], entries: [], fileOps: [] };
+		}
 		const tagged = typeof args === "object" && args !== null ? (args as InspectedArgs) : undefined;
 		const cached = tagged?.[kInspection];
 		if (cached?.mode === this.mode) return cached.inspection;
@@ -652,83 +967,91 @@ export class EditTool implements AgentTool<TInput> {
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [] };
 		}
-		if (tagged) tagged[kInspection] = { mode: this.mode, inspection };
+		// Non-enumerable: the memo must not change what equality checks and spreads see of the arguments.
+		if (tagged) {
+			Object.defineProperty(tagged, kInspection, {
+				value: { mode: this.mode, inspection },
+				configurable: true,
+				writable: true,
+			});
+		}
 		return inspection;
 	}
 
-	#inspectSerialized(args: string): EditInspection {
-		try {
-			return editInspect(this.mode, args);
-		} catch {
-			return { paths: [], entries: [], fileOps: [] };
-		}
-	}
-
-	async #targetContext(state: EditSessionState, signal?: AbortSignal): Promise<EditTargetContext> {
-		state.targetContext ??= (async () => ({
+	async #targetContext(call: EditCall, signal?: AbortSignal): Promise<EditTargetContext> {
+		call.targetContext ??= (async () => ({
 			cwd: this.session.cwd,
+			session: this.session,
 			localProtocolOptions: this.session.localProtocolOptions,
 			sshHosts: await this.session.getSessionSshHosts?.(),
 		}))();
-		const context = await state.targetContext;
+		const context = await call.targetContext;
 		return signal ? { ...context, signal } : context;
 	}
 
-	async #preloadInspection(
-		state: EditSessionState,
-		inspection: EditInspection,
-		signal: AbortSignal | undefined,
-		refresh: boolean,
-	): Promise<void> {
+	#copyMirrorSnapshot(call: EditCall, mirror: string, canonical: string, display: string): void {
+		const store = getEditStore(this.session);
+		const input = this.#callArgs(call).args?.input;
+		let tag: string | null = null;
+		if (typeof input === "string") {
+			for (const match of input.matchAll(/^\[([^\r\n]+)#([0-9A-Fa-f]{4})\]/gm)) {
+				if (namesUrl(match[1]!, display)) {
+					tag = match[2]!;
+					break;
+				}
+			}
+		}
+		tag ??= store.headHash(mirror);
+		if (tag === null) return;
+		const previous = store.byHashText(mirror, tag);
+		if (previous !== null) store.recordSnapshotForKey(canonical, previous, store.seenLines(mirror, tag));
+	}
+
+	async #preloadInspection(call: OpenEditSession, inspection: EditInspection, signal?: AbortSignal): Promise<void> {
 		const intents = new Map<
 			string,
 			{ path: string; op: EditTargetOperation; move?: string; enforcePlanMode?: boolean }
 		>();
 		for (const path of inspection.paths) intents.set(path, { path, op: "update" });
-		for (const entry of inspection.entries) {
+		for (const entry of inspection.entries)
 			if (!intents.has(entry.path)) intents.set(entry.path, { path: entry.path, op: "update" });
-		}
-		for (const fileOp of inspection.fileOps) {
-			if (fileOp.kind === "delete") {
-				intents.set(fileOp.path, { path: fileOp.path, op: "delete" });
-			} else if (fileOp.kind === "move" && fileOp.to) {
-				intents.set(fileOp.path, { path: fileOp.path, op: "update", move: fileOp.to });
-				intents.set(fileOp.to, { path: fileOp.to, op: "create", enforcePlanMode: false });
+		for (const op of inspection.fileOps) {
+			if (op.kind === "create" || op.kind === "delete") intents.set(op.path, { path: op.path, op: op.kind });
+			else if (op.kind === "move" && op.to) {
+				intents.set(op.path, { path: op.path, op: "update", move: op.to });
+				intents.set(op.to, { path: op.to, op: "create", enforcePlanMode: false });
 			}
 		}
-		if (intents.size === 0) return;
-
-		const context = await this.#targetContext(state, signal);
-		const pending: Array<
-			Promise<{
-				intentKey: string;
-				resolved: ResolvedEditVirtualResource | undefined;
-			}>
-		> = [];
-		for (const intent of intents.values()) {
-			const intentKey = JSON.stringify([intent.path, intent.op, intent.move ?? null]);
-			if (!refresh && state.preparedIntents.has(intentKey)) continue;
-			if (!isHostBackedEditTargetPath(intent.path)) {
-				state.preparedIntents.add(intentKey);
-				continue;
-			}
-			pending.push(
-				resolveEditVirtualResource(this.session, intent.path, {
-					op: intent.op,
-					move: intent.move,
-					signal,
-					enforcePlanMode: intent.enforcePlanMode,
-					context,
-				}).then(resolved => ({ intentKey, resolved })),
-			);
+		const context = await this.#targetContext(call, signal);
+		const resources = await Promise.all(
+			[...intents.values()]
+				.filter(intent => isHostBackedEditTargetPath(intent.path))
+				.map(intent => resolveEditVirtualResource(this.session, intent.path, { ...intent, signal, context })),
+		);
+		for (const resolved of resources) {
+			if (!resolved) continue;
+			const { target, resource, remoteSource } = resolved;
+			const location = remoteSource ?? target.remoteLocation;
+			const mirror = location ? remoteMirrorPath(location) : undefined;
+			if (mirror !== undefined) this.#copyMirrorSnapshot(call, mirror, target.canonicalPath, target.displayPath);
+			await call.native.preloadVirtualResource(resource);
+			call.internalTargets.set(target.canonicalPath, target);
+			call.internalTargets.set(target.displayPath, target);
+			if (remoteSource)
+				call.fetched.set(target.canonicalPath, {
+					url: remoteSource.url,
+					checksum: remoteSource.checksum,
+					location: remoteSource,
+				});
 		}
-		const resources = await Promise.all(pending);
-		for (const { intentKey, resolved } of resources) {
-			if (resolved) {
-				await state.native.preloadVirtualResource(resolved.resource);
-				state.internalTargets.set(resolved.target.canonicalPath, resolved.target);
-			}
-			state.preparedIntents.add(intentKey);
+		for (const op of inspection.fileOps) {
+			if (op.kind !== "move" || !op.to) continue;
+			const source = [...call.internalTargets.values()].find(target => namesUrl(op.path, target.displayPath));
+			const destination = [...call.internalTargets.values()].find(target => namesUrl(op.to!, target.displayPath));
+			if (!source && !destination) continue;
+			if (!source || !destination)
+				throw new ToolError("Remote/local edit moves are not supported", { path: op.path });
+			assertInternalEditMove(source, destination);
 		}
 	}
 
@@ -742,25 +1065,26 @@ export class EditTool implements AgentTool<TInput> {
 		rawInput: boolean,
 		signal?: AbortSignal,
 		onPreview?: (error: Error | null, batch: EditPreviewBatch) => void,
-	): EditSessionState {
+	): OpenEditSession {
 		const resolveContext = sessionResolveContext(this.session, { signal });
-		const internalTargets = new Map<string, ResolvedInternalEditTarget>();
+		const call: EditCall = {
+			resolveContext,
+			argsJson: () => "{}",
+			argsVersion: 0,
+			applying: false,
+			finished: false,
+			previewPreloads: Promise.resolve(),
+			internalTargets: new Map(),
+			fetched: new Map(),
+			deferred: new Set(),
+		};
 		const native = new EditSession(
 			getEditStore(this.session),
 			this.#policy(rawInput, resolveContext),
 			onPreview,
-			(_error, url) => this.#resolveUrl(url, resolveContext, internalTargets),
-		) as NativeVirtualEditSession;
-		return {
-			native,
-			resolveContext,
-			rawInput,
-			streamedArgs: "",
-			pending: Promise.resolve(),
-			preparedIntents: new Set(),
-			internalTargets,
-			finished: false,
-		};
+			(_error, url) => this.#resolveUrl(url, call),
+		);
+		return Object.assign(call, { native });
 	}
 
 	#policy(rawInput: boolean, context: ResolveContext): EditPolicy {
@@ -774,6 +1098,7 @@ export class EditTool implements AgentTool<TInput> {
 			allowFuzzy: cfgEditFuzzyMatch.get(this.session.settings),
 			fuzzyThreshold: cfgEditFuzzyThreshold.get(this.session.settings),
 			enforceSeenLines: cfgEditEnforceSeenLines.get(this.session.settings),
+			maxColumns: displayMaxColumns(this.session.settings),
 			blockAutoGenerated: cfgEditBlockAutoGenerated.get(this.session.settings),
 			planActive: this.session.getPlanModeState?.()?.enabled ?? false,
 			urlSchemes: [...specs.keys()],
@@ -795,23 +1120,31 @@ export class EditTool implements AgentTool<TInput> {
 	 * Host materialized it earlier (`#preloadInspection` → `preloadVirtualResource`), so
 	 * this callback acknowledges those explicit targets as well as answering misses.
 	 */
-	async #resolveUrl(
-		url: string,
-		context: ResolveContext,
-		internalTargets: ReadonlyMap<string, ResolvedInternalEditTarget>,
-	): Promise<EditUrlResolution> {
+	async #resolveUrl(url: string, call: EditCall): Promise<EditUrlResolution> {
 		const router = InternalUrlRouter.instance();
+		const context = call.resolveContext;
 		try {
 			const target = router.peelWriteSelector(url, "edit");
 			const scheme = extractUriScheme(target);
 			const spec = scheme === undefined ? undefined : router.spec(scheme);
 			if (!spec) return { error: `Unknown internal URL: ${url}`, planWritable: false };
 			if (spec.write && !spec.immutable) {
-				for (const preloaded of internalTargets.values()) {
+				for (const preloaded of call.internalTargets.values()) {
 					if (preloaded.canonicalPath === target || preloaded.displayPath === target) {
 						return { path: preloaded.canonicalPath, planWritable: spec.write.scope === "sandbox" };
 					}
 				}
+			}
+			const remote = isRemoteTextWritable(spec) ? router.remoteEdit(target) : undefined;
+			if (remote) return await this.#resolveRemote(url, remote, call);
+			if (
+				!call.applying &&
+				spec.backing === "remote" &&
+				spec.write?.via === "handler" &&
+				spec.write.payload === "text"
+			) {
+				call.deferred.add(url);
+				return { error: deferredPreview(url), planWritable: false };
 			}
 			if (!router.fileWritable(target)) {
 				const reason = spec.write?.via === "handler" ? "is written through `write`, not edited" : "is read-only";
@@ -824,29 +1157,281 @@ export class EditTool implements AgentTool<TInput> {
 		}
 	}
 
-	async #write(state: EditSessionState, request: EditWriteRequest, signal?: AbortSignal): Promise<EditWriteResponse> {
-		const source = state.internalTargets.get(request.path);
-		const destination = request.moveTo ? state.internalTargets.get(request.moveTo) : undefined;
-		const sourceIsInternal = isHostBackedEditTargetPath(request.path);
-		const destinationIsInternal = request.moveTo ? isHostBackedEditTargetPath(request.moveTo) : false;
-		if (source || destination || sourceIsInternal || destinationIsInternal) {
-			if (!source) {
-				throw new ToolError("Remote/local edit moves are not supported", { path: request.displayPath });
+	/**
+	 * A remote text target (`spec.write.edits`) is patched through a local
+	 * mirror. Before approval (previews) nothing touches the remote host: the mirror an
+	 * earlier `read` wrote serves the preview, and a target without one is deferred.
+	 * Once the call runs, a fresh virtual resource carries its scoped source identity
+	 * and checksum. Mutations use the actual handler: updates are compare-and-swap,
+	 * and supported create/delete/move operations keep the native batch admission guards.
+	 */
+	async #resolveRemote(url: string, remote: RemoteEditTarget, call: EditCall): Promise<EditUrlResolution> {
+		const operation = this.#remoteOperation(url, call);
+		const handler = InternalUrlRouter.instance().getHandler(remote.scheme);
+		if (
+			operation &&
+			!(
+				handler?.stat &&
+				(operation === "move" ? handler.move : operation === "delete" ? handler.delete : handler.write)
+			)
+		) {
+			return { error: updateOnlyRefusal(remote.scheme, operation, url), planWritable: false };
+		}
+		if (call.applying)
+			return { error: `${url} was not fetched for this edit; re-read it and retry.`, planWritable: false };
+		const location = await remote.hooks.locate(remote.url, call.resolveContext, { localOnly: true });
+		const mirror = location === undefined ? undefined : remoteMirrorPath(location);
+		if (mirror === undefined) {
+			call.deferred.add(url);
+			return { error: deferredPreview(url), planWritable: false };
+		}
+		if (/\.ipynb$/i.test(new URL(location!.url).pathname) && call.native) {
+			const canonical = remoteVirtualUrl(location!, url);
+			const preload = call.previewPreloads.then(async () => {
+				if (call.applying) return;
+				const content = await fs.readFile(mirror, "utf8");
+				if (call.applying) return;
+				this.#copyMirrorSnapshot(call, mirror, canonical, url);
+				await call.native!.preloadVirtualResource({ canonicalUrl: canonical, displayUrl: url, content });
+			});
+			call.previewPreloads = preload.catch(() => {});
+			await preload;
+			return { path: canonical, planWritable: false };
+		}
+		return { path: mirror, planWritable: false };
+	}
+
+	/** The call's current arguments, inspected and parsed once per version (not once per URL resolution). */
+	#callArgs(call: EditCall): CallArgsView {
+		if (call.argsView?.version === call.argsVersion) return call.argsView;
+		const argsJson = call.argsJson();
+		let inspection: EditInspection;
+		try {
+			inspection = editInspect(this.mode, argsJson);
+		} catch {
+			inspection = { paths: [], entries: [], fileOps: [] };
+		}
+		call.argsView = { version: call.argsVersion, inspection, args: parsePartialArgs(argsJson) };
+		return call.argsView;
+	}
+
+	/**
+	 * The operation other than an in-place update that the call's arguments
+	 * (partial while streaming) name for `url`: a delete or move, or an explicit
+	 * create (`*** Add File:`, a patch entry with `op: "create"`).
+	 */
+	#remoteOperation(url: string, call: EditCall): "create" | "delete" | "move" | undefined {
+		for (const op of this.#callArgs(call).inspection.fileOps) {
+			if ((op.kind === "create" || op.kind === "delete") && namesUrl(op.path, url)) return op.kind;
+			if (op.kind === "move" && (namesUrl(op.path, url) || (op.to !== undefined && namesUrl(op.to, url))))
+				return "move";
+		}
+		return undefined;
+	}
+
+	/** Whether `error` is the refusal that stands in for one of the call's deferred previews. */
+	#isDeferral(error: string | undefined, call: EditCall): boolean {
+		return error !== undefined && [...call.deferred].some(url => error.includes(deferredPreview(url)));
+	}
+
+	/** `files` with every deferral refusal replaced by its placeholder entry. */
+	#markDeferred(files: readonly EditFilePreview[], call: EditCall): SettledPreviewFile[] {
+		return files.map(file => (this.#isDeferral(file.error, call) ? deferredPlaceholder(file.path) : file));
+	}
+
+	/**
+	 * Show the refusals that stand in for deferred previews (`#resolveRemote`) as
+	 * placeholder entries, so each deferred file stays visible in the approval
+	 * preview without reading as a failed preview under `edit.streamingAbort`.
+	 * `*** Begin Patch` payloads stage atomically, so one deferred section fails the
+	 * whole preview: the final one is computed again without the deferred files'
+	 * sections, and those files get placeholders.
+	 */
+	async #settlePreview(batch: EditPreviewBatch, call: EditCall): Promise<SettledPreviewBatch> {
+		if (call.applying) return { ...batch, files: this.#markDeferred(batch.files, call) };
+		if (call.deferred.size === 0) return batch;
+		const atomic = batch.files.length === 1 && !batch.files[0]?.diff && this.#isDeferral(batch.files[0]?.error, call);
+		const input = this.#callArgs(call).args?.input;
+		if (!atomic || batch.streaming || typeof input !== "string" || patchFileHeaders(input).length === 0) {
+			return { ...batch, files: this.#markDeferred(batch.files, call) };
+		}
+		// Every pass that fails again has deferred one more URL; one that defers nothing new ends.
+		for (;;) {
+			const deferred = new Set(call.deferred);
+			const drop = (path: string) => [...deferred].some(url => namesUrl(path, url));
+			const placeholders = [
+				...new Set(
+					patchFileHeaders(input)
+						.filter(header => drop(header.path))
+						.map(header => header.path),
+				),
+			].map(deferredPlaceholder);
+			const stripped = stripPatchSections(input, drop);
+			if (patchFileHeaders(stripped).length === 0) return { ...batch, files: placeholders };
+			const files = await this.#previewOnce(stripped, call);
+			// The pass failed or never reported: keep the engine's batch, deferrals as placeholders.
+			if (files === undefined) return { ...batch, files: this.#markDeferred(batch.files, call) };
+			const failed = files.length === 1 && !files[0]?.diff && this.#isDeferral(files[0]?.error, call);
+			if (!failed || call.deferred.size === deferred.size) {
+				return { ...batch, files: [...this.#markDeferred(files, call), ...placeholders] };
 			}
-			if (request.op === "move" && !destination) {
+		}
+	}
+
+	/**
+	 * The final preview of `input` alone, in a throwaway session that never contacts a
+	 * remote host; `undefined` when the pass fails or reports nothing within
+	 * {@link PREVIEW_PASS_TIMEOUT_MS}, so a stuck pass never stalls the previews
+	 * chained after it.
+	 */
+	async #previewOnce(input: string, call: EditCall): Promise<EditPreviewBatch["files"] | undefined> {
+		if (call.applying) return undefined;
+		const final = Promise.withResolvers<EditPreviewBatch["files"] | undefined>();
+		const argsJson = JSON.stringify({ input });
+		// Its own arguments: the copied version cache would answer for the outer call's.
+		const previewCall: EditCall = {
+			...call,
+			applying: false,
+			native: undefined,
+			previewPreloads: Promise.resolve(),
+			argsJson: () => argsJson,
+			argsVersion: 0,
+			argsView: undefined,
+		};
+		const native = new EditSession(
+			getEditStore(this.session),
+			// The pass is fed JSON (`setArgsJson`), never the raw custom-wire payload.
+			this.#policy(false, call.resolveContext),
+			(error, batch) => {
+				if (error) final.resolve(undefined);
+				else if (!batch.streaming) final.resolve(batch.files);
+			},
+			(_error, url) => this.#resolveUrl(url, previewCall),
+		);
+		previewCall.native = native;
+		const timeout = setTimeout(() => {
+			logger.debug("Edit preview pass timed out", { timeoutMs: PREVIEW_PASS_TIMEOUT_MS });
+			final.resolve(undefined);
+		}, PREVIEW_PASS_TIMEOUT_MS);
+		try {
+			native.setArgsJson(argsJson);
+			native.finish();
+			return await final.promise;
+		} finally {
+			clearTimeout(timeout);
+			native.close();
+		}
+	}
+
+	/**
+	 * Write a patched remote mirror back through its scheme's hooks, only while the
+	 * remote bytes still match what this call fetched.
+	 */
+	async #refreshRemoteMirror(location: RemoteEditLocation, content: string): Promise<void> {
+		try {
+			await writeRemoteMirror(location, content);
+		} catch (error) {
+			// The remote commit already succeeded: a local cache failure must not invite replaying the mutation.
+			logger.warn("Remote edit committed but its local mirror could not be updated", {
+				url: location.url,
+				error: String(error),
+			});
+		}
+	}
+
+	async #writeRemote(
+		fetched: { url: string; checksum: string; location: RemoteEditLocation },
+		request: EditWriteRequest,
+		call: EditCall,
+		signal?: AbortSignal,
+	): Promise<EditWriteResponse> {
+		const remote = InternalUrlRouter.instance().remoteEdit(fetched.url);
+		if (!remote) throw new ToolError(`${fetched.url} is no longer editable`, { path: request.displayPath });
+		if (request.op !== "update" || request.content === undefined) {
+			throw new ToolError(updateOnlyRefusal(remote.scheme, request.op, fetched.url), { path: request.displayPath });
+		}
+		const context = await this.#targetContext(call, signal);
+		try {
+			await remote.hooks.update(remote.url, request.content, fetched.checksum, {
+				...sessionWriteContext(this.session, { signal }),
+				sshHosts: context.sshHosts,
+				expectedRemoteEditLocation: fetched.location,
+			});
+		} catch (error) {
+			if (error instanceof RemoteEditConflictError)
+				throw new ToolError(`${error.message} Re-read ${fetched.url} and retry the edit.`, {
+					path: request.displayPath,
+				});
+			throw error;
+		}
+		fetched.checksum = posixCksum(new TextEncoder().encode(request.content));
+		await this.#refreshRemoteMirror(fetched.location, request.content);
+		const diagnostics =
+			request.flushLsp && request.lspBatchId
+				? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
+				: undefined;
+		return { written: request.content, diagnosticsJson: diagnostics ? JSON.stringify(diagnostics) : undefined };
+	}
+
+	async #write(request: EditWriteRequest, call: EditCall, signal?: AbortSignal): Promise<EditWriteResponse> {
+		const fetched = call.fetched.get(request.path);
+		if (fetched && request.op === "update") return this.#writeRemote(fetched, request, call, signal);
+		const source = call.internalTargets.get(request.path);
+		const destination = request.moveTo ? call.internalTargets.get(request.moveTo) : undefined;
+		if (
+			source ||
+			destination ||
+			isHostBackedEditTargetPath(request.path) ||
+			(request.moveTo && isHostBackedEditTargetPath(request.moveTo))
+		) {
+			if (!source || (request.op === "move" && !destination))
 				throw new ToolError("Remote/local edit moves are not supported", { path: request.displayPath });
-			}
 			const written = await applyInternalEditWrite(
 				source,
 				request,
-				await this.#targetContext(state, signal),
+				await this.#targetContext(call, signal),
 				destination,
 			);
-			return { written };
+			if (source.remoteLocation && (request.op === "delete" || request.op === "move")) {
+				const oldMirror = remoteMirrorPath(source.remoteLocation);
+				try {
+					await removeRemoteMirror(source.remoteLocation);
+				} catch (error) {
+					logger.warn("Remote source committed but its mirror could not be removed", {
+						url: source.displayPath,
+						error: String(error),
+					});
+				}
+				if (oldMirror) getEditStore(this.session).invalidate(oldMirror);
+			}
+			const location = destination?.remoteLocation ?? (request.op === "delete" ? undefined : source.remoteLocation);
+			if (location && request.content !== undefined) await this.#refreshRemoteMirror(location, request.content);
+			const diagnostics =
+				request.flushLsp && request.lspBatchId
+					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
+					: undefined;
+			return { written, diagnosticsJson: diagnostics ? JSON.stringify(diagnostics) : undefined };
 		}
-
+		const unfetched = remoteMirrorUrl(request.path);
+		if (unfetched !== undefined) {
+			throw new ToolError(`${unfetched} was not fetched for this edit; re-read it and retry the edit.`, {
+				path: request.path,
+			});
+		}
+		const journaled = this.session.recordFileChange !== undefined;
+		const before = journaled ? await readSnapshot(request.path) : undefined;
+		const journal = (file: string, after: string | null, snapshot: FileSnapshot | undefined = before) => {
+			if (!snapshot) return;
+			this.session.recordFileChange?.({
+				path: file,
+				tool: "edit",
+				before: snapshot.text,
+				after,
+			});
+		};
 		if (request.op === "delete") {
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
+			journal(request.path, null);
 			if (this.session.enableLsp ?? true) {
 				await notifyWorkspaceWatchedFiles(
 					this.session.cwd,
@@ -854,7 +1439,6 @@ export class EditTool implements AgentTool<TInput> {
 					signal,
 				);
 			}
-			invalidateFsScanAfterDelete(request.path);
 			this.session.bumpFileMutationVersion?.(request.path);
 			const diagnostics =
 				request.flushLsp && request.lspBatchId
@@ -874,9 +1458,14 @@ export class EditTool implements AgentTool<TInput> {
 			if (!request.moveTo) {
 				throw new ToolError("Native edit move request omitted destination", { path: request.path });
 			}
+			const mode = await movedFileMode(request.path);
+			const destination = journaled ? await readSnapshot(request.moveTo) : undefined;
 			await mkdirAllowingFallback(path.dirname(request.moveTo));
 			await writeFileWithFallback(request.moveTo, request.content);
+			if (mode !== undefined) await chmodMovedFile(request.moveTo, mode);
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
+			journal(request.path, null);
+			journal(request.moveTo, request.content, destination);
 			if (this.session.enableLsp ?? true) {
 				await notifyWorkspaceWatchedFiles(
 					this.session.cwd,
@@ -887,7 +1476,6 @@ export class EditTool implements AgentTool<TInput> {
 					signal,
 				);
 			}
-			invalidateFsScanAfterRename(request.path, request.moveTo);
 			this.session.bumpFileMutationVersion?.(request.path);
 			this.session.bumpFileMutationVersion?.(request.moveTo);
 			const diagnostics =
@@ -907,7 +1495,10 @@ export class EditTool implements AgentTool<TInput> {
 			request.content,
 			signal,
 		);
-		if (bridge) return { written: bridge.text };
+		if (bridge) {
+			journal(request.path, bridge.text);
+			return { written: bridge.text };
+		}
 
 		// The pre-image is the only way to tell "the write never landed" from
 		// "something else rewrote the file"; a stat cannot (coarse mtimes).
@@ -941,7 +1532,9 @@ export class EditTool implements AgentTool<TInput> {
 		if (preWriteBytes !== undefined) {
 			// Fail when a content-changing write left disk at the pre-image. Compare
 			// post vs pre first (native memcmp, usually a length mismatch) so the
-			// requested content is only encoded when disk really is unchanged.
+			// expected final content is only encoded when disk really is unchanged.
+			// A formatter may restore the pre-image even though the request changed it.
+			const expectedContent = diagnostics.formatted ? diagnostics.finalContent : request.content;
 			let postWriteBytes: Uint8Array | undefined;
 			try {
 				postWriteBytes = await Bun.file(request.path).bytes();
@@ -951,8 +1544,8 @@ export class EditTool implements AgentTool<TInput> {
 			if (
 				postWriteBytes !== undefined &&
 				bytesEqual(postWriteBytes, preWriteBytes) &&
-				(Buffer.byteLength(request.content, "utf8") !== preWriteBytes.byteLength ||
-					!bytesEqual(Buffer.from(request.content, "utf8"), preWriteBytes))
+				(Buffer.byteLength(expectedContent, "utf8") !== preWriteBytes.byteLength ||
+					!bytesEqual(Buffer.from(expectedContent, "utf8"), preWriteBytes))
 			) {
 				throw new ToolError(
 					`edit appeared successful but file content did not change on disk: ${request.displayPath}`,
@@ -961,8 +1554,8 @@ export class EditTool implements AgentTool<TInput> {
 			}
 		}
 
-		invalidateFsScanAfterWrite(request.path);
 		if (!began) this.session.bumpFileMutationVersion?.(request.path);
+		journal(request.path, diagnostics.finalContent);
 		return {
 			written: diagnostics.finalContent,
 			diagnosticsJson: diagnostics.diagnostics ? JSON.stringify(diagnostics.diagnostics) : undefined,

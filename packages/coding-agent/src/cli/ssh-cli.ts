@@ -6,9 +6,14 @@
 
 import { getSSHConfigPath } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import type { SSHHostConfig } from "../capability/ssh";
 import { t } from "../i18n";
-import { addSSHHost, readSSHConfigFile, removeSSHHost, type SSHConfigFile } from "../ssh/config-writer";
+import {
+	addSSHHost,
+	readSSHConfigFile,
+	removeSSHHost,
+	type SSHConfigFile,
+	type SSHHostConfig,
+} from "../ssh/config-writer";
 import { assertProxyJumpPasswordCompatible, normalizeProxyJump } from "../ssh/utils";
 
 // =============================================================================
@@ -85,7 +90,9 @@ async function handleAdd(cmd: SSHCommandArgs): Promise<void> {
 		proxyJump = cmd.flags.proxyJump === undefined ? undefined : normalizeProxyJump(cmd.flags.proxyJump);
 		assertProxyJumpPasswordCompatible(proxyJump, password);
 	} catch (err) {
-		process.stdout.write(chalk.red(`Error: ${err instanceof Error ? err.message : String(err)}\n`));
+		process.stdout.write(
+			chalk.red(`${t("Error: {message}", { message: err instanceof Error ? err.message : String(err) })}\n`),
+		);
 		process.exitCode = 1;
 		return;
 	}
@@ -102,10 +109,11 @@ async function handleAdd(cmd: SSHCommandArgs): Promise<void> {
 		return;
 	}
 
-	// Validate port if provided
+	let port: number | undefined;
 	if (cmd.flags.port !== undefined) {
-		const port = Number.parseInt(cmd.flags.port, 10);
-		if (Number.isNaN(port) || port < 1 || port > 65535) {
+		const value = cmd.flags.port.trim();
+		port = Number(value);
+		if (!/^\d+$/.test(value) || !Number.isSafeInteger(port) || port < 1 || port > 65535) {
 			process.stdout.write(chalk.red(`${t("Error: Port must be an integer between 1 and 65535")}\n`));
 			process.exitCode = 1;
 			return;
@@ -114,7 +122,7 @@ async function handleAdd(cmd: SSHCommandArgs): Promise<void> {
 
 	const hostConfig: SSHHostConfig = { host };
 	if (cmd.flags.user) hostConfig.username = cmd.flags.user;
-	if (cmd.flags.port) hostConfig.port = Number.parseInt(cmd.flags.port, 10);
+	if (port !== undefined) hostConfig.port = port;
 	if (cmd.flags.key) hostConfig.keyPath = cmd.flags.key;
 	if (password) hostConfig.password = password;
 	if (proxyJump) hostConfig.proxyJump = proxyJump;
@@ -128,7 +136,9 @@ async function handleAdd(cmd: SSHCommandArgs): Promise<void> {
 		await addSSHHost(filePath, name, hostConfig);
 		process.stdout.write(chalk.green(`${t('Added SSH host "{name}" to {scope} config', { name, scope })}\n`));
 	} catch (err) {
-		process.stdout.write(chalk.red(`Error: ${err instanceof Error ? err.message : String(err)}\n`));
+		process.stdout.write(
+			chalk.red(`${t("Error: {message}", { message: err instanceof Error ? err.message : String(err) })}\n`),
+		);
 		process.exitCode = 1;
 	}
 }
@@ -149,7 +159,9 @@ async function handleRemove(cmd: SSHCommandArgs): Promise<void> {
 		await removeSSHHost(filePath, name);
 		process.stdout.write(chalk.green(`${t('Removed SSH host "{name}" from {scope} config', { name, scope })}\n`));
 	} catch (err) {
-		process.stdout.write(chalk.red(`Error: ${err instanceof Error ? err.message : String(err)}\n`));
+		process.stdout.write(
+			chalk.red(`${t("Error: {message}", { message: err instanceof Error ? err.message : String(err) })}\n`),
+		);
 		process.exitCode = 1;
 	}
 }

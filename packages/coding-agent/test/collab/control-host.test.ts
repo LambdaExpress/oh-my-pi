@@ -1,19 +1,29 @@
 /**
- * Contract tests for the core-mode control room and session registry
- * (multi-session core): hello/list/create/resume over the control room,
+ * Contract tests for the desktop RPC control room and session registry
+ * (concurrent desktop sessions): hello/list/create/resume over the control room,
  * read-only enforcement for peers without the write token, per-session agent
  * scoping in the session rooms, and the registry's failure cleanup.
  *
  * Runs over the real local relay server (dual rooms: control + a session
  * room) with real AES-GCM sealing — only AgentSession/SessionManager are
- * fakes (model is always undefined; collab never needs an LLM). The relay
+ * doubles for the borrowed primary and real private SDK sessions for created children. The relay
  * room the initial session and any registry-created session host is real, so
  * the created deep link is provably usable by a plain guest.
  */
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { startDesktopHost, type DesktopHost } from "@oh-my-pi/pi-coding-agent/collab/desktop-host";
+import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { __saveDirsForTests, getHistoryDbPath, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
+import { LEAN_STARTUP, LeanSessionKit } from "../helpers/sdk-lean-session";
+import { joinRawGuest, runDeferred } from "../helpers/tcodingagen21";
+import { sonnet } from "../helpers/t-agent-session-7";
 import { ControlHost } from "@oh-my-pi/pi-coding-agent/collab/control-host";
 import { importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
 import { CollabHost } from "@oh-my-pi/pi-coding-agent/collab/host";
@@ -23,8 +33,9 @@ import { COLLAB_PROTO, type CollabFrame, parseCollabLink } from "@oh-my-pi/pi-co
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { SessionRegistry } from "@oh-my-pi/pi-coding-agent/collab/session-registry";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Settings } from "../../src/config/settings";
 import * as sdk from "../../src/sdk";
 import { EventBus } from "../../src/utils/event-bus";
@@ -50,6 +61,7 @@ function makeSessionDouble(sessionManager: SessionManager): AgentSession {
 		settings: Settings.isolated(),
 		isStreaming: false,
 		isAborting: false,
+		isRunActive: false,
 		isSessionTransitioning: false,
 		waitForSessionTransition: async () => {},
 		queuedMessageCount: 0,
@@ -81,6 +93,10 @@ function makeSessionManagerDouble(id: string, sessionFile: string, cwd: string):
 		getCwd: () => cwd,
 		getSessionDir: () => path.dirname(sessionFile),
 		getSessionFile: () => sessionFile,
+		getEntries: () => [],
+		ensureOnDisk: async () => {
+			await fs.access(sessionFile);
+		},
 		snapshotForReplication: () => ({
 			header: { type: "session", id, timestamp: new Date().toISOString(), cwd },
 			entries: [],
@@ -99,10 +115,8 @@ function makeHostContext(session: AgentSession, sessionManager: SessionManager, 
 		eventBus,
 		statusLine: {
 			setCollabStatus: () => {},
-			invalidate: () => {},
-			getCachedContextBreakdown: () => ({ usedTokens: 0, contextWindow: 0 }),
+			facts: () => ({ context: { tokens: 0, window: 0 } }),
 		},
-		ui: { requestRender: () => {} },
 		showStatus: () => {},
 		updatePendingMessagesDisplay: () => {},
 		collabHost: undefined,
@@ -205,6 +219,10 @@ let server: LocalServer;
 let webDistDir: string;
 let harness: Harness | undefined;
 const guestCleanups: (() => void)[] = [];
+const registryManagers = new Set<SessionManager>();
+const registryKits: LeanSessionKit[] = [];
+let restoreControlDirs: () => void;
+let controlHistoryPath: string;
 
 async function setupHarness(): Promise<Harness> {
 	const sessionDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-core-ctrl-"));
@@ -222,7 +240,7 @@ async function setupHarness(): Promise<Harness> {
 	const registry = new SessionRegistry({
 		relayUrl: server.relayUrl,
 		webLinkBase: server.webLinkBase,
-		baseSessionOptions: {},
+		baseSessionOptions: { cwd: sessionDir, agentDir: sessionDir },
 		sessionDir,
 		agentDir: path.join(sessionDir, "agent"),
 	});
@@ -264,59 +282,65 @@ async function teardownHarness(target: Harness | undefined): Promise<void> {
 	} catch {
 		// Best-effort teardown; never mask the test result.
 	}
+	for (const manager of registryManagers) await manager.close();
+	registryManagers.clear();
 	await fs.rm(target.sessionDir, { recursive: true, force: true });
 }
 
-/**
- * Replace createAgentSession with a double returning the shape the registry
- * consumes: a fake session whose sessionManager and agent scope come from the
- * options the registry injected (mirroring the sdk's `scopeId = agentScopeId
- * ?? sessionManager.getSessionId()`), so the provisioned CollabHost and the
- * registry's entry agree on the session id and agent scope. The registry
- * imports createAgentSession as a named export, and Bun's ESM namespace is
- * live, so spying on the module namespace intercepts the registry's calls.
- */
+/** Capture the registry's real SDK-created sessions, with every discovery/model/credential path private. */
 function spyOnCreateAgentSession(): { created: Array<{ id: string; session: AgentSession }> } {
 	const created: Array<{ id: string; session: AgentSession }> = [];
+	const kit = new LeanSessionKit("control-created-session-", { keys: ["anthropic"] });
+	registryKits.push(kit);
+	const create = sdk.createAgentSession;
 	vi.spyOn(sdk, "createAgentSession").mockImplementation(async options => {
-		if (!options) throw new Error("test spy: expected registry-injected options");
-		const manager = options.sessionManager;
-		if (!manager) throw new Error("test spy: expected a registry-injected sessionManager");
-		const session = makeSessionDouble(manager);
-		created.push({ id: manager.getSessionId(), session });
-		return {
-			session,
-			eventBus: new EventBus(),
-			setToolUIContext: () => {},
-			extensionsResult: {} as unknown as sdk.CreateAgentSessionResult["extensionsResult"],
-			mcpManager: undefined,
-		};
+		if (!options?.sessionManager) throw new Error("Expected the registry-owned session manager");
+		registryManagers.add(options.sessionManager);
+		const result = await create({
+			...LEAN_STARTUP,
+			...options,
+			cwd: options.sessionManager.getCwd(),
+			agentDir: kit.dir.path(),
+			authStorage: kit.authStorage,
+			modelRegistry: kit.modelRegistry,
+			settings: Settings.isolated({ "memory.backend": "off", "compaction.enabled": false }),
+			model: sonnet(),
+		});
+		kit.sessions.push(result.session);
+		created.push({ id: options.sessionManager.getSessionId(), session: result.session });
+		return result;
 	});
 	return { created };
 }
 
 // ── Suite ──────────────────────────────────────────────────────────────────
 
-describe("control room + session registry (multi-session core)", () => {
+describe("control room + session registry (concurrent desktop sessions)", () => {
 	beforeAll(async () => {
+		restoreControlDirs = __saveDirsForTests();
 		webDistDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-core-ctrl-web-"));
-		await fs.writeFile(path.join(webDistDir, "index.html"), "<html>core control test</html>");
+		await fs.writeFile(path.join(webDistDir, "index.html"), "<html>control test</html>");
+		setAgentDir(webDistDir);
+		controlHistoryPath = getHistoryDbPath();
 		server = startLocalServer({ webDistDir });
 	});
 
 	afterEach(async () => {
 		for (const cleanup of guestCleanups.splice(0).reverse()) cleanup();
 		await teardownHarness(harness);
+		for (const kit of registryKits.splice(0)) {
+			closeModelCache(kit.dir.join("models.db"));
+			await kit[Symbol.asyncDispose]();
+		}
 		harness = undefined;
 		vi.restoreAllMocks();
-		// The global registry is process-wide; every host subscribed to it
-		// during start and unsubscribed during teardown above, so resetting
-		// here leaves no listener dangling for the next test.
-		AgentRegistry.resetGlobalForTests();
 	});
 
 	afterAll(async () => {
-		server.stop();
+		await server.stop();
+		closeSessionIndex(controlHistoryPath);
+		HistoryStorage.close(controlHistoryPath);
+		restoreControlDirs();
 		await fs.rm(webDistDir, { recursive: true, force: true });
 	});
 
@@ -364,7 +388,9 @@ describe("control room + session registry (multi-session core)", () => {
 		expect(createdFrame.op).toBe("created");
 		expect(created).toHaveLength(1);
 		expect(createdFrame.id).toBe(created[0]!.id);
-		expect(createdFrame.link).toContain("ws://");
+		const parsedLink = parseCollabLink(createdFrame.link);
+		if ("error" in parsedLink) throw new Error(parsedLink.error);
+		expect(parsedLink.wsUrl.startsWith(server.relayUrl)).toBe(true);
 
 		// The created link must hand a plain guest a real session room.
 		const sessionGuest = await joinRoom(createdFrame.link, "joiner");
@@ -470,6 +496,7 @@ describe("control room + session registry (multi-session core)", () => {
 			if (!options) throw new Error("test spy: expected registry-injected options");
 			const manager = options.sessionManager;
 			if (!manager) throw new Error("test spy: expected a registry-injected sessionManager");
+			registryManagers.add(manager);
 			failedIds.push(manager.getSessionId());
 			throw new Error("provider unavailable");
 		});
@@ -489,5 +516,125 @@ describe("control room + session registry (multi-session core)", () => {
 		// list still shows only the initial session.
 		const sessions = await harness.registry.list();
 		expect(sessions.map(s => s.id)).toEqual([INITIAL_SESSION_ID]);
+	});
+});
+
+// Unlike the control-plane doubles above, these consumers host a real lazy manager and real SDK children.
+describe("DesktopHost persisted session ownership", () => {
+	let kit: LeanSessionKit;
+	let daemon: IsolatedDaemon;
+	let primary: AgentSession;
+	let manager: SessionManager;
+	let desktop: DesktopHost | undefined;
+	let restoreDirs: () => void;
+	let historyPath: string;
+
+	beforeEach(async () => {
+		daemon = await IsolatedDaemon.create();
+		kit = new LeanSessionKit("desktop-persistence-", { keys: ["anthropic"] });
+		restoreDirs = __saveDirsForTests();
+		setAgentDir(kit.dir.path());
+		historyPath = getHistoryDbPath();
+		manager = SessionManager.create(kit.dir.path(), kit.dir.join("sessions"));
+		primary = new AgentSession({
+			agent: new Agent({ initialState: { systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: manager,
+			settings: Settings.isolated({ "memory.backend": "off", "compaction.enabled": false }),
+			modelRegistry: kit.modelRegistry,
+		});
+		desktop = undefined;
+	});
+
+	afterEach(async () => {
+		try {
+			await runDeferred();
+			await desktop?.stop();
+			await primary.dispose();
+			await manager.close();
+		} finally {
+			closeSessionIndex(historyPath);
+			HistoryStorage.close(historyPath);
+			closeModelCache(kit.dir.join("models.db"));
+			restoreDirs();
+			await kit[Symbol.asyncDispose]();
+			await daemon.dispose();
+			vi.restoreAllMocks();
+		}
+	});
+
+	async function start() {
+		desktop = await startDesktopHost(primary, {
+			sessionOptions: {
+				...LEAN_STARTUP,
+				cwd: kit.dir.path(),
+				agentDir: kit.dir.path(),
+				authStorage: kit.authStorage,
+				modelRegistry: kit.modelRegistry,
+				sessionManager: manager,
+				settings: primary.settings,
+				model: sonnet(),
+				toolNames: ["read"],
+			},
+		});
+		desktop.startupComplete();
+		const control = await joinRawGuest(desktop.controlLink, { control: true, name: "desktop-controller" });
+		await control.expect("ctrl-welcome");
+		return control;
+	}
+
+	it("materializes a truly lazy primary before hosting/listing and does not dispose the borrowed session", async () => {
+		const file = manager.getSessionFile();
+		if (!file) throw new Error("Expected an allocated lazy session path");
+		expect(await Bun.file(file).exists()).toBe(false);
+		const dispose = vi.spyOn(primary, "dispose");
+		const close = vi.spyOn(manager, "close");
+		const control = await start();
+		const header = (await loadEntriesFromFile(file)).find(entry => entry.type === "session");
+		expect(header).toMatchObject({ type: "session", id: manager.getSessionId(), cwd: kit.dir.path() });
+		control.send({ t: "ctrl-list" });
+		const listed = await control.until("ctrl-sessions");
+		expect(listed.sessions).toContainEqual(
+			expect.objectContaining({
+				id: manager.getSessionId(),
+				link: desktop!.sessionLink,
+				messageCount: 0,
+				running: true,
+			}),
+		);
+
+		await fs.rm(file);
+		control.send({ t: "ctrl-list" });
+		let after = await control.until("ctrl-sessions");
+		while (after.sessions.some(entry => entry.id === manager.getSessionId()))
+			after = await control.until("ctrl-sessions");
+		expect(after.sessions).toEqual([]);
+		const stopped = control.until("ctrl-bye");
+		await desktop!.stop();
+		await stopped;
+		expect(dispose.mock.calls.length).toBe(0);
+		expect(close.mock.calls.length).toBe(0);
+	});
+
+	it("creates a real resumable SDK child and returns its same live room on resume", async () => {
+		const control = await start();
+		control.send({ t: "ctrl-create" });
+		const created = await control.until("ctrl-session");
+		expect(created.op).toBe("created");
+		expect(created.id).not.toBe(manager.getSessionId());
+		const child = await joinRawGuest(created.link, { name: "real-child-reader" });
+		const welcome = await child.expect("welcome");
+		expect(welcome.header.id).toBe(created.id);
+		control.send({ t: "ctrl-list" });
+		const listed = await control.until("ctrl-sessions");
+		expect(listed.sessions).toContainEqual(
+			expect.objectContaining({ id: created.id, link: created.link, running: true, messageCount: 0 }),
+		);
+		const headers: unknown[] = [];
+		for await (const file of new Bun.Glob("*.jsonl").scan({ cwd: manager.getSessionDir(), absolute: true }))
+			headers.push((await loadEntriesFromFile(file)).find(entry => entry.type === "session"));
+		expect(headers).toContainEqual(expect.objectContaining({ type: "session", id: created.id }));
+		control.send({ t: "ctrl-resume", id: created.id });
+		const resumed = await control.until("ctrl-session");
+		expect(resumed).toMatchObject({ op: "resumed", id: created.id, link: created.link });
 	});
 });

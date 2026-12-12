@@ -427,7 +427,7 @@
 	background: var(--err);
 }
 
-/* Upstream join-link privacy notice, using the fork's connection-card tokens. */
+/* Join-link privacy notice. */
 .sh-connect-foot {
 	display: flex;
 	align-items: flex-start;

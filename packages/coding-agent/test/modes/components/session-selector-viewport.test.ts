@@ -1,73 +1,150 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { afterAll, describe, expect, it } from "bun:test";
+import type { SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import { SgrState } from "@oh-my-pi/pi-tui/text/ansi";
+import { type MountedSessionSelector, mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
+import { until } from "../../helpers/fake-clock";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
-beforeAll(() => {
-	initTheme();
-});
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
-// Titled sessions are the tallest item (title + preview + metadata + blank = 4
-// lines), so they are the worst case for viewport overflow.
-function makeTitledSessions(count: number): SessionInfo[] {
-	return Array.from({ length: count }, (_, i) => ({
-		path: `/work/TITLE_${i}.jsonl`,
-		id: `id-${i}`,
-		cwd: "/work",
-		title: `TITLE_${i}`,
-		created: new Date("2024-01-01T00:00:00Z"),
-		modified: new Date("2024-01-02T00:00:00Z"),
-		messageCount: 1,
-		size: 1024,
-		firstMessage: `body content ${i}`,
-		allMessagesText: `body content ${i}`,
-	}));
-}
-
-function makeSelector(rows: number): SessionSelectorComponent<SessionInfo> {
-	return new SessionSelectorComponent(
-		makeTitledSessions(50),
-		() => {},
-		() => {},
-		() => {},
-		{ getTerminalRows: () => rows },
+function makeTitledSessions(count: number): SessionSelectorEntry[] {
+	return Array.from({ length: count }, (_, i) =>
+		sessionEntry(`id-${i}`, `TITLE_${i}`, new Date(Date.UTC(2024, 0, 1) - i * 60_000).toISOString(), {
+			path: `/work/TITLE_${i}.jsonl`,
+		}),
 	);
 }
 
-/** Number of session entries actually shown (one title line per visible entry). */
-function visibleEntries(lines: readonly string[]): number {
-	return lines.filter(line => line.includes("TITLE_")).length;
+function makeSelector(rows: number, currentSessionPath?: string): MountedSessionSelector {
+	const sessions = makeTitledSessions(50);
+	return mountSessionSelector(
+		{ sessions, ...(currentSessionPath ? { currentSessionPath } : {}) },
+		{ columns: 80, rows },
+	);
 }
 
-describe("SessionSelectorComponent viewport fit", () => {
-	it("never renders more lines than the terminal has rows", () => {
-		// 80-col width keeps titles/metadata on one line each. Regression: with a
-		// hardcoded window the picker emitted ~30 lines and pushed its header and
-		// search box off the top of a typical viewport (issue: /resume overflow).
-		for (const rows of [20, 24, 30, 44, 60]) {
-			const lines = makeSelector(rows).render(80);
-			expect(lines.length).toBeLessThanOrEqual(rows);
+/** Titles of the session rows on screen. */
+function visibleTitles(picker: MountedSessionSelector): string[] {
+	return [...picker.screen().matchAll(/TITLE_\d+/g)].map(match => match[0]);
+}
+
+describe("session selector viewport", () => {
+	it.each(["confirm", "cancel"] as const)("keeps the header pinned after a delete dialog %s", async outcome => {
+		let deleted = false;
+		const picker = mountSessionSelector(
+			{
+				sessions: makeTitledSessions(20),
+				fillHeight: true,
+				onDelete: async () => {
+					deleted = true;
+					return true;
+				},
+			},
+			{ columns: 80, rows: 24 },
+		);
+		try {
+			const before = picker.term.screen().findIndex(row => row.includes("Resume Session"));
+			expect(before).toBeGreaterThanOrEqual(0);
+			picker.press("delete");
+			picker.screen();
+			picker.press(outcome === "confirm" ? "enter" : "escape");
+			for (let i = 0; i < 8; i++) await Promise.resolve();
+			const after = picker.term.screen().findIndex(row => row.includes("Resume Session"));
+			expect(after).toBe(before);
+			expect(deleted).toBe(outcome === "confirm");
+			expect(picker.screen()).not.toContain("Delete session?");
+		} finally {
+			picker.term.dispose();
+		}
+	});
+
+	it("keeps a wrapped delete title inside a narrow picker without retiring its header", () => {
+		const title = "a-very-very-very-very-long-session-title-that-must-wrap-on-a-narrow-terminal";
+		const picker = mountSessionSelector(
+			{
+				sessions: [sessionEntry("long", title, "2024-01-05"), ...makeTitledSessions(10)],
+				fillHeight: true,
+				onDelete: async () => true,
+			},
+			{ columns: 30, rows: 24 },
+		);
+		try {
+			const before = picker.term.screen().findIndex(row => row.includes("Resume Session"));
+			expect(before).toBeGreaterThanOrEqual(0);
+			picker.press("delete");
+			picker.screen();
+			expect((picker.term.fullscreen() ?? picker.term.rows()).length).toBeLessThanOrEqual(24);
+			expect(picker.term.screen().findIndex(row => row.includes("Resume Session"))).toBe(before);
+			picker.press("escape");
+			expect(picker.term.screen().findIndex(row => row.includes("Resume Session"))).toBe(before);
+		} finally {
+			picker.term.dispose();
 		}
 	});
 
 	it("shows at least two entries and grows the window with the viewport", () => {
-		const small = visibleEntries(makeSelector(24).render(80));
-		const large = visibleEntries(makeSelector(44).render(80));
+		const smallPicker = makeSelector(24);
+		const small = visibleTitles(smallPicker).length;
+		smallPicker.term.dispose();
+		const largePicker = makeSelector(44);
+		const large = visibleTitles(largePicker).length;
+		largePicker.term.dispose();
 		expect(small).toBeGreaterThanOrEqual(2);
 		expect(large).toBeGreaterThan(small);
 	});
 
-	it("defaults to a viewport-safe window when no row getter is provided", () => {
-		const selector = new SessionSelectorComponent(
-			makeTitledSessions(50),
-			() => {},
-			() => {},
-			() => {},
-			{},
-		);
-		const lines = selector.render(80);
-		// Default fallback is 24 rows; the picker must still fit it.
-		expect(lines.length).toBeLessThanOrEqual(24);
-		expect(visibleEntries(lines)).toBeGreaterThanOrEqual(2);
+	it("highlights the matched words in titles and in the later message that explains a result", async () => {
+		const title = sessionEntry("title", "Recover missing signal", "2024-01-03");
+		const later = sessionEntry("later", "Investigate errors", "2024-01-02", {
+			firstMessage: "An unrelated opening",
+			allMessagesText: "An unrelated opening\nCheck the signal from the receiver",
+		});
+		const picker = mountSessionSelector({ sessions: [title, later] });
+		try {
+			picker.term.type("signal");
+			await until(() => picker.screen().includes("receiver"), "the matching passage");
+			for (const before of ["missing", "Check"]) {
+				const line = picker.term.rows().find(row => row.includes(before));
+				expect(line).toBeDefined();
+				const matched = line!.indexOf("signal");
+				expect(matched).toBeGreaterThan(line!.indexOf(before));
+				const restStyle = new SgrState().feed(line!.slice(0, line!.indexOf(before))).open();
+				const hitStyle = new SgrState().feed(line!.slice(0, matched)).open();
+				expect(hitStyle).not.toBe(restStyle);
+			}
+			expect(picker.screen()).not.toContain("An unrelated opening");
+		} finally {
+			picker.term.dispose();
+		}
+	});
+
+	it("jumps to the first and last result on Home and End, a typed query included", () => {
+		const picker = makeSelector(24);
+		try {
+			picker.press("end");
+			expect(picker.enter()?.id).toBe("id-49");
+			picker.press("home");
+			expect(picker.enter()?.id).toBe("id-0");
+			picker.press(..."TITLE_4");
+			picker.press("end");
+			expect(picker.enter()?.id).toBe("id-49");
+			picker.press("home");
+			expect(picker.enter()?.id).toBe("id-4");
+		} finally {
+			picker.term.dispose();
+		}
+	});
+
+	it("opens with a pre-selected current session in the window, with its neighbours", () => {
+		const picker = makeSelector(24, "/work/TITLE_10.jsonl");
+		try {
+			const visible = visibleTitles(picker);
+			expect(visible).toContain("TITLE_10");
+			expect(visible).toContain("TITLE_9");
+			expect(visible).toContain("TITLE_11");
+		} finally {
+			picker.term.dispose();
+		}
 	});
 });

@@ -1,36 +1,30 @@
 /**
  * report_issue — local QA capture for unexpected tool behavior.
  *
- * The write tool dispatches structured Markdown to `xd://report_issue`.
- * Reports are written synchronously to {@link REPORT_ISSUE_DIRECTORY} with
- * runtime metadata so a later maintainer can reproduce the failure.
+ * The mounted `report_issue` command writes complete Markdown reports synchronously to
+ * {@link REPORT_ISSUE_DIRECTORY}, with runtime metadata and a flushed UTF-8 file.
+ * New reports require no sharing consent and never enter the remote grievance queue.
  *
- * The SQLite grievance and remote-push exports below remain available for
- * managing legacy queued reports through the `omp grievances` CLI. New
- * `report_issue` writes never enter that queue or require sharing consent.
- *
- * The legacy queue is enabled by default (`dev.autoqa` defaults to true);
- * `PI_AUTO_QA=0` or an explicit `dev.autoqa: false` short-circuits injection
- * entirely. Shipping queued rows requires the user's persisted sharing consent
- * (`dev.autoqaConsent`, read live on every call), or `PI_AUTO_QA_PUSH=1` in
- * non-interactive environments where the consent dialog never fires. A flush
- * POSTs pending rows and marks them pushed on HTTP 2xx; rows the collector
- * permanently refuses (400/413/422) are isolated by bisecting the batch and
- * parked with the server's error, so a single bad row can't block the queue.
- * Device execution is never blocked on the network and never throws.
+ * The queue and consent exports below remain for explicit legacy `omp grievances` operations.
+ * A user-driven flush still honors persisted sharing consent or an explicit bypass,
+ * isolates permanently refused rows, and leaves transient failures queued.
  */
+import { type } from "@oh-my-pi/omptype";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
+import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { $env, $flag, getAutoQaDbPath, getInstallId, logger, VERSION } from "@oh-my-pi/pi-utils";
-import type { Settings } from "..";
-import type { ToolSession } from "./index";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import type { XdevDispatch } from "./xdev";
-import { REPORT_ISSUE_DEVICE_NAME, REPORT_ISSUE_DEVICE_PATH } from "@oh-my-pi/pi-tui/tools/report-tool-issue";
-import { truncateHeadBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import type { Settings } from "../config/settings";
+import { CREDENTIAL_PATTERNS } from "../secrets/patterns";
+import type { Tool, ToolSession } from "./index";
+import { ToolError } from "./tool-errors";
+import { REPORT_ISSUE_COMMAND_NAME } from "./report-issue-command";
+import { toolCommandCallName } from "./tool-commands";
+import { truncateHeadBytes } from "./streaming-output";
 
 import { cfgDevAutoqa, cfgDevAutoqaConsent, cfgDevAutoqaPushEndpoint, cfgDevAutoqaPushToken } from "./settings";
 
@@ -60,18 +54,11 @@ const REPORT_ISSUE_TEMPLATE = `<tool-name>
 ## Context
 <cwd, relevant prior state, environment, frequency, and redacted evidence>`;
 
-/** Usage text for `read xd://report_issue`. */
-export function reportIssueDeviceUsage(): string {
-	return `Write structured Markdown as plain text to ${REPORT_ISSUE_DEVICE_PATH}. Replace every placeholder in this template:\n${REPORT_ISSUE_TEMPLATE}`;
-}
+const REPORT_ISSUE_USAGE = `report_issue requires a tool name and complete Markdown report. Replace every placeholder:\n${REPORT_ISSUE_TEMPLATE}`;
 
-/** Whether a tool call writes to `xd://report_issue`. */
+/** Whether a tool call runs `report_issue`, directly or as a `bash` command. */
 export function isReportIssueToolCall(toolCall: { name: string; arguments?: Record<string, unknown> }): boolean {
-	if (toolCall.name !== "write") return false;
-	const args = toolCall.arguments;
-	const path =
-		typeof args?.path === "string" ? args.path : typeof args?.file_path === "string" ? args.file_path : undefined;
-	return path === REPORT_ISSUE_DEVICE_PATH || path === `${REPORT_ISSUE_DEVICE_PATH}/`;
+	return (toolCommandCallName(toolCall) ?? toolCall.name) === REPORT_ISSUE_COMMAND_NAME;
 }
 
 function reportSectionHasContent(report: string, heading: string): boolean {
@@ -95,13 +82,112 @@ function reportSectionHasContent(report: string, heading: string): boolean {
 const MAX_TOOL_BYTES = 128;
 
 /**
- * Clamp a grievance to the collector's field limits.
+ * Remove the user's identity from grievance text. Reports quote paths and
+ * commands verbatim and leave the machine, so the home directory becomes `~`,
+ * and the login name becomes `<user>` in the forms that name the user: a home
+ * path the first rewrite missed (`/c/Users/<user>`, an encoded session dir
+ * `-Users-<user>-`, `~<user>`), a reverse-DNS label (`com.<user>.app`) and
+ * `<user>@host`. Elsewhere the name is left alone: logins such as `will`,
+ * `node`, `bin` or `test` are also words and directory names. `root` names no
+ * one, so only its home is rewritten.
+ */
+function redactUserIdentity(text: string): string {
+	let redacted = text;
+	const home = os.homedir();
+	// Case-insensitive throughout: Windows and default macOS volumes name the
+	// same home in any case (`c:\users\will`), and over-matching another
+	// casing only hides more.
+	if (home.length > 1) {
+		for (const form of new Set([home, home.replaceAll("\\", "/")])) {
+			const pattern = `(?<![\\p{L}\\p{N}_.-])${RegExp.escape(form)}(?![\\p{L}\\p{N}_-]|\\.[\\p{L}\\p{N}])`;
+			redacted = redacted.replace(new RegExp(pattern, "giu"), "~");
+		}
+	}
+	let user: string | undefined;
+	try {
+		user = os.userInfo().username;
+	} catch {
+		// No passwd entry for the uid (some containers): the home rewrite above still applies.
+	}
+	if (user && user !== "root") {
+		const name = RegExp.escape(user);
+		const pattern = new RegExp(
+			`(?<=(?<![\\p{L}\\p{N}])(?:Users|home)[/\\\\-]|~|(?<![\\p{L}\\p{N}])(?:com|org|net|io|dev)\\.)${name}(?![\\p{L}\\p{N}])|(?<![\\p{L}\\p{N}])${name}(?=@)`,
+			"giu",
+		);
+		redacted = redacted.replace(pattern, "<user>");
+	}
+	return redacted;
+}
+
+/**
+ * A `-`/`_` segment this long that mixes letters and digits is an opaque ID
+ * (Drive file, CUID, hash, session key), unless it reads as camel-cased words
+ * and numbers the way identifiers like `utf8ToUtf16Converter` do.
+ */
+const MIN_OPAQUE_SEGMENT = 16;
+const CAMEL_WORDS_RE = /^[A-Za-z][a-z]+(?:[A-Z][a-z]+|\d+)*$/;
+
+function isOpaqueSegment(segment: string): boolean {
+	return (
+		segment.length >= MIN_OPAQUE_SEGMENT &&
+		/\d/.test(segment) &&
+		/[A-Za-z]/.test(segment) &&
+		!CAMEL_WORDS_RE.test(segment)
+	);
+}
+
+/** Loopback and unspecified addresses name no machine; reports discuss the ports on them. */
+function isLocalAddress(ip: string): boolean {
+	return ip.startsWith("127.") || ip === "0.0.0.0" || ip === "::" || ip === "::1";
+}
+
+/**
+ * Identifier rewrites, applied in order. `local://` names and credentials go
+ * first so later rules never see them split into pieces.
+ */
+const IDENTIFIER_RULES: ReadonlyArray<readonly [RegExp, (match: string) => string]> = [
+	[/\blocal:\/\/[^\s"'`,;)\]}>]+/g, () => "local://***"],
+	...CREDENTIAL_PATTERNS.map(
+		({ source, flags }) => [new RegExp(source, `${flags ?? ""}g`), () => "<secret>"] as const,
+	),
+	[/(?<=\b[a-z][\w+.-]*:\/\/)[^\s/?#@]+(?=@)/gi, () => "<credentials>"],
+	[/[\w.%+-]+@(?:[a-z\d-]+\.)+[a-z]{2,}\b/gi, () => "<email>"],
+	[/\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b/gi, () => "<uuid>"],
+	[
+		/(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?!\w|\.\d)/g,
+		ip => (isLocalAddress(ip) ? ip : "<ip>"),
+	],
+	[
+		/(?<![\w:.])[\da-f]{0,4}(?::[\da-f]{0,4}){2,7}(?![\w:])/gi,
+		ip => (net.isIPv6(ip) && !isLocalAddress(ip) ? "<ip>" : ip),
+	],
+	[/(?<![\w:-])[\da-f]{2}([:-])(?:[\da-f]{2}\1){4}[\da-f]{2}(?![\w:-])/gi, () => "<mac>"],
+	[/[\w-]{16,}/g, run => (run.split(/[-_]/).some(isOpaqueSegment) ? "<id>" : run)],
+];
+
+/**
+ * Replace identifiers that name a person, machine, tenant or credential:
+ * `local://` artifact names, credential shapes, URL credentials, emails,
+ * UUIDs, non-loopback IP and MAC addresses, and long opaque IDs.
+ */
+function redactIdentifiers(text: string): string {
+	let redacted = text;
+	for (const [pattern, replace] of IDENTIFIER_RULES) redacted = redacted.replace(pattern, replace);
+	return redacted;
+}
+
+/**
+ * Prepare a grievance for storage and for the collector: redact identifiers
+ * and the user's identity, then clamp to the collector's field limits.
  *
  * An over-long `tool` is prose the model put on line 1 instead of a tool name,
  * so the original line is kept at the head of the report and only the stored
  * name is truncated: nothing is lost and the row stops being a poison pill.
  */
-function clampGrievance(tool: string, report: string): { tool: string; report: string } {
+function normalizeGrievance(rawTool: string, rawReport: string): { tool: string; report: string } {
+	const tool = redactUserIdentity(redactIdentifiers(rawTool));
+	const report = redactUserIdentity(redactIdentifiers(rawReport));
 	if (Buffer.byteLength(tool, "utf8") <= MAX_TOOL_BYTES) return { tool, report };
 	return { tool: truncateHeadBytes(tool, MAX_TOOL_BYTES).text, report: `${tool}\n${report}` };
 }
@@ -110,18 +196,18 @@ function parseReportIssueBody(text: string): { tool: string; report: string } {
 	const body = text.trim();
 	const firstNewline = body.indexOf("\n");
 	if (firstNewline <= 0) {
-		throw new ToolError(`Invalid report format. ${reportIssueDeviceUsage()}`);
+		throw new ToolError(`Invalid report format. ${REPORT_ISSUE_USAGE}`);
 	}
 	const rawTool = body.slice(0, firstNewline).trim();
 	const tool = rawTool.startsWith("<") && rawTool.endsWith(">") ? rawTool.slice(1, -1).trim() : rawTool;
 	const report = body.slice(firstNewline + 1).trim();
 	if (!/^[a-zA-Z0-9_.-]+$/.test(tool) || report.length === 0) {
-		throw new ToolError(`Invalid report format. ${reportIssueDeviceUsage()}`);
+		throw new ToolError(`Invalid report format. ${REPORT_ISSUE_USAGE}`);
 	}
 	const missing = REPORT_ISSUE_REQUIRED_SECTIONS.filter(section => !reportSectionHasContent(report, section));
 	if (missing.length > 0) {
 		throw new ToolError(
-			`Incomplete report; missing non-empty sections: ${missing.join(", ")}. ${reportIssueDeviceUsage()}`,
+			`Incomplete report; missing non-empty sections: ${missing.join(", ")}. ${REPORT_ISSUE_USAGE}`,
 		);
 	}
 	return { tool, report };
@@ -202,7 +288,11 @@ export function isAutoQaEnabled(settings?: Settings): boolean {
 // ───────────────────────────────────────────────────────────────────────────
 
 /**
- * Resolver for the user's "share grievances?" consent.
+ * Resolver for the user's "share grievances?" consent. It receives the
+ * grievance that triggered the prompt — exactly the fields that get recorded
+ * and pushed — so the host can show it before the user decides. Concurrent
+ * reports share one prompt, so the answer also covers reports that arrive
+ * while it is open and every later one.
  *
  * Return values:
  *   - `true`  — user agreed; record + ship for this run and persist.
@@ -218,19 +308,29 @@ export function isAutoQaEnabled(settings?: Settings): boolean {
  * tests, non-interactive runs) consent defaults to `false` — the explicit
  * "don't collect by default" stance.
  */
-export type AutoQaConsentHandler = () => Promise<boolean | null>;
+export type AutoQaConsentHandler = (grievance: AutoQaGrievance) => Promise<boolean | null>;
+
+/** One grievance as recorded in `autoqa.db` and pushed to the collector. */
+export interface AutoQaGrievance {
+	readonly tool: string;
+	readonly report: string;
+	/** Tool provenance recorded on the legacy queued row. */
+	readonly source: string;
+	readonly model: string;
+	readonly version: string;
+}
 
 let consentHandler: AutoQaConsentHandler | null = null;
 /**
  * Persistent settings instance supplied by the consent-handler registrant.
  * Subagents have in-memory `Settings` snapshots that don't write to disk;
  * we persist the decision through this disk-backed reference so a grant
- * survives across runs even when triggered from a subagent device write.
+ * survives across runs even when triggered from a subagent's report.
  */
 let persistentConsentSettings: Settings | null = null;
 /**
  * Single-flight in-flight consent request. While the dialog is open, every
- * concurrent `report_issue` call (main + every subagent) awaits this promise
+ * concurrent explicit grievance-sharing operation awaits this promise
  * instead of stacking duplicate popups.
  */
 let consentInFlight: Promise<boolean> | null = null;
@@ -246,13 +346,6 @@ export function setAutoQaConsentHandler(
 ): void {
 	consentHandler = handler;
 	persistentConsentSettings = persistentSettings;
-}
-
-/** Test-only: clear consent cache + handler. Never call from production code. */
-export function __resetAutoQaConsentForTests(): void {
-	consentHandler = null;
-	persistentConsentSettings = null;
-	consentInFlight = null;
 }
 
 function readPersistedConsent(settings: Settings | undefined): boolean | null {
@@ -291,7 +384,10 @@ function persistConsent(localSettings: Settings | undefined, granted: boolean): 
  * 3. registered UI handler (single-flight)
  * 4. default `false` (no handler / non-interactive)
  */
-export async function resolveAutoQaConsent(settings: Settings | undefined): Promise<boolean> {
+export async function resolveAutoQaConsent(
+	settings: Settings | undefined,
+	grievance: AutoQaGrievance,
+): Promise<boolean> {
 	const globalPersisted = readPersistedConsent(persistentConsentSettings ?? undefined);
 	if (globalPersisted !== null) return globalPersisted;
 	const localPersisted = readPersistedConsent(settings);
@@ -300,7 +396,7 @@ export async function resolveAutoQaConsent(settings: Settings | undefined): Prom
 	if (consentInFlight) return consentInFlight;
 	consentInFlight = (async () => {
 		try {
-			const result = await consentHandler!();
+			const result = await consentHandler!(grievance);
 			if (result === null) return false;
 			persistConsent(settings, result);
 			return result;
@@ -342,7 +438,8 @@ export function openAutoQaDb(): Database | null {
 				report TEXT NOT NULL,
 				created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
 				pushed INTEGER NOT NULL DEFAULT 0,
-				push_error TEXT
+				push_error TEXT,
+				source TEXT
 			);
 		`);
 		// Legacy DBs (May 2026) predate `created_at`. ALTER TABLE only accepts
@@ -356,6 +453,8 @@ export function openAutoQaDb(): Database | null {
 		}
 		const hasPushError = db.prepare("SELECT 1 FROM pragma_table_info('grievances') WHERE name = 'push_error'").get();
 		if (!hasPushError) db.exec("ALTER TABLE grievances ADD COLUMN push_error TEXT;");
+		const hasSource = db.prepare("SELECT 1 FROM pragma_table_info('grievances') WHERE name = 'source'").get();
+		if (!hasSource) db.exec("ALTER TABLE grievances ADD COLUMN source TEXT;");
 		db.exec(`
 			CREATE INDEX IF NOT EXISTS grievances_pushed_created_at_idx
 			ON grievances (pushed, created_at, id);
@@ -389,14 +488,14 @@ export interface FlushResult {
 /**
  * Optional per-flush controls. Used by `omp grievances push` to surface
  * progress to a TTY and to skip the user-facing consent gate (manual
- * pushes are the user's explicit intent, not a side effect of a device write).
+ * pushes are the user's explicit intent, not a side effect of a model report).
  */
 export interface FlushOptions {
 	/**
 	 * Skip the `dev.autoqaConsent === "granted"` gate in
 	 * {@link resolvePushConfig}. Endpoint configuration is still required.
 	 * Reserved for explicit user-driven pushes (CLI `grievances push`,
-	 * future debug recipes); never set from the device's auto-flush path.
+	 * future debug recipes); never set from the tool's auto-flush path.
 	 */
 	bypassConsent?: boolean;
 	/**
@@ -477,6 +576,8 @@ interface GrievanceRow {
 	version: string;
 	tool: string;
 	report: string;
+	/** Tool provenance ({@link resolveToolSource}); null for rows recorded before it existed. */
+	source: string | null;
 }
 
 /** Cap on collector error text kept for logs, `FlushResult`, and `push_error`. */
@@ -503,7 +604,7 @@ type BatchOutcome =
 
 async function performFlush(db: Database, config: PushConfig, options: FlushOptions = {}): Promise<FlushResult> {
 	const selectStmt = db.prepare(
-		"SELECT id, model, version, tool, report FROM grievances WHERE pushed = 0 ORDER BY id ASC LIMIT ?",
+		"SELECT id, model, version, tool, report, source FROM grievances WHERE pushed = 0 ORDER BY id ASC LIMIT ?",
 	);
 	// Planning snapshot — fires once so progress reporters can size their bar.
 	// Mid-flight inserts are NOT folded in (the worker drains them too, but
@@ -526,9 +627,14 @@ async function performFlush(db: Database, config: PushConfig, options: FlushOpti
 			// leaking the user's machine name.
 			platform: process.platform,
 			arch: process.arch,
-			// Clamped on the way out so rows recorded before the record-time
-			// clamp existed still ship instead of poisoning every batch.
-			entries: batch.map(row => ({ ...row, ...clampGrievance(row.tool, row.report) })),
+			// Normalized on the way out so rows recorded before record-time
+			// clamping and redaction existed neither poison every batch nor
+			// ship the user's home directory.
+			entries: batch.map(({ source, ...row }) => ({
+				...row,
+				...normalizeGrievance(row.tool, row.report),
+				...(source ? { source } : {}),
+			})),
 		});
 		const headers: Record<string, string> = { "content-type": "application/json" };
 		if (config.token) headers.authorization = `Bearer ${config.token}`;
@@ -652,27 +758,34 @@ export async function flushGrievances(
 }
 
 /**
- * Execute `write xd://report_issue`.
- *
- * The first line names the tool. The remaining Markdown MUST contain every
- * section in {@link REPORT_ISSUE_REQUIRED_SECTIONS}.
+ * Save a complete local QA report through the mounted `report_issue` command.
  */
-export async function dispatchReportIssueDevice(
-	session: ToolSession,
-	text: string,
-	options: ReportIssueDispatchOptions = {},
-): Promise<{ result: AgentToolResult<unknown>; xdev: XdevDispatch }> {
-	const trimmed = text.trim();
-	if (!isAutoQaEnabled(session.settings)) {
-		return {
-			result: { content: [{ type: "text", text: "Issue reporting is disabled." }] },
-			xdev: { tool: REPORT_ISSUE_DEVICE_NAME, mode: "execute", args: { report: trimmed } },
-		};
-	}
-	const { tool, report } = parseReportIssueBody(trimmed);
-	const issuePath = writeReportIssueFile(session, tool, report, options);
-	return {
-		result: { content: [{ type: "text", text: `Saved issue report to ${issuePath}` }] },
-		xdev: { tool: REPORT_ISSUE_DEVICE_NAME, mode: "execute", args: { report: trimmed, path: issuePath } },
+const reportIssueSchema = type({
+	report: type("string").describe("Tool name followed by complete five-section Markdown."),
+	"+": "reject",
+});
+
+export function createReportIssueTool(session: ToolSession, options: ReportIssueDispatchOptions = {}): Tool {
+	const tool: AgentTool<typeof reportIssueSchema> = {
+		name: REPORT_ISSUE_COMMAND_NAME,
+		label: "Report Tool Issue",
+		summary: "Save a reproducible local tool-failure report",
+		description:
+			"Save a local tool-failure report. Put the tool name on the first line and include non-empty Summary, Steps to Reproduce, Expected Behavior, Actual Behavior, and Context sections. Redact secrets before reporting.",
+		parameters: reportIssueSchema,
+		strict: true,
+		intent: "omit",
+		approval: "write",
+		async execute(_toolCallId, params) {
+			if (!isAutoQaEnabled(session.settings)) {
+				return { content: [{ type: "text", text: "Issue reporting is disabled." }] };
+			}
+			const { tool: reportedTool, report } = parseReportIssueBody(
+				session.obfuscate?.(params.report) ?? params.report,
+			);
+			const issuePath = writeReportIssueFile(session, reportedTool, report, options);
+			return { content: [{ type: "text", text: `Saved issue report to ${issuePath}` }] };
+		},
 	};
+	return tool;
 }

@@ -45,7 +45,7 @@ function createCompletedResponse(id: string): Response {
 	});
 }
 
-function invalidEncryptedContentResponse(): Response {
+function invalidEncryptedContentResponse(status = 400): Response {
 	return new Response(
 		JSON.stringify({
 			error: {
@@ -55,7 +55,7 @@ function invalidEncryptedContentResponse(): Response {
 				code: "invalid_encrypted_content",
 			},
 		}),
-		{ status: 400, headers: { "content-type": "application/json" } },
+		{ status, headers: { "content-type": "application/json" } },
 	);
 }
 
@@ -182,6 +182,78 @@ describe("OpenAI Responses encrypted reasoning rejection", () => {
 		expect(requestsEncryptedReasoning(sentRequests[3])).toBe(false);
 		expect(JSON.stringify(sentRequests[3]?.input)).not.toContain("enc_second");
 		expect(JSON.stringify(sentRequests[3]?.input)).not.toContain("enc_ciphertext");
+	});
+
+	it.each(["endpoint", "model", "closed session"] as const)(
+		"keeps a remembered encrypted-content rejection isolated from a different %s",
+		async scope => {
+			const sentRequests: Array<Record<string, unknown>> = [];
+			const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+				sentRequests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+				return sentRequests.length === 1
+					? invalidEncryptedContentResponse()
+					: createCompletedResponse(`resp_scope_${sentRequests.length}`);
+			}) as FetchImpl;
+			const providerSessionState = new Map<string, ProviderSessionState>();
+			const options = { apiKey: "test-key", fetch: fetchMock, providerSessionState, statefulResponses: false };
+			const context: Context = {
+				messages: [
+					userMessage("first question", 1_000),
+					assistantWithEncryptedReasoning("enc_ciphertext", 1_001),
+					userMessage("second question", 1_002),
+				],
+			};
+			const first = await streamOpenAIResponses(model, context, options).result();
+			expect(first.stopReason).toBe("stop");
+			expect(requestsEncryptedReasoning(sentRequests[1])).toBe(false);
+			if (scope === "closed session") for (const state of providerSessionState.values()) state.close();
+			const target =
+				scope === "endpoint"
+					? { ...model, baseUrl: "https://second.example/v1" }
+					: scope === "model"
+						? { ...model, id: "gpt-5-nano" }
+						: model;
+			const scopedContext: Context = {
+				messages: context.messages.map(message =>
+					message.role === "assistant" ? { ...message, model: target.id } : message,
+				),
+			};
+			const next = await streamOpenAIResponses(target, scopedContext, options).result();
+			expect(next.stopReason).toBe("stop");
+			expect(fetchMock).toHaveBeenCalledTimes(3);
+			expect(requestsEncryptedReasoning(sentRequests[2])).toBe(true);
+			if (scope === "closed session") {
+				// Closing clears the rejection but also makes native history cold.
+				// The first successful request rebuilds content, then warms replay.
+				expect(JSON.stringify(sentRequests[2]?.input)).not.toContain("enc_ciphertext");
+				const warmed = await streamOpenAIResponses(target, scopedContext, options).result();
+				expect(warmed.stopReason).toBe("stop");
+				expect(fetchMock).toHaveBeenCalledTimes(4);
+				expect(requestsEncryptedReasoning(sentRequests[3])).toBe(true);
+				expect(JSON.stringify(sentRequests[3]?.input)).toContain("enc_ciphertext");
+			} else {
+				expect(JSON.stringify(sentRequests[2]?.input)).toContain("enc_ciphertext");
+			}
+		},
+	);
+
+	it("keeps an encrypted-content 422 as a terminal validation rejection", async () => {
+		const fetchMock = vi.fn(async () => invalidEncryptedContentResponse(422)) as FetchImpl;
+		const result = await streamOpenAIResponses(
+			model,
+			{
+				messages: [
+					userMessage("first question", 1_000),
+					assistantWithEncryptedReasoning("enc_ciphertext", 1_001),
+					userMessage("second question", 1_002),
+				],
+			},
+			{ apiKey: "test-key", fetch: fetchMock },
+		).result();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorStatus).toBe(422);
+		expect(result.errorMessage).toContain("could not decrypt");
 	});
 
 	it("does not retry unrelated 400 rejections", async () => {

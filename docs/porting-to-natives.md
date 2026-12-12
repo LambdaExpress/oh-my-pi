@@ -1,6 +1,6 @@
-# Porting Hot Paths to `pi-natives`
+# Porting Hot Paths to `omp-natives`
 
-This is the contributor path for moving a measured JS/TS hot path into `crates/pi-natives` and exposing it through `@oh-my-pi/pi-natives`.
+This is the contributor path for moving a measured JS/TS hot path into `crates/natives` and exposing it through `@oh-my-pi/pi-natives`.
 
 ## Decide whether to port
 
@@ -20,8 +20,7 @@ The package has no `packages/natives/src/<module>` wrapper layer. Its entrypoint
 
 The VCS subpath exposes discovery and Git/Jujutsu operations through `git`,
 `repo`, `repoForDisplay`, `require`, `requireGit`, and `jj`, plus metadata,
-clone/detach/patch helpers, error predicates, and a head-change watcher built
-on `VcsRepo.watchTarget()`. `repoForDisplay` prefers Jujutsu on equal-root
+clone/detach/patch helpers, and error predicates. `repoForDisplay` prefers Jujutsu on equal-root
 ties; Git-safe automation uses `repo` instead.
 
 Two commands serve different purposes:
@@ -33,7 +32,7 @@ Release builds use Bazel targets and publish `.node` files in platform leaf pack
 
 ## Design the N-API boundary
 
-1. Put implementation in the owning `crates/pi-natives/src/<module>.rs`; register new modules in `lib.rs`.
+1. Put implementation in the owning `crates/natives/src/<module>.rs`; register new modules in `lib.rs`.
 2. Keep the computation in a plain Rust function where practical, then expose a thin `#[napi]` boundary.
 3. Prefer owned N-API-compatible values: `String`, vectors, typed arrays, and `#[napi(object)]` option/result structs. Avoid borrowed public inputs whose lifetime cannot cross N-API work.
 4. Let napi-rs apply the default snake_case-to-camelCase name unless a deliberate public name requires `js_name`.
@@ -43,6 +42,7 @@ Release builds use Bazel targets and publish `.node` files in platform leaf pack
 
 - Use `task::blocking(tag, cancel_token, work)` for CPU-heavy or blocking work. It returns an `AsyncTask`, profiles the work, and catches panics before they cross the async-work FFI boundary.
 - Use `task::future(env, tag, future)` for Tokio async I/O. It returns a `PromiseRaw` through `Env::spawn_future`.
+- Use `task::filesystem_future(env, tag, cancel_token, fs, work)` for async filesystem traversal/search over `omp_vfs::Fs`. It isolates the work and its descendants on `FS_RUNTIME`; abort, timeout, and caller drop stop provider requests and the walk rather than detaching a task.
 - When the public options expose `timeoutMs` or `AbortSignal`, build `task::CancelToken::new(timeout_ms, signal)` and call `heartbeat()` at meaningful intervals in blocking loops. Cancellation is cooperative; a token that is never checked does not stop work.
 - Do not create runtimes or worker pools in module initialization. The JS loader performs the optional `__ompInstallTokioRuntime` post-load step after the dynamic-loader lock is released.
 
@@ -54,8 +54,8 @@ Match an existing export with the same scheduling/error shape rather than introd
 
 - Add the Rust logic and focused Rust tests for pure invariants when needed.
 - Add the `#[napi]` item and object/enum types.
-- Register a new module in `crates/pi-natives/src/lib.rs`.
-- If the port uses another first-party crate, add the dependency to `crates/pi-natives/Cargo.toml` and its build-system inputs as required by the native build.
+- Register a new module in `crates/natives/src/lib.rs`.
+- If the port uses another first-party crate, add the dependency to `crates/natives/Cargo.toml` and its build-system inputs as required by the native build.
 
 ### 2. Regenerate and inspect the binding
 
@@ -92,19 +92,17 @@ Do not add a wrapper merely to rename a generated root export.
 
 ### 5. Benchmark representative work
 
-Place a durable benchmark with the owning package (`packages/natives/bench`, `packages/tui/bench`, `packages/coding-agent/bench`, or another existing package bench directory). Run JS and native implementations in the same process on identical prepared input. Separate setup/conversion from the timed operation when callers can reuse that setup.
+Place a durable benchmark with the owning package (`packages/natives/bench`, `packages/coding-agent/bench`, or another existing package bench directory). Run JS and native implementations in the same process on identical prepared input. Separate setup/conversion from the timed operation when callers can reuse that setup.
 
 ```ts
 const ITERATIONS = 2_000;
 
 function bench(name: string, fn: () => void): number {
-  const start = Bun.nanoseconds();
-  for (let i = 0; i < ITERATIONS; i++) fn();
-  const elapsedMs = (Bun.nanoseconds() - start) / 1e6;
-  console.log(
-    `${name}: ${elapsedMs.toFixed(2)}ms (${(elapsedMs / ITERATIONS).toFixed(6)}ms/op)`,
-  );
-  return elapsedMs;
+	const start = Bun.nanoseconds();
+	for (let i = 0; i < ITERATIONS; i++) fn();
+	const elapsedMs = (Bun.nanoseconds() - start) / 1e6;
+	console.log(`${name}: ${elapsedMs.toFixed(2)}ms (${(elapsedMs / ITERATIONS).toFixed(6)}ms/op)`);
+	return elapsedMs;
 }
 
 bench("feature/js", () => jsImpl(sample));
@@ -118,16 +116,16 @@ For Promise-returning operations, use an async benchmark loop and await every ca
 Run the narrow scenario against the addon you just built. When diagnosing a candidate mismatch, inspect the candidate path reported by the loader:
 
 ```bash
-bun -e 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const mod = require(process.argv[1]); console.log(Object.keys(mod).sort())' -- /path/to/pi_natives.<tag>[-variant].node
+bun -e 'const mod = { exports: {} }; process.dlopen(mod, process.argv[1]); console.log(Object.keys(mod.exports).sort())' -- /path/to/pi_natives.<tag>.node
 ```
 
 Confirm the export is present and `__piNativesBuildVersion()` reports the package version for the newly built addon. The canonical driver also probes a host-loadable installed addon in a child process, with a 60-second timeout. Do not add optional consumer checks for a required export to conceal an artifact mismatch.
 
 ## Common failures
 
-### Stale variant or cache wins
+### Stale addon or cache wins
 
-x64 candidate order is modern → baseline → unsuffixed for a modern host, and baseline → unsuffixed for a baseline host. Compiled and staged Windows loads can also win from `<getNativesDir()>/<version>` before package paths. The root honors `PI_NATIVES_DIR` first (trimmed, `~`-expanded, and normalized; empty or relative values are ignored), then `$XDG_DATA_HOME/omp/natives` when `$XDG_DATA_HOME/omp` exists, otherwise `~/.omp/natives`.
+Compiled and staged Windows loads can also win from `<getNativesDir()>/<version>` before package paths. The root honors `PI_NATIVES_DIR` first (trimmed, `~`-expanded, and normalized; empty or relative values are ignored), then `$XDG_DATA_HOME/omp/natives` when `$XDG_DATA_HOME/omp` exists, otherwise `~/.omp/natives`.
 
 Remove only the stale local artifacts/cache identified by loader diagnostics, then rebuild. The loader best-effort deletes older `major.minor.patch` cache directories after a successful load only when their mtime is at least ten minutes old; it preserves the current-version directory.
 

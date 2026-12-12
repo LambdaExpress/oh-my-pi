@@ -1,209 +1,139 @@
-import * as AIError from "@oh-my-pi/pi-ai/error";
-import { getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
+import { errorMessage, getMCPConfigPath, logger } from "@oh-my-pi/pi-utils";
 import { t } from "../../i18n";
 import { connectToServer, disconnectServer, listPrompts, listResources, listTools } from "../../mcp/client";
+import { isMcpServerEnabled, mcpServerOverrideLists } from "../../mcp/config";
 import {
 	addMCPServer,
 	readDisabledServers,
+	readEnabledServers,
 	readMCPConfigFile,
 	removeMCPServer,
-	setServerDisabled,
-	updateMCPServer,
+	setMcpServerEnabled,
 } from "../../mcp/config-writer";
+import { cfgMcpEnableProjectConfig } from "../../mcp/settings";
 import { MCPManager } from "../../mcp/manager";
-import { getSmitheryApiKey } from "../../mcp/smithery-auth";
-import { searchSmitheryRegistry } from "../../mcp/smithery-registry";
+import {
+	findMcpServerForAuth,
+	MCPOAuthCancelledError,
+	McpReauthRefusalError,
+	reauthorizeMcpServer,
+} from "../../mcp/oauth-reauth";
 import type { MCPServerConfig, MCPServerConnection } from "../../mcp/types";
 import { parseCommandArgs } from "../../utils/command-args";
+import { openPath } from "../../utils/open";
 import type { ParsedSlashCommand, SlashCommandResult, SlashCommandRuntime } from "../types";
-import { commandConsumed, errorMessage, parseNamedScopeArgs, parseSubcommand, usage } from "./parse";
-
-type AcpMcpScope = "user" | "project";
+import { type ConfigScope, commandConsumed, parseNamedScopeArgs, parseSubcommand, usage } from "./parse";
 
 interface ParsedMcpAddArgs {
 	name?: string;
-	scope: AcpMcpScope;
+	scope: ConfigScope;
 	url?: string;
 	transport: "http" | "sse";
 	authToken?: string;
 	commandTokens?: string[];
-	error?: string;
 }
 
-interface ParsedMcpSearchArgs {
-	keyword: string;
-	scope: AcpMcpScope;
-	limit: number;
-	semantic: boolean;
-	error?: string;
+const MCP_ADD_USAGE =
+	"Usage: /mcp add <name> [--scope project|user] [--url <url> --transport http|sse] [--token <token>] [-- <command...>]";
+const INVALID_SCOPE = "Invalid --scope value. Use project or user.";
+
+interface McpConfigEntry {
+	name: string;
+	config: MCPServerConfig;
+	scope: ConfigScope;
+	enabled: boolean;
 }
 
-type McpAddOptionParser = (parsed: ParsedMcpAddArgs, value: string | undefined) => string | undefined;
-
-const MCP_ADD_OPTION_PARSERS = new Map<string, McpAddOptionParser>([
-	[
-		"--scope",
-		(parsed, value) => {
-			if (!value || (value !== "project" && value !== "user"))
-				return t("Invalid --scope value. Use project or user.");
-			parsed.scope = value;
-			return undefined;
-		},
-	],
-	[
-		"--url",
-		(parsed, value) => {
-			if (!value) return t("Missing value for --url.");
-			parsed.url = value;
-			return undefined;
-		},
-	],
-	[
-		"--transport",
-		(parsed, value) => {
-			if (!value || (value !== "http" && value !== "sse")) return t("Invalid --transport value. Use http or sse.");
-			parsed.transport = value;
-			return undefined;
-		},
-	],
-	[
-		"--token",
-		(parsed, value) => {
-			if (!value) return t("Missing value for --token.");
-			parsed.authToken = value;
-			return undefined;
-		},
-	],
-]);
-
-async function getMcpConfiguredServers(
-	cwd: string,
-): Promise<Array<{ name: string; config: MCPServerConfig; scope: AcpMcpScope }>> {
-	const userPath = getMCPConfigPath("user", cwd);
-	const projectPath = getMCPConfigPath("project", cwd);
-	const [userConfig, projectConfig] = await Promise.all([readMCPConfigFile(userPath), readMCPConfigFile(projectPath)]);
-	const servers: Array<{ name: string; config: MCPServerConfig; scope: AcpMcpScope }> = [];
-	const seen = new Set<string>();
-	for (const [name, config] of Object.entries(projectConfig.mcpServers ?? {})) {
-		if (config.enabled !== false) {
-			servers.push({ name, config, scope: "project" });
-			seen.add(name);
+/** Configured servers, project first: a project entry (even a disabled one) shadows a same-named user entry. */
+async function readMcpConfigEntries(runtime: SlashCommandRuntime): Promise<McpConfigEntry[]> {
+	const [userConfig, projectConfig] = await Promise.all([
+		readMCPConfigFile(getMCPConfigPath("user", runtime.cwd)),
+		cfgMcpEnableProjectConfig.get(runtime.settings)
+			? readMCPConfigFile(getMCPConfigPath("project", runtime.cwd))
+			: Promise.resolve(null),
+	]);
+	const overrideLists = mcpServerOverrideLists(userConfig);
+	const entries = new Map<string, McpConfigEntry>();
+	const scopes = [
+		["project", projectConfig?.mcpServers],
+		["user", userConfig.mcpServers],
+	] as const;
+	for (const [scope, servers] of scopes) {
+		for (const name in servers) {
+			if (entries.has(name)) continue;
+			const config = servers[name]!;
+			entries.set(name, { name, config, scope, enabled: isMcpServerEnabled(name, config, overrideLists) });
 		}
 	}
-	for (const [name, config] of Object.entries(userConfig.mcpServers ?? {})) {
-		if (!seen.has(name) && config.enabled !== false) servers.push({ name, config, scope: "user" });
-	}
-	return servers;
+	return [...entries.values()];
 }
 
-function validateParsedMcpAddArgs(parsed: ParsedMcpAddArgs): ParsedMcpAddArgs {
-	const hasCommand = (parsed.commandTokens?.length ?? 0) > 0;
-	const hasUrl = Boolean(parsed.url);
-	if (!hasCommand && !hasUrl) {
-		return {
-			...parsed,
-			error: t(
-				"Provide --url or -- <command...> for non-interactive add. Usage: /mcp add <name> [--scope project|user] [--url <url> --transport http|sse] [--token <token>] [-- <command...>]",
-			),
-		};
-	}
-	if (!parsed.name) return { ...parsed, error: t("Server name required. Usage: /mcp add <name> ...") };
-	if (hasCommand && hasUrl) return { ...parsed, error: t("Use either --url or -- <command...>, not both.") };
-	if (parsed.authToken && !hasUrl) return { ...parsed, error: t("--token requires --url (HTTP/SSE transport).") };
-	return parsed;
+async function getMcpConfiguredServers(runtime: SlashCommandRuntime): Promise<McpConfigEntry[]> {
+	return (await readMcpConfigEntries(runtime)).filter(entry => entry.enabled);
 }
 
-function parseMcpAddArgs(rest: string): ParsedMcpAddArgs {
+function parseMcpAddArgs(rest: string): ParsedMcpAddArgs | { error: string } {
 	const tokens = parseCommandArgs(rest);
 	const parsed: ParsedMcpAddArgs = { scope: "project", transport: "http" };
 	if (tokens.length === 0) return parsed;
-
 	let index = 0;
 	if (!tokens[0]!.startsWith("-")) {
 		parsed.name = tokens[0];
 		index = 1;
 	}
-
-	while (index < tokens.length) {
+	for (; index < tokens.length; index += 2) {
 		const arg = tokens[index]!;
+		const value = tokens[index + 1];
 		if (arg === "--") {
 			parsed.commandTokens = tokens.slice(index + 1);
 			break;
 		}
-		const parser = MCP_ADD_OPTION_PARSERS.get(arg);
-		if (!parser) return { ...parsed, error: t("Unknown option: {option}", { option: arg }) };
-		const error = parser(parsed, tokens[index + 1]);
-		if (error) return { ...parsed, error };
-		index += 2;
+		switch (arg) {
+			case "--scope":
+				if (value !== "project" && value !== "user") return { error: t(INVALID_SCOPE) };
+				parsed.scope = value;
+				break;
+			case "--url":
+				if (!value) return { error: t("Missing value for --url.") };
+				parsed.url = value;
+				break;
+			case "--transport":
+				if (value !== "http" && value !== "sse") return { error: t("Invalid --transport value. Use http or sse.") };
+				parsed.transport = value;
+				break;
+			case "--token":
+				if (!value) return { error: t("Missing value for --token.") };
+				parsed.authToken = value;
+				break;
+			default:
+				return { error: t("Unknown option: {option}", { option: arg }) };
+		}
 	}
-
-	return validateParsedMcpAddArgs(parsed);
+	const hasCommand = (parsed.commandTokens?.length ?? 0) > 0;
+	if (!hasCommand && !parsed.url) {
+		return {
+			error: t(
+				"Provide --url or -- <command...> for non-interactive add. Usage: /mcp add <name> [--scope project|user] [--url <url> --transport http|sse] [--token <token>] [-- <command...>]",
+			),
+		};
+	}
+	if (!parsed.name) return { error: t("Server name required. Usage: /mcp add <name> ...") };
+	if (hasCommand && parsed.url) return { error: t("Use either --url or -- <command...>, not both.") };
+	if (parsed.authToken && !parsed.url) return { error: t("--token requires --url (HTTP/SSE transport).") };
+	return parsed;
 }
 
-function parseMcpSearchArgs(rest: string): ParsedMcpSearchArgs {
-	const tokens = parseCommandArgs(rest);
-	const missingKeyword: ParsedMcpSearchArgs = {
-		keyword: "",
-		scope: "project",
-		limit: 20,
-		semantic: false,
-		error: t(
-			"Keyword required. Usage: /mcp smithery-search <keyword> [--scope project|user] [--limit <1-100>] [--semantic]",
-		),
-	};
-	if (tokens.length === 0) return missingKeyword;
-
-	const keywordParts: string[] = [];
-	let scope: AcpMcpScope = "project";
-	let limit = 20;
-	let semantic = false;
-
-	for (let index = 0; index < tokens.length; index++) {
-		const token = tokens[index]!;
-		if (token === "--scope") {
-			const value = tokens[index + 1];
-			if (!value || (value !== "project" && value !== "user")) {
-				return {
-					keyword: "",
-					scope,
-					limit,
-					semantic,
-					error: t("Invalid --scope value. Use project or user."),
-				};
-			}
-			scope = value;
-			index++;
-			continue;
-		}
-		if (token === "--limit") {
-			const value = tokens[index + 1];
-			if (!value) return { keyword: "", scope, limit, semantic, error: t("Missing value for --limit.") };
-			const parsed = Number(value);
-			if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
-				return {
-					keyword: "",
-					scope,
-					limit,
-					semantic,
-					error: t("Invalid --limit value. Use an integer between 1 and 100."),
-				};
-			}
-			limit = parsed;
-			index++;
-			continue;
-		}
-		if (token === "--semantic") {
-			semantic = true;
-			continue;
-		}
-		if (token.startsWith("--"))
-			return { keyword: "", scope, limit, semantic, error: t("Unknown option: {option}", { option: token }) };
-		keywordParts.push(token);
+function buildMcpServerConfig(parsed: ParsedMcpAddArgs): MCPServerConfig | undefined {
+	if (parsed.commandTokens && parsed.commandTokens.length > 0) {
+		const [command, ...args] = parsed.commandTokens;
+		return { type: "stdio", command: command!, args: args.length > 0 ? args : undefined } as MCPServerConfig;
 	}
-
-	const keyword = keywordParts.join(" ").trim();
-	if (!keyword) return { ...missingKeyword, scope, limit, semantic };
-	return { keyword, scope, limit, semantic };
+	if (!parsed.url) return undefined;
+	return {
+		type: parsed.transport === "sse" ? "sse" : "http",
+		url: /^https?:\/\//i.test(parsed.url) ? parsed.url : `https://${parsed.url}`,
+		headers: parsed.authToken ? { Authorization: `Bearer ${parsed.authToken}` } : undefined,
+	} as MCPServerConfig;
 }
 
 async function withPreparedMcpConnection<T>(
@@ -217,18 +147,19 @@ async function withPreparedMcpConnection<T>(
 		const manager = new MCPManager(runtime.cwd);
 		// Auth storage must be wired in before prepareConfig so OAuth-backed
 		// servers can refresh credentials and inject Authorization headers.
-		// Without this, `/mcp test|resources|prompts` silently fails for any
-		// server saved by the TUI/reauth path.
 		manager.setAuthStorage(runtime.session.modelRegistry.authStorage);
 		const resolvedConfig = await manager.prepareConfig(config);
-		connection = await connectToServer(name, resolvedConfig);
+		// Live: these commands report what the server says now, not what the host's store remembers.
+		connection = await connectToServer(name, resolvedConfig, {
+			live: true,
+			cwd: runtime.cwd,
+			signal: runtime.signal,
+		});
 		return await fn(connection);
 	} finally {
 		if (connection) {
-			// Await cleanup so the stdio subprocess / HTTP DELETE has actually
-			// released the resource before this helper returns. Fire-and-forget
-			// here races with subsequent connect attempts and turns close
-			// failures into unhandled rejections.
+			// Awaited so the stdio subprocess / HTTP DELETE is released before a later connect
+			// attempt, and a close failure cannot surface as an unhandled rejection.
 			try {
 				await disconnectServer(connection);
 			} catch (err) {
@@ -238,195 +169,97 @@ async function withPreparedMcpConnection<T>(
 	}
 }
 
-async function collectConnectedMcpLines(
+/** `/mcp resources|prompts`: one line per item from every reachable configured server. */
+async function listFromServers(
 	runtime: SlashCommandRuntime,
+	noun: "resources" | "prompts",
 	collect: (serverName: string, connection: MCPServerConnection) => Promise<string[]>,
-): Promise<string[] | undefined> {
-	const servers = await getMcpConfiguredServers(runtime.cwd);
-	if (servers.length === 0) return undefined;
-
+): Promise<undefined> {
+	const servers = await getMcpConfiguredServers(runtime);
+	if (servers.length === 0) {
+		await runtime.output(t("No MCP servers configured."));
+		return;
+	}
 	const lines: string[] = [];
 	for (const { name, config } of servers) {
 		try {
-			const collected = await withPreparedMcpConnection(runtime, name, config, connection =>
-				collect(name, connection),
-			);
-			lines.push(...collected);
+			lines.push(...(await withPreparedMcpConnection(runtime, name, config, c => collect(name, c))));
 		} catch {
+			runtime.signal?.throwIfAborted();
 			// unreachable server: skip silently
 		}
 	}
-	return lines;
-}
-
-async function handleResourcesCommand(runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	const lines = await collectConnectedMcpLines(runtime, async (name, connection) => {
-		const resources = await listResources(connection);
-		return resources.map(resource => `${name}/${resource.uri}`);
-	});
-	if (!lines) {
-		await runtime.output(t("No MCP servers configured."));
-		return commandConsumed();
-	}
-	await runtime.output(lines.length > 0 ? lines.join("\n") : t("No resources available on connected servers."));
-	return commandConsumed();
-}
-
-async function handlePromptsCommand(runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	const lines = await collectConnectedMcpLines(runtime, async (name, connection) => {
-		const prompts = await listPrompts(connection);
-		return prompts.map(prompt => `${name}/${prompt.name}${prompt.description ? ` — ${prompt.description}` : ""}`);
-	});
-	if (!lines) {
-		await runtime.output(t("No MCP servers configured."));
-		return commandConsumed();
-	}
-	await runtime.output(lines.length > 0 ? lines.join("\n") : t("No prompts available on connected servers."));
-	return commandConsumed();
+	await runtime.output(
+		lines.length > 0
+			? lines.join("\n")
+			: noun === "resources"
+				? t("No resources available on connected servers.")
+				: t("No prompts available on connected servers."),
+	);
 }
 
 async function handleTestCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	const name = rest.split(/\s+/)[0]?.trim() ?? "";
 	if (!name) return usage(t("Usage: /mcp test <name>"), runtime);
-	const servers = await getMcpConfiguredServers(runtime.cwd);
-	const server = servers.find(item => item.name === name);
+	const server = (await getMcpConfiguredServers(runtime)).find(item => item.name === name);
 	if (!server)
 		return usage(t('Server "{name}" not found. Run /mcp list to see configured servers.', { name }), runtime);
-
 	try {
-		return await withPreparedMcpConnection(runtime, name, server.config, async connection => {
+		await withPreparedMcpConnection(runtime, name, server.config, async connection => {
 			const tools = await listTools(connection);
-			const lines = [t('Server "{name}" connected ({count} tools).', { name, count: tools.length })];
-			for (const tool of tools) lines.push(`  - ${tool.name}`);
+			const lines = [
+				t('Server "{name}" connected ({count} tools).', { name, count: tools.length }),
+				...tools.map(tool => `  - ${tool.name}`),
+			];
 			await runtime.output(lines.join("\n"));
-			return commandConsumed();
 		});
 	} catch (err) {
+		runtime.signal?.throwIfAborted();
 		return usage(t('Connection to "{name}" failed: {error}', { name, error: errorMessage(err) }), runtime);
 	}
 }
 
-function buildMcpServerConfig(parsed: ParsedMcpAddArgs): MCPServerConfig | undefined {
-	if (parsed.commandTokens && parsed.commandTokens.length > 0) {
-		const [command, ...args] = parsed.commandTokens;
-		return { type: "stdio", command: command!, args: args.length > 0 ? args : undefined } as MCPServerConfig;
-	}
-	if (!parsed.url) return undefined;
-	const normalizedUrl = /^https?:\/\//i.test(parsed.url) ? parsed.url : `https://${parsed.url}`;
-	return {
-		type: parsed.transport === "sse" ? "sse" : "http",
-		url: normalizedUrl,
-		headers: parsed.authToken ? { Authorization: `Bearer ${parsed.authToken}` } : undefined,
-	} as MCPServerConfig;
-}
-
 async function handleAddCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	const addUsage = t(
-		"Usage: /mcp add <name> [--scope project|user] [--url <url> --transport http|sse] [--token <token>] [-- <command...>]",
-	);
-	if (!rest) return usage(addUsage, runtime);
+	if (!rest) return usage(t(MCP_ADD_USAGE), runtime);
 	const parsed = parseMcpAddArgs(rest);
-	if (parsed.error) return usage(parsed.error, runtime);
-	if (!parsed.name) return usage(addUsage, runtime);
+	if ("error" in parsed) return usage(parsed.error, runtime);
 	const config = buildMcpServerConfig(parsed);
-	if (!config) return usage(addUsage, runtime);
+	if (!parsed.name || !config) return usage(t(MCP_ADD_USAGE), runtime);
 	try {
-		const filePath = getMCPConfigPath(parsed.scope, runtime.cwd);
-		await addMCPServer(filePath, parsed.name, config);
+		await addMCPServer(getMCPConfigPath(parsed.scope, runtime.cwd), parsed.name, config);
 		await runtime.output(t('Added MCP server "{name}" ({scope}).', { name: parsed.name, scope: parsed.scope }));
-		return commandConsumed();
 	} catch (err) {
 		return usage(t("Failed to add server: {error}", { error: errorMessage(err) }), runtime);
 	}
 }
 
-async function handleSmitherySearchCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	const parsed = parseMcpSearchArgs(rest);
-	if (parsed.error) return usage(parsed.error, runtime);
+/** Where a configured server lives, without leaking credentials carried in a URL's query or userinfo. */
+function describeServerLocation(config: MCPServerConfig): string | undefined {
+	if (config.type !== "http" && config.type !== "sse") return config.command;
+	const raw = config.url;
+	// A missing URL falls back to `(unknown)`; `(hidden)` is reserved for unparseable values.
+	if (!raw) return undefined;
 	try {
-		const apiKey = await getSmitheryApiKey();
-		const results = await searchSmitheryRegistry(parsed.keyword, {
-			limit: parsed.limit,
-			apiKey: apiKey ?? undefined,
-			includeSemantic: parsed.semantic,
-		});
-		if (results.length === 0) {
-			await runtime.output(t('No Smithery results found for "{keyword}".', { keyword: parsed.keyword }));
-			return commandConsumed();
-		}
-		await runtime.output(
-			results
-				.map(
-					result =>
-						`${result.display.displayName} (${result.name})${result.display.description ? ` — ${result.display.description}` : ""}`,
-				)
-				.join("\n"),
-		);
-		return commandConsumed();
-	} catch (err) {
-		const message = errorMessage(err);
-		if (AIError.is(AIError.classify(err), AIError.Flag.AuthFailed)) {
-			return usage(
-				t(
-					"Smithery authentication required. Run /mcp smithery-login in the TUI client or add an API key to ~/.omp/agent/smithery.json.",
-				),
-				runtime,
-			);
-		}
-		return usage(t("Smithery search failed: {error}", { error: message }), runtime);
+		const parsed = new URL(raw);
+		return `${parsed.origin}${parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : ""}`;
+	} catch {
+		return t("(hidden)");
 	}
 }
 
 async function handleListCommand(runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	try {
-		const userPath = getMCPConfigPath("user", runtime.cwd);
-		const projectPath = getMCPConfigPath("project", runtime.cwd);
-		const [userConfig, projectConfig] = await Promise.all([
-			readMCPConfigFile(userPath),
-			readMCPConfigFile(projectPath),
-		]);
-		const disabledSet = new Set(await readDisabledServers(userPath));
-		const entries: Array<{ name: string; config: MCPServerConfig; scope: string }> = [];
-		for (const [name, config] of Object.entries(userConfig.mcpServers ?? {})) {
-			entries.push({ name, config, scope: "user" });
-		}
-		for (const [name, config] of Object.entries(projectConfig.mcpServers ?? {})) {
-			if (!entries.some(entry => entry.name === name)) entries.push({ name, config, scope: "project" });
-		}
-		if (entries.length === 0) {
-			await runtime.output(t("No MCP servers configured."));
-			return commandConsumed();
-		}
+		const entries = await readMcpConfigEntries(runtime);
 		await runtime.output(
-			entries
-				.map(({ name, config, scope }) => {
-					const type = config.type ?? "stdio";
-					const enabled = config.enabled !== false && !disabledSet.has(name) ? "enabled" : "disabled";
-					let location: string | undefined;
-					if (config.type === "http" || config.type === "sse") {
-						// Strip query string and userinfo from URLs to avoid leaking
-						// API keys carried in the query (e.g. `?apiKey=…`). Skip the
-						// redaction entirely for missing/empty URLs so the row falls
-						// back to `(unknown)` rather than the misleading `(hidden)`
-						// label reserved for unparseable values.
-						const raw = (config as { url?: string }).url;
-						if (raw) {
-							try {
-								const parsed = new URL(raw);
-								const pathOnly = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
-								location = `${parsed.origin}${pathOnly}`;
-							} catch {
-								location = t("(hidden)");
-							}
-						}
-					} else {
-						location = (config as { command: string }).command;
-					}
-					return `${name} | ${type} | ${enabled} | ${location ?? t("(unknown)")} [${scope}]`;
-				})
-				.join("\n"),
+			entries.length === 0
+				? t("No MCP servers configured.")
+				: entries
+						.map(
+							({ name, config, scope, enabled }) =>
+								`${name} | ${config.type ?? "stdio"} | ${t(enabled ? "enabled" : "disabled")} | ${describeServerLocation(config) ?? t("(unknown)")} [${scope}]`,
+						)
+						.join("\n"),
 		);
-		return commandConsumed();
 	} catch (err) {
 		return usage(t("Failed to list MCP servers: {error}", { error: errorMessage(err) }), runtime);
 	}
@@ -441,40 +274,43 @@ async function handleEnableDisableCommand(
 	if (!name) return usage(t("Usage: /mcp {verb} <name>", { verb }), runtime);
 	const enabled = verb === "enable";
 	try {
+		const entry = (await readMcpConfigEntries(runtime)).find(item => item.name === name);
 		const userPath = getMCPConfigPath("user", runtime.cwd);
-		const projectPath = getMCPConfigPath("project", runtime.cwd);
-		const [userConfig, projectConfig] = await Promise.all([
-			readMCPConfigFile(userPath),
-			readMCPConfigFile(projectPath),
-		]);
-		if (projectConfig.mcpServers?.[name] !== undefined) {
-			await updateMCPServer(projectPath, name, { ...projectConfig.mcpServers[name], enabled } as MCPServerConfig);
-			await runtime.output(
-				t('Server "{name}" {status} (project config).', { name, status: enabled ? "enabled" : "disabled" }),
-			);
-			return commandConsumed();
+		if (!entry && enabled) {
+			const [disabledList, enabledList] = await Promise.all([
+				readDisabledServers(userPath),
+				readEnabledServers(userPath),
+			]);
+			if (!disabledList.includes(name) && !enabledList.includes(name)) {
+				return usage(t('Server "{name}" not found in user or project config.', { name }), runtime);
+			}
 		}
-		if (userConfig.mcpServers?.[name] !== undefined) {
-			await updateMCPServer(userPath, name, { ...userConfig.mcpServers[name], enabled } as MCPServerConfig);
-			await runtime.output(
-				t('Server "{name}" {status} (user config).', { name, status: enabled ? "enabled" : "disabled" }),
-			);
-			return commandConsumed();
-		}
-		const disabledList = await readDisabledServers(userPath);
-		if (!enabled || disabledList.includes(name)) {
-			await setServerDisabled(userPath, name, !enabled);
-			await runtime.output(t('Server "{name}" {status}.', { name, status: enabled ? "enabled" : "disabled" }));
-			return commandConsumed();
-		}
-		return usage(t('Server "{name}" not found in user or project config.', { name }), runtime);
+		await setMcpServerEnabled({
+			userPath,
+			projectPath: cfgMcpEnableProjectConfig.get(runtime.settings)
+				? getMCPConfigPath("project", runtime.cwd)
+				: undefined,
+			sourcePath: entry ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined,
+			name,
+			enabled,
+		});
+		await runtime.output(
+			entry
+				? t(
+						entry.scope === "project"
+							? 'Server "{name}" {status} (project config).'
+							: 'Server "{name}" {status} (user config).',
+						{ name, status: enabled ? "enabled" : "disabled" },
+					)
+				: t('Server "{name}" {status}.', { name, status: enabled ? "enabled" : "disabled" }),
+		);
 	} catch (err) {
 		return usage(t("Failed to {verb} MCP server: {error}", { verb, error: errorMessage(err) }), runtime);
 	}
 }
 
 async function handleRemoveCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
-	const parsed = parseNamedScopeArgs(rest, t("Invalid --scope value. Use project or user."));
+	const parsed = parseNamedScopeArgs(parseCommandArgs(rest));
 	if (parsed.error) return usage(parsed.error, runtime);
 	if (!parsed.name) return usage(t("Usage: /mcp remove <name> [--scope project|user]"), runtime);
 	try {
@@ -489,7 +325,94 @@ async function handleRemoveCommand(rest: string, runtime: SlashCommandRuntime): 
 	}
 }
 
-const MCP_HELP_LINES = [
+const RECONNECT_SUFFIX = {
+	connected: " Server reconnected.",
+	connecting: " Server reconnecting…",
+	disconnected:
+		" Server still disconnected; restart the session (or reconnect it interactively) to use the fresh credential.",
+};
+
+/**
+ * `/mcp reauth <name>` for ACP/text/RPC mode: the shared engine in
+ * `mcp/oauth-reauth.ts` (same browser flow, client-credential assembly, and
+ * persistence policy as the TUI) presented as plain text.
+ *
+ * omp usually runs on the user's machine when driven over ACP, so opening the
+ * browser works like the TUI. No clipboard copy (OSC 52 would corrupt the ACP
+ * JSON-RPC stream on stdout) and no manual-code input (ACP has no composer), so
+ * the redirect must reach this machine's local callback server.
+ */
+async function handleReauthCommand(rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	// `reauth` takes no flags: the whole rest is the name, which may contain spaces ("MaaS Slack").
+	const name = rest.trim();
+	if (!name) return usage(t("Usage: /mcp reauth <name>"), runtime);
+	const found = await findMcpServerForAuth(name, runtime.cwd, runtime.mcpManager, {
+		preferManager: true,
+		// An opted-out project config must not be resurrected (or get bindings written).
+		enableProjectConfig: cfgMcpEnableProjectConfig.get(runtime.settings),
+	});
+	if (!found)
+		return usage(t('Server "{name}" not found. Run /mcp list to see configured servers.', { name }), runtime);
+
+	const emit = (text: string): void => {
+		void Promise.resolve(runtime.output(text)).catch(() => {});
+	};
+	const run = async (): Promise<SlashCommandResult> => {
+		try {
+			await reauthorizeMcpServer(name, found, {
+				authStorage: runtime.session.modelRegistry.authStorage,
+				signal: runtime.signal,
+				cwd: runtime.cwd,
+				onReauthorizing: () =>
+					emit(t('Reauthorizing "{name}"… opening your browser (5 minute timeout).', { name })),
+				onAuth: info => {
+					openPath(info.url);
+					emit(
+						[
+							t("━━━ OAuth Authorization Required ━━━"),
+							t("Opening your browser to authorize. If it did not open:"),
+							info.url,
+							...(info.instructions ? ["", info.instructions] : []),
+						].join("\n"),
+					);
+				},
+				onProgress: message => emit(message),
+			});
+			// Hosts with a live manager for this server (ACP) pick the credential up now;
+			// RPC and print mode have none, so the guidance says what to do instead.
+			const state = await runtime.reconnectMcpServer?.(name, found.config);
+			const suffix = state
+				? t(RECONNECT_SUFFIX[state])
+				: t(" Credentials apply on the next connection; restart the session if the server stays disconnected.");
+			emit(t('✓ Reauthorized "{name}" ({scope} config).{suffix}', { name, scope: found.scope, suffix }));
+		} catch (error) {
+			if (error instanceof MCPOAuthCancelledError) {
+				emit(t('Reauthorization cancelled for "{name}".', { name }));
+				return commandConsumed({ failed: true });
+			}
+			runtime.signal?.throwIfAborted();
+			if (error instanceof McpReauthRefusalError) return usage(error.message, runtime);
+			return usage(
+				t('Failed to reauthorize server "{name}": {error}', { name, error: errorMessage(error) }),
+				runtime,
+			);
+		}
+	};
+	// RPC's prompt API must return immediately and keep its command queue free for
+	// `abort`; a browser wait would otherwise park it for up to five minutes.
+	if (runtime.runCommandInBackground) {
+		runtime.runCommandInBackground(() =>
+			run().then(
+				() => undefined,
+				() => undefined,
+			),
+		);
+		return;
+	}
+	return await run();
+}
+
+const MCP_HELP_TEXT = [
 	"MCP server management (ACP mode)",
 	"  /mcp list                                               List configured servers",
 	"  /mcp enable <name>                                      Enable a server",
@@ -499,13 +422,80 @@ const MCP_HELP_LINES = [
 	"  /mcp resources                                          List resources from all servers",
 	"  /mcp prompts                                            List prompts from all servers",
 	"  /mcp test <name>                                        Test connection to a server",
+	"  /mcp reauth <name>                                      Reauthorize OAuth for a server (opens browser)",
 	"  /mcp add <name> [--scope project|user] [--url <url>]    Add a server (non-interactive)",
 	"  /mcp add <name> [-- <command...>]                       Add a stdio server",
-	"  /mcp smithery-search <kw> [--scope project|user]        Search Smithery registry",
 	"  /mcp help                                               Show this help",
 ];
 
-const TUI_ONLY_MCP_VERBS = new Set(["reauth", "unauth", "smithery-login", "smithery-logout", "reconnect"]);
+async function dispatchMcp(verb: string, rest: string, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
+	switch (verb) {
+		case "":
+		case "help":
+			await runtime.output(MCP_HELP_TEXT.map(line => t(line)).join("\n"));
+			return;
+		case "notifications":
+			return usage(
+				t("MCP notifications require the TUI client (live MCPManager). Use /mcp list to see server status."),
+				runtime,
+			);
+		case "unauth":
+		case "reconnect":
+			return usage(
+				t("/mcp {verb} requires OAuth or browser flows only available in the TUI client.", { verb }),
+				runtime,
+			);
+		case "resources":
+			return listFromServers(runtime, "resources", async (name, connection) =>
+				(await listResources(connection)).map(resource => `${name}/${resource.uri}`),
+			);
+		case "prompts":
+			return listFromServers(runtime, "prompts", async (name, connection) =>
+				(await listPrompts(connection)).map(
+					prompt => `${name}/${prompt.name}${prompt.description ? ` — ${prompt.description}` : ""}`,
+				),
+			);
+		case "test":
+			return handleTestCommand(rest, runtime);
+		case "reauth":
+			return handleReauthCommand(rest, runtime);
+		case "add":
+			return handleAddCommand(rest, runtime);
+		case "reload": {
+			runtime.signal?.throwIfAborted();
+			let result;
+			try {
+				result = await runtime.session.reloadMCPServers();
+			} catch (error) {
+				runtime.signal?.throwIfAborted();
+				return usage(t("MCP reload failed: {error}", { error: errorMessage(error) }), runtime);
+			}
+			if (!result) return usage(t("MCP runtime reload is unavailable in this session."), runtime);
+			runtime.signal?.throwIfAborted();
+			await runtime.refreshCommands();
+			const lines = [
+				t("MCP runtime reload requested."),
+				t("Connected MCP servers: {count}", { count: result.connectedServers.length }),
+			];
+			for (const [name, error] of result.errors) lines.push(`${name}: ${error}`);
+			await runtime.output(lines.join("\n"));
+			return commandConsumed({ failed: result.errors.size > 0 });
+		}
+		case "list":
+			return handleListCommand(runtime);
+		case "enable":
+		case "disable":
+			return handleEnableDisableCommand(verb, rest, runtime);
+		case "remove":
+		case "rm":
+			return handleRemoveCommand(rest, runtime);
+		default:
+			return usage(
+				t("Unknown /mcp subcommand: {verb}. Use /mcp help for available subcommands.", { verb }),
+				runtime,
+			);
+	}
+}
 
 /** ACP/text-mode `/mcp` handler. Shared by both dispatchers via the spec. */
 export async function handleMcpAcp(
@@ -513,49 +503,5 @@ export async function handleMcpAcp(
 	runtime: SlashCommandRuntime,
 ): Promise<SlashCommandResult> {
 	const { verb, rest } = parseSubcommand(command.args);
-	if (!verb || verb === "help") {
-		await runtime.output(MCP_HELP_LINES.map(line => t(line)).join("\n"));
-		return commandConsumed();
-	}
-	if (verb === "notifications") {
-		return usage(
-			t("MCP notifications require the TUI client (live MCPManager). Use /mcp list to see server status."),
-			runtime,
-		);
-	}
-	if (TUI_ONLY_MCP_VERBS.has(verb)) {
-		return usage(
-			t("/mcp {verb} requires OAuth or browser flows only available in the TUI client.", { verb }),
-			runtime,
-		);
-	}
-	switch (verb) {
-		case "resources":
-			return await handleResourcesCommand(runtime);
-		case "prompts":
-			return await handlePromptsCommand(runtime);
-		case "test":
-			return await handleTestCommand(rest, runtime);
-		case "add":
-			return await handleAddCommand(rest, runtime);
-		case "smithery-search":
-			return await handleSmitherySearchCommand(rest, runtime);
-		case "reload":
-			await runtime.refreshCommands();
-			await runtime.output(t("MCP runtime reload requested."));
-			return commandConsumed();
-		case "list":
-			return await handleListCommand(runtime);
-		case "enable":
-		case "disable":
-			return await handleEnableDisableCommand(verb, rest, runtime);
-		case "remove":
-		case "rm":
-			return await handleRemoveCommand(rest, runtime);
-		default:
-			return usage(
-				t("Unknown /mcp subcommand: {verb}. Use /mcp help for available subcommands.", { verb }),
-				runtime,
-			);
-	}
+	return (await dispatchMcp(verb, rest, runtime)) ?? commandConsumed();
 }

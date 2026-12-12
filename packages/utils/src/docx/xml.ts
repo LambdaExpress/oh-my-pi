@@ -91,8 +91,19 @@ export function parseXml(source: string): XmlElement {
 			offset = end + 1;
 			continue;
 		}
-		const end = source.indexOf(">", lessThan + 1);
-		if (end === -1) throw new Error("Invalid XML: unterminated tag");
+		let end = lessThan + 1;
+		let quote: string | undefined;
+		for (; end < source.length; end++) {
+			const character = source[end];
+			if (quote !== undefined) {
+				if (character === quote) quote = undefined;
+			} else if (character === '"' || character === "'") {
+				quote = character;
+			} else if (character === ">") {
+				break;
+			}
+		}
+		if (end === source.length) throw new Error("Invalid XML: unterminated tag");
 		const raw = source.slice(lessThan + 1, end).trim();
 		if (raw.startsWith("/")) {
 			if (stack.length === 1) throw new Error("Invalid XML: unexpected closing tag");

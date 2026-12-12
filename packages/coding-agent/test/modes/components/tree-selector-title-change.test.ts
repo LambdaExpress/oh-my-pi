@@ -1,12 +1,11 @@
-import { beforeAll, describe, expect, it } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { TreeSelectorComponent } from "@oh-my-pi/pi-tui/overlays/tree-selector";
-import * as themeModule from "@oh-my-pi/pi-tui/theme";
 import {
 	type SessionEntry,
 	type SessionTreeNode,
 	TITLE_CHANGE_ENTRY_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { renderTreeSelector } from "../../helpers/tree-selector";
 
 const TIMESTAMP = "2026-01-02T03:04:05.000Z";
 const TITLE_TEXT = "Release readiness review";
@@ -55,16 +54,10 @@ function titleChangeConversation(): { tree: SessionTreeNode[]; leafId: string } 
 
 function renderRows(filterMode?: FilterMode): string[] {
 	const { tree, leafId } = titleChangeConversation();
-	const selector = new TreeSelectorComponent(
-		tree,
-		leafId,
-		60,
-		() => {},
-		() => {},
-		undefined,
-		filterMode,
-	);
-	return selector.render(120).map(line => Bun.stripANSI(line));
+	return renderTreeSelector(
+		{ roots: tree, currentLeafId: leafId, initialFilterMode: filterMode ?? "default" },
+		{ columns: 120, rows: 60 },
+	).split("\n");
 }
 
 function rowIndex(rows: readonly string[], text: string): number {
@@ -73,11 +66,7 @@ function rowIndex(rows: readonly string[], text: string): number {
 	return index;
 }
 
-describe("TreeSelectorComponent title change rendering", () => {
-	beforeAll(async () => {
-		await themeModule.initTheme(false, undefined, undefined, "dark", "light");
-	});
-
+describe("Tree selector title change rendering", () => {
 	it("hides title changes in the default view without leaving a blank visible row", () => {
 		const rows = renderRows();
 		const userIndex = rowIndex(rows, "user: Name this session");

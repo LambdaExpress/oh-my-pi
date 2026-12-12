@@ -1,453 +1,442 @@
-import { beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
-import { stripVTControlCharacters } from "node:util";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import { ReadToolGroupComponent } from "@oh-my-pi/pi-tui/chat/read-tool-group";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
-import { Text, type TUI } from "@oh-my-pi/pi-tui";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EVAL_BROWSER_ACTIVITY_OP } from "../src/eval/preludes";
+import "../src/ui/tools";
+import "../src/ui/styles/tools";
+import "../src/ui/styles/transcript/read-group";
+import { printRows } from "../src/ui/print-rows";
+import { ReadGroup, ReadGroupBlock } from "../src/ui/transcript/read-group";
+import { ToolBlock, ToolCall, type ToolCallResult } from "../src/ui/transcript/tool-block";
+import type { SingleResult, TaskToolDetails } from "../src/task/task-details";
+import { setLocale } from "../src/i18n";
+import { createRoot, jsx } from "@oh-my-pi/pi-tui";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { nativeShell } from "./helpers/native-shell";
 
-const uiStub = {
-	requestRender() {},
-	requestComponentRender() {},
-	resetDisplay() {},
-} as unknown as TUI;
+const originalTheme = currentTheme();
+const created: ToolCall[] = [];
+beforeEach(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true });
+	setCurrentTheme(loadThemeSync("dark"));
+});
+afterEach(() => {
+	for (const call of created.splice(0)) call.dispose();
+	setCurrentTheme(originalTheme);
+	resetSettingsForTest();
+});
 
-const darkTheme = await getThemeByName("dark");
-
-/** One rendered tool row, control sequences stripped. */
-function visibleRows(component: { render(width: number): readonly string[] }, width = 200): string[] {
-	return component.render(width).map(line => stripVTControlCharacters(line));
+/** A call driven through the same model and ToolBlock as the real transcript. */
+function toolCard(name: string, args: unknown, label?: string): ToolCall {
+	const call = new ToolCall({ id: `call-${created.length}`, name, args, label, shellVisualization: false });
+	created.push(call);
+	return call;
 }
 
-function toolCard(toolName: string, args: unknown, label?: string): ToolExecutionComponent {
-	const tool = label === undefined ? undefined : ({ label } as unknown as AgentTool);
-	return new ToolExecutionComponent(toolName, args, {}, tool, uiStub);
+function rows(call: ToolCall, width = 200): string[] {
+	return printRows(() => ToolBlock({ call }), width)
+		.map(Bun.stripANSI)
+		.filter(row => row.trim() !== "");
 }
 
-/** Settle a card so its folded row is asserted without the live-call spinner. */
-function settle(card: ToolExecutionComponent, details?: unknown): ToolExecutionComponent {
-	card.updateResult({ content: [{ type: "text", text: "ok" }], details });
-	return card;
+function settle(call: ToolCall, details?: unknown): ToolCall {
+	call.setArgsComplete();
+	call.setExecutionStarted();
+	call.updateResult({ content: [{ type: "text", text: "ok" }], details }, false);
+	return call;
 }
 
 describe("folded tool rows", () => {
-	beforeEach(() => {
-		if (!darkTheme) throw new Error("Failed to load dark theme");
-		setThemeInstance(darkTheme);
+	it("folds an Eval call to its title and restores the unchanged code cell", () => {
+		const call = toolCard(
+			"eval",
+			{ language: "js", title: "Inspect production flow", code: "console.log(1)" },
+			"Eval",
+		);
+		expect(rows(call).join("\n")).toContain("console.log(1)");
+		call.setRowsFolded(true);
+		expect(rows(call)).toHaveLength(1);
+		expect(rows(call)[0]).toContain("Eval: Inspect production flow");
+		expect(rows(call).join("\n")).not.toContain("console.log(1)");
+		call.setExpanded(true);
+		expect(rows(call).join("\n")).toContain("console.log(1)");
+		call.setExpanded(false);
+		call.setRowsFolded(false);
+		expect(rows(call).join("\n")).toContain("console.log(1)");
 	});
 
-	it("folds an eval call to its title and restores the code cell", () => {
-		const card = toolCard("eval", { language: "py", title: "stall vs fix production", code: "print(1)" }, "Eval");
-		expect(visibleRows(card).join("\n")).toContain("print(1)");
-
-		card.setToolRowsFolded(true);
-		const folded = visibleRows(card);
-		expect(folded).toHaveLength(1);
-		expect(folded[0]!.trim()).toEndWith("Eval: stall vs fix production");
-
-		card.setToolRowsFolded(false);
-		expect(visibleRows(card).join("\n")).toContain("print(1)");
-	});
-
-	it("counts a flat Task as one agent and restores its full brief", () => {
-		const card = toolCard(
+	it("folds a flat Task and restores its full brief", () => {
+		const call = toolCard(
 			"task",
-			{ agent: "reviewer", name: "AuthProbe", task: "# Target\nReview session-cookie validation before release." },
+			{ agent: "reviewer", name: "AuthProbe", task: "# Target\nReview session-cookie validation." },
 			"Task",
 		);
-		card.setToolRowsFolded(true);
-
-		const folded = visibleRows(card);
-		expect(folded).toHaveLength(1);
-		expect(folded[0]).toMatch(/:\s*1\b/);
-		expect(folded[0]).toContain("Review session-cookie validation before release.");
-		expect(folded[0]).not.toContain("# Target");
-		card.updateResult({ content: [{ type: "text", text: "review complete" }] });
-		expect(visibleRows(card)[0]).toMatch(/:\s*1\b/);
-		expect(visibleRows(card)[0]).toContain("Review session-cookie validation before release.");
-
-		card.setToolRowsFolded(false);
-		expect(visibleRows(card).join("\n")).toContain("Review session-cookie validation before release.");
+		call.setRowsFolded(true);
+		expect(rows(call)).toHaveLength(1);
+		expect(rows(call)[0]).not.toContain("Review session-cookie validation.");
+		expect(rows(call)[0]).not.toContain("# Target");
+		settle(call);
+		expect(rows(call)).toHaveLength(1);
+		call.setExpanded(true);
+		expect(rows(call).join("\n")).toContain("Review session-cookie validation.");
+		expect(call.facts.args()).toMatchObject({
+			name: "AuthProbe",
+			task: "# Target\nReview session-cookie validation.",
+		});
 	});
 
-	it("updates the batch Task count as assignments stream in and retains it after settlement", () => {
-		const card = toolCard("task", { context: "# Goal" }, "Task");
-		card.setToolRowsFolded(true);
-		expect(visibleRows(card)[0]).not.toMatch(/\d/);
-		card.updateArgs({
-			tasks: [{ name: "FoldAdvisorCard", task: "# Target\nShow note counts and blockers" }],
-		});
-		expect(visibleRows(card)[0]).toMatch(/:\s*1\b/);
-		expect(visibleRows(card)[0]).toContain("Show note counts and blockers");
-		card.updateArgs({
+	it("keeps streamed Task assignments through folded partial and final results", () => {
+		const call = toolCard("task", { context: "# Goal" }, "Task");
+		call.setRowsFolded(true);
+		call.updateArgs({ tasks: [{ name: "First", task: "# Target\nShow note counts" }] });
+		expect(rows(call)).toHaveLength(1);
+		const assignments = [
+			{ name: "First", task: "Show note counts" },
+			{ name: "Second", task: "Keep SSH errors on one line" },
+		];
+		call.updateArgs({
 			context: "# Goal\nFix Advisor and SSH transcript folding",
-			tasks: [
-				{ name: "FoldAdvisorCard", task: "# Target\nShow note counts and blockers" },
-				{ name: "FoldSshResult", task: "# Target\nKeep SSH errors on one line" },
-			],
+			tasks: assignments,
 		});
-
-		const lines = visibleRows(card, 110);
-		expect(lines).toHaveLength(1);
-		expect(lines[0]).toMatch(/:\s*2\b/);
-		expect(lines[0]).toContain("Fix Advisor and SSH transcript folding");
-		expect(lines[0]).not.toContain("# Goal");
-		const narrow = visibleRows(card, 32);
-		expect(narrow).toHaveLength(1);
-		expect(narrow[0]).toMatch(/:\s*2\b/);
-		expect(Bun.stringWidth(narrow[0]!)).toBeLessThanOrEqual(32);
-
-		card.updateResult({ content: [{ type: "text", text: "background tasks running" }] }, true);
-		expect(visibleRows(card)[0]).toMatch(/:\s*2\b/);
-		card.updateResult({ content: [{ type: "text", text: "all checks completed" }] });
-		expect(visibleRows(card)[0]).toMatch(/:\s*2\b/);
-		expect(visibleRows(card)[0]).toContain("Fix Advisor and SSH transcript folding");
-
-		card.setToolRowsFolded(false);
-		expect(visibleRows(card).join("\n")).toContain("Fix Advisor and SSH transcript folding");
-	});
-
-	it("distinguishes argument generation from waiting even for a headerless tool", () => {
-		const card = toolCard("bash", { command: "sleep 5" }, "Bash");
-		card.setToolRowsFolded(true);
-		try {
-			expect(visibleRows(card)[0]).toContain(`${theme.symbol("cmd.pencil")} Bash: sleep 5`);
-			card.setArgsComplete();
-			expect(visibleRows(card)[0]).toContain(`${theme.icon.time} Bash: sleep 5`);
-			card.setExecutionStarted();
-			card.updateResult({ content: [{ type: "text", text: "progress" }] }, true);
-			expect(visibleRows(card)[0]).toContain(`${theme.icon.time} Bash: sleep 5`);
-			settle(card);
-			expect(visibleRows(card)[0]?.trim()).toBe("Bash: sleep 5");
-		} finally {
-			card.dispose();
+		for (const width of [110, 32]) {
+			const folded = rows(call, width);
+			expect(folded).toHaveLength(1);
+			expect(Bun.stringWidth(folded[0]!)).toBeLessThanOrEqual(width);
 		}
+		expect(rows(call)[0]).not.toContain("# Goal");
+		call.updateResult({ content: [{ type: "text", text: "background tasks running" }] }, true);
+		expect(rows(call)).toHaveLength(1);
+		const results: SingleResult[] = assignments.map((assignment, index) => ({
+			index,
+			id: assignment.name,
+			agent: "task",
+			agentSource: "bundled",
+			task: assignment.task,
+			exitCode: 0,
+			output: `Finished ${assignment.name}`,
+			stderr: "",
+			truncated: false,
+			durationMs: 100,
+			tokens: 0,
+			requests: 1,
+		}));
+		settle(call, { projectAgentsDir: null, results, totalDurationMs: 100 } satisfies TaskToolDetails);
+		expect(rows(call)).toHaveLength(1);
+		call.setExpanded(true);
+		const expanded = rows(call).join("\n");
+		for (const brief of ["Fix Advisor and SSH transcript folding", "Show note counts", "Keep SSH errors on one line"])
+			expect(expanded).toContain(brief);
+		for (const result of results) expect(expanded).toContain(result.output);
 	});
 
-	it("folds an edit to its path and green/red change counts", () => {
+	it("keeps pending, running, success and failure distinct on native folded nodes", async () => {
+		const call = toolCard("bash", { command: "sleep 5" }, "Bash");
+		call.setRowsFolded(true);
+		await using ui = await nativeShell();
+		ui.shell.transcript.append(() => ToolBlock({ call }));
+		expect(ui.node("tool").p).toMatchObject({ status: "pending", frame: "inline", preview: "none" });
+		call.setArgsComplete();
+		call.setExecutionStarted();
+		expect(ui.node("tool").p.status).toBe("running");
+		settle(call);
+		expect(ui.node("tool").p.status).toBe("done");
+		call.updateResult({ content: [{ type: "text", text: "boom" }], isError: true }, false);
+		expect(ui.node("tool").p.status).toBe("error");
+	});
+
+	it("keeps edit targets accented and addition/deletion counts in their semantic colors", () => {
 		const target = path.join(os.homedir(), "project", "README.md");
-		const card = toolCard("edit", { file_path: target }, "Edit");
-		card.updateResult({
-			content: [{ type: "text", text: "Updated README.md" }],
-			details: { diff: "@@ -1,2 +1,4 @@\n-old\n+new\n+more\n+most" },
-		});
-		card.setToolRowsFolded(true);
-
-		const row = card.render(200)[0] ?? "";
-		expect(stripVTControlCharacters(row)).toBe(" Edit: ~/project/README.md +3 -1");
-		// File targets keep the accent color every card header gives a path.
-		expect(row).toContain(theme.fg("accent", "~/project/README.md"));
-		// The counts keep their diff colors while folded, not just their digits.
-		expect(row).toContain(theme.fg("toolDiffAdded", "+3"));
-		expect(row).toContain(theme.fg("toolDiffRemoved", "-1"));
+		const call = toolCard("edit", { file_path: target }, "Edit");
+		call.updateResult(
+			{
+				content: [{ type: "text", text: "Updated" }],
+				details: { diff: "@@ -1,2 +1,4 @@\n-old\n+new\n+more\n+most" },
+			},
+			false,
+		);
+		call.setRowsFolded(true);
+		const raw = printRows(() => ToolBlock({ call }), 200).join("\n");
+		expect(Bun.stripANSI(raw)).toContain("~/project/README.md");
+		expect(raw).toContain(currentTheme().fg("accent", "~/project/README.md"));
+		expect(raw).toContain(currentTheme().style("ins", "+3"));
+		expect(raw).toContain(currentTheme().style("del", "−1"));
 	});
 
-	it("keeps file targets accented and other details muted", () => {
-		const written = settle(toolCard("write", { file_path: "src/app.ts" }, "Write"));
-		written.setToolRowsFolded(true);
-		const writeRow = written.render(200)[0] ?? "";
-		expect(writeRow).toContain(theme.fg("accent", "src/app.ts"));
-
-		// A write reports how many lines it wrote, in the same color a folded
-		// edit uses for its `+N`.
-		const filled = settle(toolCard("write", { file_path: "src/app.ts", content: "a\nb\nc" }, "Write"));
-		filled.setToolRowsFolded(true);
-		const filledRow = filled.render(200)[0] ?? "";
-		expect(stripVTControlCharacters(filledRow).trim()).toBe("Write: src/app.ts +3");
-		expect(filledRow).toContain(theme.fg("toolDiffAdded", "+3"));
-
-		// A renderer-less tool folds through the generic fallback: its path is a
-		// target, its pattern is prose.
-		const read = settle(toolCard("read", { path: "src/index.ts" }));
-		read.setToolRowsFolded(true);
-		expect(read.render(200)[0] ?? "").toContain(theme.fg("accent", "src/index.ts"));
-
-		const grep = settle(toolCard("grep", { pattern: "useState" }));
-		grep.setToolRowsFolded(true);
-		expect(grep.render(200)[0] ?? "").toContain(theme.fg("muted", "useState"));
+	it("shows Write line counts and keeps file targets distinct from search patterns", () => {
+		const written = settle(toolCard("write", { file_path: "src/app.ts", content: "a\nb\nc" }, "Write"));
+		written.setRowsFolded(true);
+		const raw = printRows(() => ToolBlock({ call: written }), 200).join("\n");
+		expect(Bun.stripANSI(raw)).toContain("src/app.ts");
+		expect(Bun.stripANSI(raw)).toMatch(/\b3\b/);
+		expect(raw).toContain(currentTheme().fg("accent", "src/app.ts"));
+		const grep = settle(toolCard("grep", { pattern: "useState" }, "Grep"));
+		grep.setRowsFolded(true);
+		expect(printRows(() => ToolBlock({ call: grep }), 200).join("\n")).toContain(
+			currentTheme().fg("muted", "useState"),
+		);
+		const glob = settle(toolCard("glob", { path: "src/**/*.ts" }, "Glob"));
+		glob.setRowsFolded(true);
+		expect(rows(glob)).toHaveLength(1);
+		expect(rows(glob)[0]).toContain("src/**/*.ts");
 	});
 
-	it("keeps the grep scope visible when a long pattern truncates during streaming and after settlement", () => {
+	it("bounds a long Grep summary and retains the full scope and pattern for disclosure", () => {
 		const scope = "MeowFT/Assets/AnimatorController/VRCFury FX.controller";
 		const pattern = "^--- !u!1101 &(1101517377532936435|1101578880696632637|1101102543447223915)$";
-		const card = toolCard("grep", { path: scope }, "Grep");
-		card.setToolRowsFolded(true);
-		try {
-			expect(card.render(200)[0]).toContain(theme.fg("accent", scope));
-			card.updateArgs({ pattern, path: scope });
-			const row = card.render(200)[0] ?? "";
-			expect(row).toContain(theme.fg("muted", pattern));
-			expect(row).toContain(theme.fg("accent", scope));
-			const streaming = visibleRows(card, 100)[0]!;
-			expect(streaming).toContain(scope);
-			expect(streaming).toContain("^--- !u!1101 &(");
-			expect(Bun.stringWidth(streaming)).toBeLessThanOrEqual(100);
-
-			settle(card);
-			const completed = visibleRows(card, 100)[0]!;
-			expect(completed).toContain(scope);
-			expect(completed).toContain("^--- !u!1101 &(");
-			expect(Bun.stringWidth(completed)).toBeLessThanOrEqual(100);
-		} finally {
-			card.dispose();
-		}
-	});
-
-	it("shows a glob selector in the muted search-pattern color", () => {
-		const pattern = "src/**/*.ts";
-		const card = settle(toolCard("glob", { path: pattern }, "Glob"));
-		card.setToolRowsFolded(true);
-		try {
-			const row = card.render(200)[0] ?? "";
-			expect(row).toContain(theme.fg("muted", pattern));
-			expect(row).not.toContain(theme.fg("accent", pattern));
-		} finally {
-			card.dispose();
+		const call = toolCard("grep", { path: scope }, "Grep");
+		call.setRowsFolded(true);
+		call.updateArgs({ pattern, path: scope });
+		call.setArgsComplete();
+		for (const final of [false, true]) {
+			if (final) settle(call);
+			const folded = rows(call, 100);
+			expect(folded).toHaveLength(1);
+			expect(Bun.stringWidth(folded[0]!)).toBeLessThanOrEqual(100);
+			call.setExpanded(true);
+			const disclosed = rows(call).join("\n");
+			expect(disclosed).toContain(scope);
+			expect(disclosed).toContain(pattern);
+			call.setExpanded(false);
 		}
 	});
 
 	it.each([
 		["grep", { pattern: "UploadAvatar\u0007\u001b[2J\t\nBuildBundle", path: ["src/app.ts", "test/app.ts"] }],
 		["glob", { path: ["UploadAvatar\u0007\u001b[2J\t\n*.cs", "test/**/*.cs"] }],
-	])("sanitizes folded %s searches and truncates them without wrapping", (name, args) => {
-		const card = settle(toolCard(name as string, args));
-		card.setToolRowsFolded(true);
-		try {
-			const rows = card.render(48);
-			expect(rows).toHaveLength(1);
-			expect(rows[0]).toContain("UploadAvatar");
-			expect(rows[0]).not.toMatch(/[\u0007\r\n\t]|\u001b\[2J/);
-			expect(Bun.stringWidth(stripVTControlCharacters(rows[0]!))).toBeLessThanOrEqual(48);
-		} finally {
-			card.dispose();
-		}
+		["custom_run", { command: "printf 'x'\u0007\u001b[2J\r\nsecond" }],
+	])("sanitizes model-authored %s arguments into one width-bounded row", (name, args) => {
+		const call = settle(toolCard(name as string, args));
+		call.setRowsFolded(true);
+		const raw = printRows(() => ToolBlock({ call }), 48);
+		expect(raw).toHaveLength(1);
+		expect(raw[0]).not.toMatch(/[\u0007\r\n\t]|\u001b\[2J/);
+		expect(Bun.stringWidth(Bun.stripANSI(raw[0]!))).toBeLessThanOrEqual(48);
 	});
 
-	it("paints a read target the same way whether the card or the read group hosts it", () => {
-		// A `skill://` read can land in either component depending on when the
-		// streamed args first parsed, so both rows must agree on the target color.
-		const uri = "skill://21cp-bitbucket-pr-api";
-		const card = settle(toolCard("read", { path: uri }, "Read"));
-		card.setToolRowsFolded(true);
-		const group = new ReadToolGroupComponent({ showContentPreview: false });
-		group.updateArgs({ path: uri }, "call_skill");
-		group.setToolRowsFolded(true);
-
-		expect(card.render(120)[0] ?? "").toContain(theme.fg("accent", uri));
-		expect(group.render(120)[0] ?? "").toContain(theme.fg("accent", uri));
+	it("folds custom and MCP calls through their real naming metadata", () => {
+		const custom = settle(toolCard("custom_scan", { path: path.join(os.homedir(), "notes.txt") }));
+		custom.setRowsFolded(true);
+		expect(rows(custom)).toHaveLength(1);
+		expect(rows(custom)[0]).toContain("custom_scan:");
+		custom.setExpanded(true);
+		expect(rows(custom).join("\n")).toContain("notes.txt");
+		const mcp = settle(toolCard("mcp__atlassian_search", { query: "CEN21-7022" }, "atlassian/search"));
+		mcp.setRowsFolded(true);
+		expect(rows(mcp)).toHaveLength(1);
+		expect(rows(mcp)[0]).toContain("atlassian/search");
+		expect(rows(mcp)[0]).toContain("CEN21-7022");
 	});
 
-	it("shows the outgoing IRC recipient and keeps its message preview current while folded", () => {
+	it("folds outgoing IRC recipients and discloses the retained streamed message", () => {
 		const args = { path: "agent://ReviewPeer", content: "Confirm the constraints" };
-		const card = toolCard("write", args, "Write");
-		card.setToolRowsFolded(true);
-		try {
-			const pending = visibleRows(card)[0] ?? "";
-			expect(pending).toContain(`IRC ${theme.nav.selected} ReviewPeer: Confirm the constraints`);
-
-			card.updateArgs({
-				...args,
-				__partialJson: '{"path":"agent://ReviewPeer","content":"Confirm the constraints and check the render',
-			});
-			expect(visibleRows(card)[0]).toContain("Confirm the constraints and check the render");
-
-			card.updateArgs({ ...args, content: "Confirm the constraints and check the renderer." });
-			settle(card);
-			expect(visibleRows(card)[0]?.trim()).toBe(
-				`IRC ${theme.nav.selected} ReviewPeer: Confirm the constraints and check the renderer.`,
-			);
-		} finally {
-			card.dispose();
-		}
+		const call = toolCard("write", args, "Write");
+		call.setRowsFolded(true);
+		expect(rows(call)[0]).toContain("ReviewPeer");
+		call.setArgsComplete();
+		call.setExpanded(true);
+		expect(rows(call).join("\n")).toContain("Confirm the constraints");
+		call.updateArgs({ ...args, content: "Confirm the constraints and check the renderer." });
+		settle(call);
+		expect(rows(call).join("\n")).toContain("Confirm the constraints and check the renderer.");
+		call.setExpanded(false);
+		call.updateArgs({ path: "agent://all", content: `Review the search\u0007\u001b[2J\t\nscope ${"界".repeat(80)}` });
+		const raw = printRows(() => ToolBlock({ call }), 60);
+		expect(raw).toHaveLength(1);
+		expect(raw[0]).not.toMatch(/[\u0007\r\n\t]|\u001b\[2J/);
+		expect(Bun.stringWidth(Bun.stripANSI(raw[0]!))).toBeLessThanOrEqual(60);
 	});
 
-	it("keeps a broadcast message visible on one safe, width-bounded IRC row", () => {
-		const card = settle(
-			toolCard(
-				"write",
-				{ path: "agent://all", content: `Review the search\u0007\u001b[2J\t\nscope ${"界".repeat(80)}` },
-				"Write",
-			),
-		);
-		card.setToolRowsFolded(true);
-		try {
-			const rows = card.render(60);
-			expect(rows).toHaveLength(1);
-			expect(stripVTControlCharacters(rows[0]!)).toContain(`IRC ${theme.nav.selected} all: Review the search`);
-			expect(rows[0]).not.toMatch(/[\u0007\r\n\t]|\u001b\[2J/);
-			expect(Bun.stringWidth(stripVTControlCharacters(rows[0]!))).toBeLessThanOrEqual(60);
-		} finally {
-			card.dispose();
-		}
-	});
-
-	it("folds a device write to the operation it ran, not the device URL", () => {
-		const mounted = new Map<string, AgentTool>([["adb", { label: "ADB" } as unknown as AgentTool]]);
-		// The host exposes one canonical resolver (`XdevMountedState.resolve`);
-		// the card consults it for both the label and the delegated renderer.
-		const writeTool = {
-			label: "Write",
-			session: { xdev: { resolve: (name: string) => mounted.get(name) } },
-		} as unknown as AgentTool;
-		const deviceCard = (content: string) =>
-			new ToolExecutionComponent("write", { path: "xd://adb", content }, {}, writeTool, uiStub);
-
-		const shell = settle(deviceCard('{"op":"shell","command":"logcat -d"}'));
-		shell.setToolRowsFolded(true);
-		expect(visibleRows(shell).map(row => row.trim())).toEqual(["ADB: shell logcat -d"]);
-
-		// A file subject inside the device args keeps its accent color.
-		const pull = settle(deviceCard('{"op":"pull","path":"/sdcard/shot.png"}'));
-		pull.setToolRowsFolded(true);
-		const pullRow = pull.render(200)[0] ?? "";
-		expect(stripVTControlCharacters(pullRow).trim()).toBe("ADB: pull /sdcard/shot.png");
-		expect(pullRow).toContain(theme.fg("accent", "/sdcard/shot.png"));
-
-		// Payloads the known keys do not name still say what the call acts on.
-		const tap = settle(deviceCard('{"op":"tap","x":540,"y":1200}'));
-		tap.setToolRowsFolded(true);
-		expect(visibleRows(tap).map(row => row.trim())).toEqual(["ADB: tap 540 1200"]);
-
-		const mcpTool = {
-			label: "Write",
-			session: {
-				xdev: {
-					resolve: (name: string) =>
-						name === "mcp__atlassian__downloadjiraattachment"
-							? ({ label: "atlassian/downloadJiraAttachment" } as unknown as AgentTool)
-							: undefined,
-				},
+	it("keeps an interrupted tool neutral while a genuine failure carries an error cue", () => {
+		const interrupted = toolCard("bash", { command: "sleep 10" }, "Bash");
+		interrupted.updateResult(
+			{
+				content: [{ type: "text", text: "aborted" }],
+				isError: true,
+				details: { source: "interrupt_skipped", __synthetic: true },
 			},
-		} as unknown as AgentTool;
-		const attachment = settle(
-			new ToolExecutionComponent(
-				"write",
-				{
-					path: "xd://mcp__atlassian__downloadjiraattachment",
-					content: '{"issue":"CEN21-7022","filename":"evidence.zip"}',
-				},
-				{},
-				mcpTool,
-				uiStub,
-			),
+			false,
 		);
-		attachment.setToolRowsFolded(true);
-		expect(visibleRows(attachment).map(row => row.trim())).toEqual(["atlassian/downloadJiraAttachment: CEN21-7022"]);
+		interrupted.setRowsFolded(true);
+		const failed = toolCard("bash", { command: "exit 1" }, "Bash");
+		failed.updateResult({ content: [{ type: "text", text: "boom" }], isError: true }, false);
+		failed.setRowsFolded(true);
+		const error = currentTheme().symbols.symbol("status.error");
+		expect(rows(interrupted)[0]).not.toContain(error);
+		expect(rows(failed)[0]).toContain(error);
 	});
 
-	it("folds a failed call with an error cue a successful one does not carry", () => {
-		const failing = toolCard("bash", { command: "exit 1" }, "Bash");
-		failing.updateResult({ content: [{ type: "text", text: "boom" }], isError: true });
-		failing.setToolRowsFolded(true);
-		const succeeded = toolCard("bash", { command: "true" }, "Bash");
-		succeeded.updateResult({ content: [{ type: "text", text: "ok" }] });
-		succeeded.setToolRowsFolded(true);
+	it.each(["error", "abort", "background"] as const)(
+		"keeps the Browser label after %s and on history replay without exposing the marker",
+		state => {
+			const args = { language: "js", title: "Inspect the login page", code: "await browser.tabs.list()" };
+			const call = toolCard("eval", args, "Eval");
+			call.setRowsFolded(true);
+			const details = {
+				hasBrowserActivity: true,
+				cells: [
+					{
+						index: 0,
+						language: "js",
+						code: args.code,
+						title: args.title,
+						output: "Browser output",
+						status: "running",
+						statusEvents: [{ op: EVAL_BROWSER_ACTIVITY_OP }],
+					},
+				],
+			};
+			call.updateResult({ content: [{ type: "text", text: "Browser output" }], details }, true);
+			const final: ToolCallResult = {
+				content: [{ type: "text", text: state === "error" ? "Page failed" : "Browser output" }],
+				isError: state === "error",
+				details: {
+					...details,
+					cells: [{ ...details.cells[0], status: state === "error" ? "error" : "complete" }],
+					...(state === "background" ? { async: { state: "running", jobId: "browser-job", type: "eval" } } : {}),
+				},
+			};
+			call.updateResult(final, state === "background");
+			if (state === "abort") call.seal();
+			expect(rows(call)[0]).toContain("Browser:");
+			call.setExpanded(true);
+			expect(rows(call).join("\n")).not.toContain(EVAL_BROWSER_ACTIVITY_OP);
+			const replayed = toolCard("eval", args, "Eval");
+			replayed.updateResult(structuredClone(final), state === "background");
+			replayed.setRowsFolded(true);
+			expect(rows(replayed)[0]).toContain("Browser:");
+			replayed.setExpanded(true);
+			expect(rows(replayed).join("\n")).not.toContain(EVAL_BROWSER_ACTIVITY_OP);
+		},
+	);
 
-		const failedRow = failing.render(120)[0] ?? "";
-		expect(failedRow).toContain(theme.styledSymbol("status.error", "error"));
-		expect(failedRow).toContain(theme.fg("error", theme.bold("Bash")));
-		expect(succeeded.render(120)[0] ?? "").not.toContain(theme.styledSymbol("status.error", "error"));
+	it("retains Browser classification when an aborted replacement has no new details", () => {
+		const call = toolCard("eval", { language: "js", title: "Read page", code: "await browser.tabs.list()" }, "Eval");
+		call.setRowsFolded(true);
+		call.updateResult({ content: [], details: { hasBrowserActivity: true } }, true);
+		call.updateResult({ content: [{ type: "text", text: "aborted" }] }, false);
+		call.seal();
+		expect(rows(call)[0]).toContain("Browser:");
+		const ordinary = settle(
+			toolCard("eval", { language: "js", title: "Mention browser", code: 'console.log("browser")' }, "Eval"),
+		);
+		ordinary.setRowsFolded(true);
+		expect(rows(ordinary)[0]).toContain("Eval:");
+		expect(rows(ordinary)[0]).not.toContain("Browser:");
 	});
 
-	it("keeps an interrupted call neutral while folded", () => {
-		// A steering interrupt sets isError on its placeholder; the full card
-		// renders that as normal control flow, and the folded row must match.
-		const card = toolCard("bash", { command: "sleep 10" }, "Bash");
-		card.updateResult({
-			content: [{ type: "text", text: "aborted" }],
-			isError: true,
-			details: { source: "interrupt_skipped", __synthetic: true },
+	it.each([
+		["read", { path: "src/translated-target.ts" }, "Read"],
+		[
+			"ssh_transfer",
+			{ op: "upload", host: "build-host", local_path: "local.ts", remote_path: "/tmp/remote.ts" },
+			"SSH Transfer",
+		],
+	] as const)("keeps %s labels English in a Chinese interface", (name, args, label) => {
+		setLocale("zh-CN");
+		try {
+			const call = settle(toolCard(name, args));
+			call.setRowsFolded(true);
+			expect(rows(call)).toHaveLength(1);
+			expect(rows(call)[0]).toContain(`${label}:`);
+		} finally {
+			setLocale(null);
+		}
+	});
+
+	it.each(["call", "cell"] as const)(
+		"classifies old %s browser events on failed history replay without a new marker",
+		placement => {
+			const args = { language: "js", title: "Replay browser history", code: "await browser.tabs.list()" };
+			const event = { op: "browser", action: "navigate", url: "https://example.com/history" };
+			const details =
+				placement === "call"
+					? { statusEvents: [event] }
+					: {
+							cells: [
+								{
+									index: 0,
+									language: "js",
+									code: args.code,
+									output: "failed navigation",
+									status: "error",
+									statusEvents: [event],
+								},
+							],
+						};
+			const call = toolCard("eval", args, "Eval");
+			call.updateResult(
+				structuredClone({ content: [{ type: "text", text: "failed navigation" }], details, isError: true }),
+				false,
+			);
+			call.setRowsFolded(true);
+			expect(rows(call)).toHaveLength(1);
+			expect(rows(call)[0]).toContain("Browser:");
+			call.setExpanded(true);
+			expect(rows(call).join("\n")).toContain("failed navigation");
+			expect(rows(call).join("\n")).not.toContain(EVAL_BROWSER_ACTIVITY_OP);
+			expect(call.facts.result()?.details).toEqual(details);
+		},
+	);
+
+	it("keeps a grouped Read writing until every call finishes, then expands normally", () => {
+		createRoot(dispose => {
+			try {
+				const group = new ReadGroup();
+				group.updateArgs({ path: "src/alpha.ts" }, "first");
+				group.updateArgs({ path: "src/beta.ts" }, "second");
+				group.setRowsFolded(true);
+				const paint = () =>
+					printRows(() => ReadGroupBlock({ group })(), 120)
+						.map(Bun.stripANSI)
+						.filter(row => row.trim());
+				expect(paint()).toHaveLength(1);
+				expect(paint()[0]).toContain("src/alpha.ts");
+				expect(paint()[0]).toContain("src/beta.ts");
+				group.updateResult({ content: [{ type: "text", text: "alpha" }] }, true, "first");
+				expect(group.status(group.entries())).toBe("running");
+				group.updateResult({ content: [{ type: "text", text: "alpha" }] }, false, "first");
+				expect(group.status(group.entries())).toBe("running");
+				expect(group.sealed()).toBe(false);
+				group.updateResult({ content: [{ type: "text", text: "beta" }] }, false, "second");
+				expect(group.status(group.entries())).toBe("done");
+				group.seal();
+				expect(paint()).toHaveLength(1);
+				group.setExpanded(true);
+				expect(paint().length).toBeGreaterThan(1);
+			} finally {
+				dispose();
+			}
 		});
-		card.setToolRowsFolded(true);
-
-		const row = card.render(120)[0] ?? "";
-		expect(row).not.toContain(theme.styledSymbol("status.error", "error"));
-		expect(row).not.toContain(theme.fg("error", theme.bold("Bash")));
 	});
 
-	it("folds a tool with no renderer summary to its naming argument", () => {
-		const card = settle(toolCard("custom_scan", { path: path.join(os.homedir(), "notes.txt") }));
-		card.setToolRowsFolded(true);
-
-		expect(visibleRows(card).map(row => row.trim())).toEqual(["custom_scan: ~/notes.txt"]);
-	});
-
-	it("keeps model-authored arguments to one sanitized row", () => {
-		const card = settle(toolCard("custom_run", { command: "printf 'x'\u0007\u001b[2J\r\nsecond" }));
-		card.setToolRowsFolded(true);
-
-		const rows = card.render(80);
-		expect(rows).toHaveLength(1);
-		expect(rows[0]).not.toContain("\u0007");
-		expect(rows[0]).not.toContain("\u001b[2J");
-		expect(stripVTControlCharacters(rows[0]!)).toContain("custom_run: printf 'x' second");
-	});
-
-	it("truncates a long folded row instead of wrapping it", () => {
-		const card = settle(toolCard("custom_scan", { path: "a".repeat(300) }));
-		card.setToolRowsFolded(true);
-
-		const rows = card.render(40);
-		expect(rows).toHaveLength(1);
-		expect(stripVTControlCharacters(rows[0]!).length).toBeLessThanOrEqual(40);
-	});
-
-	it("folds blocks that mount after the container was folded", () => {
-		const transcript = new TranscriptContainer();
-		const early = settle(toolCard("bash", { command: "bun test" }, "Bash"));
-		transcript.addChild(early);
-		transcript.setToolRowsFolded(true);
-		expect(visibleRows(early)[0]?.trim()).toBe("Bash: bun test");
-
-		const late = settle(toolCard("read", { path: "src/index.ts" }, "Read"));
-		transcript.addChild(late);
-		expect(visibleRows(late)[0]?.trim()).toBe("Read: src/index.ts");
-
-		transcript.setToolRowsFolded(false);
-		expect(visibleRows(late)[0]?.trim()).not.toBe("Read: src/index.ts");
-	});
-
-	it("keeps a read group writing until every pending call finishes its arguments", () => {
-		const group = new ReadToolGroupComponent();
-		group.updateArgs({ path: "src/alpha.ts" }, "read-1");
-		group.updateArgs({ path: "src/beta.ts" }, "read-2");
-		expect(visibleRows(group).length).toBeGreaterThan(1);
-
-		group.setToolRowsFolded(true);
-		const rows = visibleRows(group);
-		expect(rows).toHaveLength(1);
-		expect(rows[0]).toContain("src/alpha.ts");
-		expect(rows[0]).toContain("src/beta.ts");
-		expect(rows[0]).toContain(theme.symbol("cmd.pencil"));
-		group.setExecutionStarted("read-1");
-		expect(visibleRows(group)[0]).toContain(theme.symbol("cmd.pencil"));
-		group.setArgsComplete("read-2");
-		expect(visibleRows(group)[0]).toContain(theme.icon.time);
-		group.updateResult({ content: [{ type: "text", text: "alpha" }] }, false, "read-1");
-		expect(visibleRows(group)[0]).toContain(theme.icon.time);
-		group.seal();
-		expect(visibleRows(group)[0]?.trim()).toBe("Read: src/alpha.ts, src/beta.ts");
-	});
-
-	it("drops the block gap between folded rows and keeps it around prose", () => {
-		const transcript = new TranscriptContainer();
-		transcript.addChild(settle(toolCard("bash", { command: "bun test" }, "Bash")));
-		transcript.addChild(settle(toolCard("read", { path: "src/app.ts" }, "Read")));
-		transcript.addChild(new Text("assistant reply", 0, 0));
-		transcript.setToolRowsFolded(true);
-
-		expect(visibleRows(transcript, 80).map(row => row.trim())).toEqual([
-			"Bash: bun test",
-			"Read: src/app.ts",
-			"",
-			"assistant reply",
-		]);
-
-		// Unfolded cards keep the transcript's standard one-row block gap.
-		transcript.setToolRowsFolded(false);
-		expect(visibleRows(transcript, 80).filter(row => row.trim() === "")).toHaveLength(2);
+	it("folds late-mounted calls and removes only the gap between adjacent folded tools", async () => {
+		const ctx = createInteractiveModeContext({ foldToolRows: true });
+		try {
+			for (const [id, name, args] of [
+				["early", "bash", { command: "bun test" }],
+				["late", "read", { path: "src/app.ts" }],
+			] as const) {
+				const pending = ctx.presentToolCall({ id, name, args, tool: undefined, cwd: process.cwd() });
+				pending.updateResult({ content: [{ type: "text", text: "ok" }] }, false, id);
+			}
+			ctx.present(() => jsx("text", { text: "assistant reply" }));
+			const output = renderTranscript(ctx, 80);
+			const first = output.findIndex(row => /Bash: bun test/i.test(row));
+			expect(first).toBeGreaterThanOrEqual(0);
+			expect(output[first + 1]).toContain("Read: src/app.ts");
+			expect(output[first + 2]).toBe("");
+			expect(output[first + 3]).toContain("assistant reply");
+			ctx.foldToolRows = false;
+			expect(renderTranscript(ctx, 80).join("\n")).toContain("bun test");
+		} finally {
+			ctx.shell.transcript.clear();
+			ctx.shell.overlays.closeAll();
+			ctx.shell.surface.dispose();
+			await ctx.sessionManager.close();
+		}
 	});
 });

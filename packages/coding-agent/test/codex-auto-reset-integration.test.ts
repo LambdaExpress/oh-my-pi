@@ -97,7 +97,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		sessions = [];
 		managers = [];
 		extraStorages = [];
-		tempDir = TempDir.createSync("@pi-codex-reset-");
+		tempDir = TempDir.createSync("pi-codex-reset-");
 	});
 
 	afterEach(async () => {
@@ -162,8 +162,11 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			"retry.baseDelayMs": 5,
 			"retry.maxDelayMs": 100,
 			"retry.maxRetries": 1,
-			"codexResets.autoRedeem": options.autoRedeem ?? "unset",
-			"claudeResets.autoRedeem": "no",
+			"codexResets.autoRedeem5h": options.autoRedeem ?? "unset",
+			"codexResets.autoRedeemWeekly": options.autoRedeem ?? "unset",
+			"claudeResets.autoRedeem5h": "no",
+			"claudeResets.autoRedeemWeekly": "no",
+			"claudeResets.autoRedeemFable": "no",
 			...(options.salvageHorizonHours === undefined
 				? {}
 				: { "codexResets.salvageHorizonHours": options.salvageHorizonHours }),
@@ -217,7 +220,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		return elicitations;
 	}
 
-	it("restores a blocked turn with a reset expiring within five minutes and continues", async () => {
+	it("restores an explicitly authorized blocked turn with an expiring reset and continues", async () => {
 		const account = {
 			accountId: "acct-a",
 			credentialId: 1,
@@ -225,16 +228,13 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			limitReached: true,
 			creditExpiresInMs: 4 * MINUTE,
 		};
-		const { session, targets, notices } = buildSession({ accounts: [account], streamErrorFirst: true });
+		const { session, targets } = buildSession({ accounts: [account], streamErrorFirst: true, autoRedeem: "yes" });
 		mockSchedulerWaitWithClock();
 
 		await session.prompt("trigger a codex usage limit");
-		await session.waitForIdle();
+		await session.waitForRunEnd();
 
-		expect(targets).toEqual([
-			{ provider: "openai-codex", credentialId: 1, accountId: "acct-a", email: EMAIL, creditId: "credit-1" },
-		]);
-		expect(notices).toContainEqual(expect.stringContaining(`Spending a saved Codex reset for ${EMAIL}`));
+		expect(targets).toEqual([{ provider: "openai-codex", credentialId: 1, accountId: "acct-a", email: EMAIL }]);
 		expect(session.agent.state.messages.at(-1)).toMatchObject({
 			role: "assistant",
 			stopReason: "stop",
@@ -304,7 +304,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			first.session.prompt("trigger first blocked turn"),
 			second.session.prompt("trigger second blocked turn"),
 		]);
-		await Promise.all([first.session.waitForIdle(), second.session.waitForIdle()]);
+		await Promise.all([first.session.waitForRunEnd(), second.session.waitForRunEnd()]);
 
 		const lastCreditStorage = await AuthStorage.create(":memory:");
 		extraStorages.push(lastCreditStorage);
@@ -315,7 +315,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		});
 		vi.spyOn(lastCreditStorage.resets, "list").mockResolvedValue([creditStatus(0)]);
 		await lastCredit.session.prompt("retry a stale 429 after the final credit was spent");
-		await lastCredit.session.waitForIdle();
+		await lastCredit.session.waitForRunEnd();
 
 		expect(lastCredit.targets).toEqual([]);
 		expect(spends).toBe(1);
@@ -340,7 +340,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		mockSchedulerWaitWithClock();
 
 		await session.prompt("trigger a codex usage limit");
-		await session.waitForIdle();
+		await session.waitForRunEnd();
 
 		expect(targets).toEqual([]);
 		expect(notices).toContainEqual(expect.stringContaining("auto-redeem is unset and no prompt UI is available"));
@@ -362,19 +362,20 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 			limitReached: false,
 			creditExpiresInMs: 2 * HOUR,
 		};
-		const { session, coordinator, targets, notices } = buildSession({ accounts: [expiring, salvageable] });
+		const { session, coordinator, targets } = buildSession({
+			accounts: [expiring, salvageable],
+			autoRedeem: "yes",
+			salvageHorizonHours: 0,
+		});
 
 		await session.fetchUsageReports();
 		await coordinator.sweepPromise;
 
-		expect(targets).toEqual([
-			{ provider: "openai-codex", credentialId: 1, accountId: "acct-a", email: EMAIL, creditId: "credit-1" },
-		]);
-		expect(notices).toContainEqual(expect.stringContaining("auto-redeem is unset and no prompt UI is available"));
+		expect(targets).toEqual([{ provider: "openai-codex", credentialId: 1, accountId: "acct-a", email: EMAIL }]);
 		expect([...coordinator.attemptedKeys]).toEqual([expect.stringContaining("openai-codex|-|1|")]);
 	});
 
-	it("spends a reset about to expire for an ACP client without form elicitation", async () => {
+	it("does not spend an expiring reset for an ACP client without form elicitation", async () => {
 		const account = {
 			accountId: "acct-a",
 			credentialId: 1,
@@ -391,16 +392,14 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		mockSchedulerWaitWithClock();
 
 		await session.prompt("trigger a codex usage limit");
-		await session.waitForIdle();
+		await session.waitForRunEnd();
 
 		// Extensions keep ACP's UI context; only the consent prompt knows it cannot reach anyone.
 		expect(session.extensionRunner?.hasUI()).toBe(true);
 		expect(elicitations).toEqual([]);
-		expect(targets).toEqual([
-			{ provider: "openai-codex", credentialId: 1, accountId: "acct-a", email: EMAIL, creditId: "credit-1" },
-		]);
-		expect(notices).toContainEqual(expect.stringContaining(`Spending a saved Codex reset for ${EMAIL}`));
-		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
+		expect(targets).toEqual([]);
+		expect(notices).toContainEqual(expect.stringContaining("auto-redeem is unset and no prompt UI is available"));
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "error" });
 	});
 
 	it("still asks an ACP client with form elicitation about a reset about to expire", async () => {
@@ -416,7 +415,7 @@ describe("Codex saved-reset consent without a prompt UI", () => {
 		mockSchedulerWaitWithClock();
 
 		await session.prompt("trigger a codex usage limit");
-		await session.waitForIdle();
+		await session.waitForRunEnd();
 
 		expect(elicitations).toEqual([expect.stringContaining("Spend a saved Codex rate-limit reset?")]);
 		expect(targets).toEqual([]);

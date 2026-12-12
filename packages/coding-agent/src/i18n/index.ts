@@ -1,5 +1,4 @@
 import { configureI18n, getLocale as getRuntimeLocale, setLocale as pinLocale, t } from "@oh-my-pi/pi-tui/i18n";
-import { settings } from "../config/settings";
 import { zhCN } from "./locales/zh-CN";
 
 export const SUPPORTED_LOCALES = ["en", "zh-CN"] as const;
@@ -25,19 +24,22 @@ export function detectSystemLocale(): Locale {
 	}
 }
 
-configureI18n({
-	// Locale from settings, following the system language before settings are
-	// ready (tests, early CLI paths).
-	resolveLocale: () => {
-		try {
-			const setting = settings.get("display.language");
-			return setting === "auto" ? detectSystemLocale() : setting;
-		} catch {
-			return detectSystemLocale();
-		}
-	},
-	catalogFor: locale => (locale === "zh-CN" ? CATALOGS["zh-CN"] : undefined),
-});
+/** Install a live setting reader after the settings graph has initialized. */
+export function configureLocaleFromSettings(readSetting?: () => Locale | "auto"): void {
+	configureI18n({
+		resolveLocale: () => {
+			try {
+				const setting = readSetting?.();
+				return setting === undefined || setting === "auto" ? detectSystemLocale() : setting;
+			} catch {
+				return detectSystemLocale();
+			}
+		},
+		catalogFor: locale => (locale === "zh-CN" ? CATALOGS["zh-CN"] : undefined),
+	});
+}
+
+configureLocaleFromSettings();
 
 /** 固定当前 locale；null/非法值 = 恢复为 settings 驱动。main.ts、runCli 帮助路径、设置面板保存、测试使用。 */
 export function setLocale(locale: string | null | undefined): void {
@@ -47,6 +49,11 @@ export function setLocale(locale: string | null | undefined): void {
 export function getLocale(): Locale {
 	const locale = getRuntimeLocale();
 	return (SUPPORTED_LOCALES as readonly string[]).includes(locale) ? (locale as Locale) : "en";
+}
+
+/** Tool metadata only: these two established labels remain English in every locale. */
+export function toolActivityLabel(label: string): string {
+	return label === "Read" || label === "SSH Transfer" ? label : t(label);
 }
 
 /**

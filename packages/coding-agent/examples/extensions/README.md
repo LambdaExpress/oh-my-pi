@@ -37,11 +37,11 @@ cp permission-gate.ts ~/.omp/agent/extensions/
 | Extension          | Description                                                                    |
 | ------------------ | ------------------------------------------------------------------------------ |
 | `plan-mode.ts`     | Claude Code-style plan mode for read-only exploration with `/plan` command     |
-| `tools.ts`         | Interactive `/tools` command to enable/disable tools with session persistence  |
-| `handoff.ts`       | Transfer context to a new focused session via `/handoff <goal>`                |
-| `qna.ts`           | Extracts questions from last response into editor via `ctx.ui.setEditorText()` |
+| `tools.tsx`        | Interactive `/tools` command to enable/disable tools with session persistence  |
+| `handoff.tsx`      | Transfer context to a new focused session via `/handoff <goal>`                |
+| `qna.tsx`          | Extracts questions from last response into editor via `ctx.ui.setEditorText()` |
 | `status-line.ts`   | Shows turn progress in footer via `ctx.ui.setStatus()` with themed colors      |
-| `thinking-note.ts` | Adds display-only supplemental UI below assistant thinking blocks              |
+| `thinking-note.tsx` | Adds a display-only pi-tui note below assistant thinking blocks                |
 | `snake.ts`         | Snake game with custom UI, keyboard handling, and session persistence          |
 
 ### Git Integration
@@ -53,10 +53,16 @@ cp permission-gate.ts ~/.omp/agent/extensions/
 
 ### System Prompt & Compaction
 
-| Extension              | Description                                                           |
-| ---------------------- | --------------------------------------------------------------------- |
-| `pirate.ts`            | Demonstrates `systemPromptAppend` to dynamically modify system prompt |
-| `custom-compaction.ts` | Custom compaction that summarizes entire conversation                 |
+| Extension              | Description                                                                |
+| ---------------------- | -------------------------------------------------------------------------- |
+| `pirate.ts`            | Appends to the system prompt when pirate mode is enabled                   |
+| `custom-compaction.ts` | Custom compaction that summarizes entire conversation                      |
+
+### Providers & Credentials
+
+| Extension                  | Description                                                                                          |
+| -------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `cliproxy-credentials.ts`  | Lends a CLIProxyAPI server's Claude/Codex logins to the `anthropic`/`openai-codex` pools; never refreshes them |
 
 ### External Dependencies
 
@@ -68,13 +74,15 @@ cp permission-gate.ts ~/.omp/agent/extensions/
 
 ## Writing Extensions
 
-See [docs/extensions.md](../../docs/extensions.md) for full documentation.
+See [docs/extensions.md](../../../../docs/extensions.md) for full documentation.
 
 ```typescript
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
-	const z = pi.zod;
+	const parameters = pi.arktype({
+		name: pi.arktype.string.describe("Name to greet"),
+	});
 
 	// Subscribe to lifecycle events
 	pi.on("tool_call", async (event, ctx) => {
@@ -85,14 +93,12 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// Register custom tools
-	pi.registerTool({
+	pi.registerTool<typeof parameters>({
 		name: "greet",
 		label: "Greeting",
 		description: "Generate a greeting",
-		parameters: z.object({
-			name: z.string().describe("Name to greet"),
-		}),
-		async execute(toolCallId, params, onUpdate, ctx, signal) {
+		parameters,
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
 			return {
 				content: [{ type: "text", text: `Hello, ${params.name}!` }],
 				details: {},
@@ -112,13 +118,11 @@ export default function (pi: ExtensionAPI) {
 
 ## Key Patterns
 
-**Use `z.enum` for discriminated string tool args:**
+**Use native literal unions for discriminated string tool args:**
 
 ```typescript
-const z = pi.zod;
-
-parameters: z.object({
-	action: z.enum(["list", "add"]),
+const parameters = pi.arktype({
+	action: "'list' | 'add'",
 });
 ```
 

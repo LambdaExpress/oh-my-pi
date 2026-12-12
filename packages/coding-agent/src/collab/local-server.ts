@@ -1,5 +1,5 @@
 /**
- * Local single-port server for headless core mode: a collab relay room
+ * Local single-port server for the desktop RPC host: a collab relay room
  * multiplexer (host/guest forwarding contract of the public relay) plus a
  * static file server for the collab web dist.
  *
@@ -36,8 +36,8 @@ export interface LocalServer {
 	/** http://127.0.0.1:<port> — pass as the second argument of CollabHost.start. */
 	webLinkBase: string;
 	port: number;
-	/** Closes every room and stops the server. Idempotent. */
-	stop(): void;
+	/** Closes every owned room and waits for its connections to end. Idempotent. */
+	stop(): Promise<void>;
 }
 
 const CONTENT_TYPES: Record<string, string> = {
@@ -55,9 +55,11 @@ export function startLocalServer(options: { webDistDir: string }): LocalServer {
 	const { webDistDir } = options;
 	const rooms = new Map<string, Room>();
 	let stopped = false;
+	let stopping: Promise<void> | undefined;
 
 	const server = Bun.serve({
 		port: 0,
+		hostname: "127.0.0.1",
 		fetch(req, srv): Response | Promise<Response> | undefined {
 			const url = new URL(req.url);
 			const match = ROOM_PATH_RE.exec(url.pathname);
@@ -71,6 +73,10 @@ export function startLocalServer(options: { webDistDir: string }): LocalServer {
 		},
 		websocket: {
 			open(ws: RelaySocket): void {
+				if (stopped) {
+					ws.close(1001, "relay shutting down");
+					return;
+				}
 				const { roomId, role } = ws.data;
 				if (role === "host") {
 					if (rooms.has(roomId)) {
@@ -161,19 +167,14 @@ export function startLocalServer(options: { webDistDir: string }): LocalServer {
 		// Bun.serve types `port` as possibly-undefined, but `port: 0` always
 		// makes the OS assign a concrete free port before serve resolves.
 		port: server.port!,
-		stop(): void {
-			if (stopped) return;
+		stop(): Promise<void> {
+			if (stopping) return stopping;
 			stopped = true;
-			for (const room of rooms.values()) {
-				const closure = JSON.stringify({ t: "room-closed" });
-				for (const guest of room.guests.values()) {
-					guest.send(closure);
-					guest.close(4001, "room closed");
-				}
-				room.host.close(1001, "relay shutting down");
-			}
-			rooms.clear();
-			server.stop(true);
+			// Keep forwarding until each host's close: its final envelope precedes that
+			// close on the wire, and the existing close handler then ends all its guests.
+			for (const room of rooms.values()) room.host.close(1001, "relay shutting down");
+			stopping = server.stop();
+			return stopping;
 		},
 	};
 }

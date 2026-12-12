@@ -1,20 +1,22 @@
-import type { GlobToolDetails } from "@oh-my-pi/pi-tui/tools/glob";
+import { type GlobToolDetails, globSearchPath } from "./details/glob";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import * as natives from "@oh-my-pi/pi-natives";
 import { formatGroupedPaths, hasFsCode, isEnoent, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
-import { InternalUrlFilesystem, type UrlFileStat } from "../internal-urls/url-filesystem";
+import { InternalUrlFilesystem, type UrlFileStat, UrlFsError } from "../internal-urls/url-filesystem";
 import globDescription from "../prompts/tools/glob.md" with { type: "text" };
-import { truncateHead } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, truncateHead } from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { isScoutSpawnable } from "../task/spawn-policy";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
-import { isFindEnabled } from "./jfind";
-import { applyListLimit } from "@oh-my-pi/pi-tui/tools/list-limit";
+import { findHintVisible } from "./jfind";
+import { applyListLimit } from "./list-limit";
 import {
+	assertNotFilesystemRoot,
 	expandDelimitedPathEntries,
 	formatPathRelativeToCwd,
 	normalizePathLikeInput,
@@ -23,10 +25,12 @@ import {
 	resolveExplicitFindPatterns,
 	resolveSearchBase,
 	resolveSearchResultPath,
+	searchPathTier,
 } from "./path-utils";
-import { toPathList } from "@oh-my-pi/pi-tui/render/render-utils";
+import { searchApprovalCacheTargets, searchApprovalDetails } from "./search-approval-targets";
+import { toPathList } from "../utils/render-utils";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
 import { cfgTaskDisabledAgents } from "../task/settings";
@@ -35,16 +39,16 @@ const findSchema = type({
 	"path?": "string",
 	"hidden?": "boolean",
 	"gitignore?": "boolean",
-	"limit?": "number",
+	"limit?": "number.integer >= 1",
 });
 
 export type GlobToolInput = typeof findSchema.infer;
 
+/** Undeclared arguments are refused rather than silently dropped. */
+const GLOB_ARGUMENTS: ReadonlySet<string> = new Set(["path", "hidden", "gitignore", "limit"]);
+
 const DEFAULT_LIMIT = 200;
-// The native glob (crates/pi-natives) has no built-in result cap — the ceiling
-// lives purely in this TS layer. 5000 is a conservative upper bound so huge
-// result sets and their mtime sort stay inside the 5s DEFAULT_GLOB_TIMEOUT_MS
-// budget; requests above it are clamped rather than run unbounded.
+/** Most paths one call returns; larger requests are disclosed and clamped. */
 const MAX_LIMIT = 5000;
 const DEFAULT_GLOB_TIMEOUT_MS = 5000;
 
@@ -73,6 +77,8 @@ export interface GlobOperationsOptions {
 	hidden: boolean;
 	/** Honour gitignore files. Resolved from the caller's `gitignore`, defaulting to true. */
 	gitignore: boolean;
+	/** Restrict matches to this entry type, including symlinks to that type. */
+	fileType?: natives.FileType;
 	/** Aborts when the caller cancels or when the tool's scan deadline expires.
 	 * Backends are expected to stop on it; the tool does not wait for one that
 	 * does not, but it still stops reporting at the deadline. */
@@ -99,7 +105,7 @@ export interface GlobToolOptions {
 	operations?: GlobOperations;
 	/** Remap slash-only paths to the session cwd before root-search validation. */
 	rootPathAlias?: boolean;
-	/** Native glob binding. Override only in tests. */
+	/** Glob backend (`natives.glob`). Override only in tests. */
 	nativeGlob?: typeof natives.glob;
 	/** Filesystem stat used before native scans. Override only in tests. */
 	stat?: typeof fs.promises.stat;
@@ -111,6 +117,7 @@ interface GlobTarget {
 	searchPath: string;
 	globPattern: string;
 	hasGlob: boolean;
+	directoryOnly?: boolean;
 }
 
 interface NativePreparedTarget {
@@ -120,11 +127,34 @@ interface NativePreparedTarget {
 
 export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	readonly name = "glob";
-	readonly approval = "read" as const;
+	readonly approval = (args: unknown) => searchPathTier({ path: globSearchPath(args) });
+	/**
+	 * `always-ask-cached` keys: the folders and files this glob searches, so a
+	 * folder grant recorded by a `read` (or by a grep) covers a search inside it
+	 * and a search rooted at one file shares that file's read grant. Roots report
+	 * the walkable base `parseFindPattern` finds — no glob is expanded — and each
+	 * costs a single stat; see {@link searchApprovalCacheTargets}.
+	 */
+	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+		const roots = toPathList(globSearchPath(args));
+		return searchApprovalCacheTargets(
+			roots,
+			this.session.cwd,
+			entry => parseFindPattern(entry).basePath,
+			entry => {
+				const { globPattern } = parseFindPattern(entry);
+				// A bare pattern recurses (`*.ts` matches at any depth); only a one-segment pattern
+				// under an explicit base (`dir/*.ts`) stays inside the folder's own entries.
+				return globPattern === "" || globPattern.includes("**");
+			},
+		);
+	};
+	readonly formatApprovalDetails = (args: unknown): string[] =>
+		searchApprovalDetails(this.session.cwd, toPathList(globSearchPath(args)));
 	readonly loadMode = "essential";
 	readonly label = "Glob";
 	get description(): string {
-		const hasFind = this.session.isToolActive?.("find") ?? isFindEnabled(this.session);
+		const hasFind = findHintVisible(this.session);
 		const eagerDelegation = sessionDelegationBias(this.session) === "eager";
 		const scoutAvailable = isScoutSpawnable(
 			cfgTaskDisabledAgents.get(this.session.settings),
@@ -141,6 +171,12 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 	readonly parameters = findSchema;
 
 	readonly strict = true;
+	/**
+	 * Unknown keys reach {@link execute} so a misplaced `pattern` is refused: the
+	 * closed schema would drop it and list the whole tree instead. Arguments the
+	 * agent loop could not repair arrive raw and are validated there too.
+	 */
+	readonly lenientArgValidation = true;
 
 	readonly #customOps?: GlobOperations;
 	readonly #rootPathAlias: boolean;
@@ -169,9 +205,19 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		params: typeof findSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
-		const { path: pathInput, limit, hidden, gitignore } = params;
+		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
+		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
+		if (undeclared.length > 0) {
+			const keys = undeclared.map(key => `\`${key}\``).join(", ");
+			throw new ToolError(`glob has no ${keys} argument; put the glob in \`path\``);
+		}
+		const validated = findSchema(params);
+		if (validated instanceof type.errors) throw new ToolError(validated.summary);
+		const { limit, hidden, gitignore } = validated;
+		const pathInput = globSearchPath(params);
 
 		throwIfAborted(signal);
 		// Preparation still rejects immediately on caller abort. Once every
@@ -193,25 +239,23 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			const sshHosts = effectivePaths.some(input => /ssh:\/\//i.test(input))
 				? await this.session.getSessionSshHosts?.()
 				: undefined;
-			// Delimiter probes and native walks share the session mapping and
-			// approval tier; a mixed URL/workspace union must not escape either.
 			const urlFilesystem = new InternalUrlFilesystem({
-				context: sessionResolveContext(this.session, { signal, sshHosts }),
+				context: sessionResolveContext(this.session, { signal, sshHosts, containSkillPaths: true }),
 				tier: resolveToolTier(this, params),
 			});
+			const splitOptions = { splitter: parseFindPattern, mixedLocalPaths: urlFilesystem };
 			const rawPatternInputs = this.#customOps
 				? effectivePaths
-				: await expandDelimitedPathEntries(effectivePaths, this.session.cwd, {
-						splitter: parseFindPattern,
-						filesystem: urlFilesystem,
-					});
+				: await expandDelimitedPathEntries(effectivePaths, this.session.cwd, splitOptions);
 			const rawPatterns = rawPatternInputs.map(input => normalizePathLikeInput(input).replace(/\\/g, "/"));
 			const aliasResolvedPatterns = this.#rootPathAlias
 				? rawPatterns.map(pattern => (/^\/+$/.test(pattern) ? "." : pattern))
 				: rawPatterns;
-			if (aliasResolvedPatterns.some(pattern => /^\/+$/.test(pattern))) {
-				throw new ToolError("Searching from root directory '/' is not allowed");
-			}
+			// Without the alias a slash-only pattern is the root, refused before
+			// resolveSearchBase would collapse it to the workspace.
+			assertNotFilesystemRoot(
+				aliasResolvedPatterns.map(pattern => parseFindPattern(pattern).basePath).filter(base => /^\/+$/.test(base)),
+			);
 			const normalizedPatterns = aliasResolvedPatterns.map(pattern => internalRouter.normalize(pattern));
 			if (normalizedPatterns.some(pattern => pattern.length === 0)) {
 				throw new ToolError("`path` must contain non-empty globs or paths");
@@ -231,7 +275,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					urlFilesystem,
 				);
 				if (partition.valid.length === 0) {
-					throw new ToolError(`Path not found: ${partition.missing.join(", ")}`);
+					throw new ToolError(
+						`None of the ${partition.missing.length} paths exist:\n${partition.missing.map(missing => `- ${missing}`).join("\n")}`,
+					);
 				}
 				effectivePatterns = partition.valid;
 				missingPaths = partition.missing;
@@ -244,6 +290,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 						searchPath: target.basePath,
 						globPattern: target.globPattern,
 						hasGlob: target.hasGlob,
+						directoryOnly: target.directoryOnly,
 					}))
 				: [
 						(() => {
@@ -252,16 +299,13 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 								searchPath: resolveSearchBase(parsed.basePath, this.session.cwd),
 								globPattern: parsed.globPattern,
 								hasGlob: parsed.hasGlob,
+								directoryOnly: parsed.directoryOnly,
 							};
 						})(),
 					];
 			const scopePath = multiPattern?.scopePath ?? formatScopePath(targets[0].searchPath);
 
-			for (const target of targets) {
-				if (target.searchPath === "/") {
-					throw new ToolError("Searching from root directory '/' is not allowed");
-				}
-			}
+			assertNotFilesystemRoot(targets.map(target => target.searchPath));
 
 			const requestedLimit = limit ?? DEFAULT_LIMIT;
 			if (!Number.isFinite(requestedLimit) || requestedLimit <= 0) {
@@ -274,6 +318,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				requestedLimit > MAX_LIMIT
 					? `Requested limit ${requestedLimit} clamped to the max of ${MAX_LIMIT}`
 					: undefined;
+			const clampedFrom = requestedLimit > MAX_LIMIT ? requestedLimit : undefined;
 			const includeHidden = hidden ?? true;
 			const useGitignore = gitignore ?? true;
 			const timeoutMs = this.#timeoutMs;
@@ -288,6 +333,12 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 
 			const missingPathsNote =
 				missingPaths.length > 0 ? `Skipped missing paths: ${missingPaths.join(", ")}` : undefined;
+			// An empty result after delimiter recovery split one entry must say so,
+			// or a parsing effect reads as proof of absence (issue #12179).
+			const splitNote =
+				rawPatternInputs.length > effectivePaths.length && effectivePaths.some(entry => /\s/.test(entry))
+					? `\`path\` was split into ${rawPatternInputs.length} entries: ${rawPatternInputs.map(entry => `\`${entry}\``).join(", ")}; to match a space inside one name, use \`?\``
+					: undefined;
 
 			const buildResult = (
 				files: string[],
@@ -309,6 +360,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					// absence — never emit the definitive "No files found" claim next
 					// to a timeout notice (the two statements contradict each other).
 					const parts = opts?.timedOut ? [] : ["No files found matching pattern"];
+					if (splitNote) parts.push(splitNote);
 					if (notice) parts.push(notice);
 					if (clampNotice) parts.push(clampNotice);
 					if (missingPathsNote) parts.push(missingPathsNote);
@@ -317,16 +369,19 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					return toolResult(details).text(parts.join("\n")).useless().done();
 				}
 
-				const listLimit = applyListLimit(files, { limit: effectiveLimit, maxSuggestion: MAX_LIMIT });
+				const listLimit = applyListLimit(files, { limit: effectiveLimit });
 				const limited = listLimit.items;
 				const limitMeta = listLimit.meta;
 				const baseOutput = formatGroupedPaths(limited);
 				const trailingNotes: string[] = [];
 				if (notice) trailingNotes.push(notice);
-				if (clampNotice) trailingNotes.push(clampNotice);
 				if (missingPathsNote) trailingNotes.push(missingPathsNote);
 				const rawOutput = trailingNotes.length > 0 ? `${baseOutput}\n\n${trailingNotes.join("\n")}` : baseOutput;
-				const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
+				const clampSuffix = clampNotice && !limitMeta.resultLimit ? `\n\n${clampNotice}` : "";
+				const truncation = truncateHead(rawOutput, {
+					maxLines: Number.MAX_SAFE_INTEGER,
+					maxBytes: DEFAULT_MAX_BYTES - Buffer.byteLength(clampSuffix),
+				});
 
 				const details: GlobToolDetails = {
 					scopePath,
@@ -351,9 +406,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 						? undefined
 						: cappedSuggestion !== undefined && cappedSuggestion > reachedLimit.reached
 							? { reached: reachedLimit.reached, suggestion: cappedSuggestion }
-							: { reached: reachedLimit.reached, suggestion: null };
+							: { reached: reachedLimit.reached, suggestion: null, requested: clampedFrom };
 				const resultBuilder = toolResult(details)
-					.text(truncation.content)
+					.text(truncation.content + clampSuffix)
 					.limits({ resultLimit: resultLimitInput });
 				if (truncation.truncated) {
 					resultBuilder.truncation(truncation, { direction: "head" });
@@ -419,6 +474,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							if (stat.timedOut) return [] as string[];
 							if (stat.value.isFile()) return [formatScopePath(target.searchPath)];
 						}
+						const fileType = target.directoryOnly ? natives.FileType.Dir : undefined;
 						const results = await runCustom(
 							Promise.resolve(
 								customOps.glob(target.globPattern, target.searchPath, {
@@ -426,12 +482,13 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 									limit: effectiveLimit,
 									hidden: includeHidden,
 									gitignore: useGitignore,
+									fileType,
 									signal: combinedSignal,
 								}),
 							),
 						);
 						if (results.timedOut) return [] as string[];
-						return results.value.map(matchPath => formatMatchPath(matchPath, target.searchPath));
+						return results.value.map(matchPath => formatMatchPath(matchPath, target.searchPath, fileType));
 					}),
 				);
 				const seen = new Set<string>();
@@ -460,8 +517,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					throwIfAborted(signal);
 					let stat: UrlFileStat;
 					if (internalRouter.canHandle(target.searchPath)) {
-						// A URL failure carries its handler's diagnosis (`Artifact 9 not found. Available: 4`).
+						// A URL failure carries its handler's diagnosis (a missing `local://` file, a `skill://` URL without a name).
 						stat = await urlFilesystem.stat(target.searchPath).catch((err: unknown) => {
+							if (err instanceof UrlFsError && err.code !== "ENOENT") throw err;
 							throw new ToolError(
 								`Cannot glob ${target.searchPath}: ${err instanceof Error ? err.message : String(err)}`,
 							);
@@ -497,6 +555,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					return { target };
 				}),
 			);
+			const searchFilesystem = urlFilesystem.searchFilesystem(targets.map(target => target.searchPath));
 			const nativeScanPending = preparedTargets.some(prepared => prepared.result === undefined);
 			if (nativeScanPending && preparationController && signal) {
 				signal.removeEventListener("abort", abortPreparation);
@@ -540,7 +599,6 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			const runTarget = async (prepared: NativePreparedTarget): Promise<Array<{ path: string; mtime: number }>> => {
 				if (prepared.result) return prepared.result;
 				const { target } = prepared;
-				const directoriesOnly = target.globPattern.endsWith("/");
 				// Native streams exactly the matches it returns; the streamed update and
 				// the final list share one formatting pass per raw path (a path's file
 				// type is fixed within one walk).
@@ -556,9 +614,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				try {
 					const result = await this.#nativeGlob(
 						{
-							pattern: directoriesOnly ? target.globPattern.replace(/\/+$/, "") : target.globPattern,
+							pattern: target.globPattern,
 							path: target.searchPath,
-							fileType: directoriesOnly ? natives.FileType.Dir : undefined,
+							fileType: target.directoryOnly ? natives.FileType.Dir : undefined,
 							hidden: includeHidden,
 							maxResults: effectiveLimit,
 							sortByMtime: true,
@@ -570,9 +628,13 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							// native auto-recursion so `dir/*` does not silently match
 							// `dir/sub/nested.ts`.
 							recursive: false,
+							followLinks: target.searchPath.startsWith("skill://"),
+							// `node_modules/**/x` scopes the walk to node_modules, whose nested
+							// node_modules the native walk would otherwise prune.
+							includeNodeModules: target.searchPath.split(/[\\/]/).includes("node_modules") || undefined,
 							signal: combinedSignal,
 							timeoutMs,
-							filesystem: urlFilesystem.shellFilesystem(),
+							filesystem: searchFilesystem.filesystem,
 						},
 						makeOnMatch(formatTargetMatch),
 					);
@@ -602,6 +664,8 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			};
 
 			const settledTargets = await Promise.allSettled(preparedTargets.map(runTarget));
+			const filesystemFailure = searchFilesystem.failure();
+			if (filesystemFailure) throw new ToolError(filesystemFailure);
 			const perTarget = settledTargets.map(result => {
 				if (result.status === "rejected") throw result.reason;
 				return result.value;

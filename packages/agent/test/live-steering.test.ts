@@ -31,11 +31,11 @@ function convertToLlm(messages: AgentMessage[]): Message[] {
 	return out;
 }
 
+/** Text of a provider message; tool results and tool-call-only turns read as "". */
 function textOf(message: Message): string {
-	if (message.role === "assistant") {
-		return message.content.map(block => (block.type === "text" ? block.text : "")).join("");
-	}
-	return typeof message.content === "string" ? message.content : "";
+	if (message.role === "toolResult") return "";
+	if (typeof message.content === "string") return message.content;
+	return message.content.map(block => (block.type === "text" ? block.text : "")).join("");
 }
 
 interface SteeredRunOptions {
@@ -71,7 +71,7 @@ async function runSteered(
 		return mock.stream(model, context, options);
 	};
 	const config: AgentLoopConfig = {
-		model: mock.model,
+		model: mock,
 		convertToLlm,
 		getSteeringMessages: async () => queue.splice(0),
 		waitForSteeringMessages: async () => {},
@@ -116,19 +116,10 @@ async function startLiveSteeredRun(
 }
 
 /** Transcript user messages the UI marks as delivered live. */
-function liveSteeredTexts(transcript: AgentMessage[]): unknown[] {
-	const texts: unknown[] = [];
-	for (const message of transcript) {
-		if (message.role === "user" && message.liveSteered) texts.push(message.content);
-	}
-	return texts;
-}
-
-function userText(message: AgentMessage): string {
-	if (message.role !== "user") return "";
-	const { content } = message;
-	return typeof content === "string" ? content : content.map(part => (part.type === "text" ? part.text : "")).join("");
-}
+const liveSteeredTexts = (transcript: AgentMessage[]) =>
+	transcript
+		.filter(message => message.role === "user" && message.liveSteered)
+		.map(message => textOf(message as Message));
 
 describe("agent loop live steering", () => {
 	it("records accepted steering right after the steered response and holds later input for the next boundary", async () => {
@@ -279,7 +270,7 @@ describe("agent loop live steering", () => {
 			const mock = createMockModel({ responses: [{ content: ["first"] }, { content: ["second"] }] });
 			let calls = 0;
 			const agent = new Agent({
-				initialState: { model: mock.model },
+				initialState: { model: mock },
 				steeringMode: "all",
 				streamFn: async (model, context, options) => {
 					if (++calls === 1) {
@@ -293,7 +284,7 @@ describe("agent loop live steering", () => {
 				},
 			});
 			agent.prepareQueuedMessages = messages => ({
-				commit: () => messages.map(message => createUserMessage(`context for ${userText(message)}`)),
+				commit: () => messages.map(message => createUserMessage(`context for ${textOf(message as Message)}`)),
 			});
 			const held = Promise.withResolvers<void>();
 			let beforeCalls = 0;
@@ -323,7 +314,8 @@ describe("agent loop live steering", () => {
 			agent.abort();
 			await running;
 
-			const userTexts = (messages: AgentMessage[]) => messages.filter(m => m.role === "user").map(userText);
+			const userTexts = (messages: AgentMessage[]) =>
+				messages.filter(m => m.role === "user").map(m => textOf(m as Message));
 			expect(userTexts(agent.state.messages)).toEqual(["start"]);
 			expect(userTexts(started)).toEqual(["start"]);
 			expect(ended.flatMap(userTexts)).toEqual(["start"]);

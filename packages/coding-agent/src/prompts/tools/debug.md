@@ -9,7 +9,7 @@ Directories need a directory-capable adapter (e.g. `dlv`).
 - Request-triggered breakpoints MUST use this flow:
   1. `launch`/`attach`, then `set_breakpoint`.
   2. `continue(wait_for_stop:false)`.
-  3. Start the request with `bash(async:true, pty:false, timeout:0)`. The client NEVER impose a shorter response deadline than breakpoint inspection.
+  3. Start the request with `bash` using `command: "<request> &"`, `pty:false`, and `timeout:0`. The client NEVER impose a shorter response deadline than breakpoint inspection.
   4. Call `wait_for_stop` with both returned ids.
   5. Inspect the bounded stop snapshot and fix the defect.
   6. Resume with `continue(wait_for_stop:false)`, then collect the request with `wait`.
@@ -18,5 +18,5 @@ Directories need a directory-capable adapter (e.g. `dlv`).
 - Stop wins? Resume the debuggee before waiting for the trigger job.
 - Timeout or abort cancels only observation. Repeat `wait_for_stop` with the same execution id; NEVER replay.
 - Follow returned `Next` calls. Execution, trigger, and session ids are not interchangeable.
-- After a fix, replay the prior Bash call with identical `command`, `cwd`, `env`, `timeout`, `pty:false`, and `async:true`.
+- After a fix, replay the same background request, working directory and environment encoded in `command`, with the same `timeout` and `pty:false`.
 </instruction>

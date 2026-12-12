@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type {
 	SessionNotification,
 	SessionUpdate,
@@ -13,16 +14,16 @@ import { extractUriScheme } from "../../internal-urls/parse";
 import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
-import { formatSshTransferSummary, isSshTransferToolDetails } from "@oh-my-pi/pi-tui/tools/ssh-transfer-summary";
-import type { TodoStatus } from "@oh-my-pi/pi-tui/tools/todo";
-import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
+import { formatSshTransferSummary, isSshTransferToolDetails } from "../../tools/ssh-transfer-summary";
+import type { TodoStatus } from "../../tools/details/todo";
+import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 
 interface MessageProgress {
 	textEmitted: boolean;
 	thoughtEmitted: boolean;
 }
 
-interface AcpEventMapperOptions {
+export interface AcpEventMapperOptions {
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
@@ -158,10 +159,10 @@ function isInternalAgentMessageTool(toolName: string, args: unknown): boolean {
 }
 
 export function mapToolKind(toolName: string, args?: unknown): ToolKind {
-	// A device write (xd:// tool dispatch, proc:// control) executes something —
-	// "edit" would make ACP clients render it as a file modification to a
-	// nonexistent path (and auto-approve it under edit-tier policies). Reads
-	// stay "read": listing devices or fetching docs is discovery.
+	// A write to a device-backed URL (proc:// control, out:// replies) is an
+	// action, not a file change — "edit" would make ACP clients render it as a
+	// file modification to a nonexistent path (and auto-approve it under edit-tier policies). Reads
+	// stay "read": fetching a URL's content is discovery.
 	if (writeTargetSpec(toolName, args)?.backing === "device") return "execute";
 	switch (toolName) {
 		case "read":
@@ -365,6 +366,18 @@ function mapAssistantMessageUpdate(
 			}
 			break;
 		}
+		case "thinking_end": {
+			// Narration streams as thinking; once its block closes as narration,
+			// surface it as the reply it is.
+			const block = event.assistantMessageEvent.partial?.content?.[event.assistantMessageEvent.contentIndex];
+			if (block?.type !== "thinking" || !block.narration) return [];
+			sessionUpdate = "agent_message_chunk";
+			text = canonicalizeMessage(event.assistantMessageEvent.content);
+			if (text.length > 0 && progress) {
+				progress.textEmitted = true;
+			}
+			break;
+		}
 		case "done":
 			if (progress?.textEmitted) {
 				return [];
@@ -434,10 +447,10 @@ function toSessionNotification(sessionId: string, update: SessionUpdate): Sessio
 
 const todoStatusMap: Record<TodoStatus, "pending" | "in_progress" | "completed"> = {
 	pending: "pending",
+	blocked: "pending",
 	in_progress: "in_progress",
 	completed: "completed",
 	abandoned: "completed",
-	blocked: "pending",
 };
 
 function mapTodoStatus(status: TodoStatus): "pending" | "in_progress" | "completed" {
@@ -517,14 +530,20 @@ export function buildToolCallStartUpdate(input: {
 	cwd?: string;
 	status?: "pending" | "completed";
 }): SessionUpdate {
+	const intentLabel = resolveToolIntentLabel(input.args, input.intent);
 	const update: ToolCall & { sessionUpdate: "tool_call" } = {
 		sessionUpdate: "tool_call",
 		toolCallId: input.toolCallId,
-		title: buildToolTitle(input.toolName, input.args, input.intent),
+		name: input.toolName,
+		title: buildToolTitle(input.toolName, input.args, intentLabel),
 		kind: mapToolKind(input.toolName, input.args),
 		status: input.status ?? "pending",
 		rawInput: input.args,
 	};
+	// Titles prefer command/cell text, so the intent rides `_meta` for clients to show beside it.
+	if (intentLabel) {
+		update._meta = { ...update._meta, intent: intentLabel };
+	}
 	const content = buildToolStartContent(input.toolName, input.args);
 	if (content.length > 0) {
 		update.content = content;
@@ -629,7 +648,14 @@ function isCommandToolName(toolName: string): boolean {
 	return toolName === "bash" || toolName === "shell" || toolName === "exec";
 }
 
-function buildToolTitle(toolName: string, args: unknown, intent: string | undefined): string {
+/** The brief intent label omp's TUI shows for a call: the harness intent, else an `i` still in the args. */
+function resolveToolIntentLabel(args: unknown, intent: string | undefined): string | undefined {
+	const trimmedIntent =
+		intent?.trim() || extractStringProperty<Record<typeof INTENT_FIELD, string>>(args, INTENT_FIELD)?.trim();
+	return trimmedIntent ? toolIntentLabel(trimmedIntent).trim() || undefined : undefined;
+}
+
+function buildToolTitle(toolName: string, args: unknown, intentLabel: string | undefined): string {
 	if (isCommandToolName(toolName)) {
 		const commandText = buildToolStartText(toolName, args);
 		if (commandText) return commandText;
@@ -642,10 +668,7 @@ function buildToolTitle(toolName: string, args: unknown, intent: string | undefi
 		const evalText = buildEvalStartText(args);
 		if (evalText) return evalText;
 	}
-	const trimmedIntent = intent?.trim();
-	if (trimmedIntent) {
-		return trimmedIntent;
-	}
+	if (intentLabel) return intentLabel;
 
 	const subject =
 		extractStringProperty<PathContainer>(args, "path") ??
@@ -654,7 +677,7 @@ function buildToolTitle(toolName: string, args: unknown, intent: string | undefi
 		extractStringProperty<PatternContainer>(args, "pattern") ??
 		extractStringProperty<QueryContainer>(args, "query");
 	if (subject) {
-		// Internal URLs (xd://github, skill://react, …) name their target fully;
+		// Internal URLs (skill://react, help://read/sources, …) name their target fully;
 		// prefixing the transport tool reads as a file write to a fake path.
 		if (INTERNAL_URL_SUBJECT.test(subject)) return subject;
 		return `${toolName}: ${subject}`;
@@ -679,9 +702,9 @@ function toAcpLocationPath(value: string, cwd?: string): string {
 }
 
 /**
- * Scheme-qualified subjects (`xd://`, `skill://`, `agent://`, `https://`, …)
- * are not local files: resolving them against cwd fabricates paths like
- * `/repo/xd:/github` and makes editors focus nonexistent files.
+ * Scheme-qualified subjects (`skill://`, `agent://`, `https://`, …) are not
+ * local files: resolving them against cwd fabricates paths like
+ * `/repo/skill:/react` and makes editors focus nonexistent files.
  */
 const INTERNAL_URL_SUBJECT = /^[a-z][a-z0-9+.-]*:\/\//i;
 

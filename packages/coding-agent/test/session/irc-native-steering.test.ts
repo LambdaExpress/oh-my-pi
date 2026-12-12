@@ -13,7 +13,9 @@ import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRef } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
 import { convertToLlm, type CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -152,6 +154,22 @@ function inputTexts(frame: Frame): string[] {
 
 function occurrences(texts: readonly string[], body: string): number {
 	return texts.reduce((count, text) => count + text.split(body).length - 1, 0);
+}
+
+function waitForRunIdle(session: AgentSessionHandle): Promise<void> {
+	const idle = Promise.withResolvers<void>();
+	const unsubscribe = session.subscribeRunState(state => {
+		if (state === "idle") idle.resolve();
+	});
+	if (session.runStartedAt === undefined) idle.resolve();
+	return idle.promise.finally(unsubscribe);
+}
+
+async function readTranscript(session: AgentSessionHandle): Promise<AgentMessage[]> {
+	const file = session.sessionManager.getSessionFile();
+	if (!file) throw new Error("Expected a persisted child transcript");
+	const entries = await loadEntriesFromFile(file);
+	return entries.flatMap(entry => (entry.type === "message" ? [entry.message] : []));
 }
 
 /** Uses the real agent:// handler, bus, lifecycle owner, sessions, and wake monitor. */
@@ -366,6 +384,7 @@ function createModel(baseUrl: string): Model<"openai-codex-responses"> {
 		baseUrl,
 		reasoning: true,
 		preferWebsockets: true,
+		compat: { supportsSteering: true },
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 272000,
@@ -425,8 +444,8 @@ describe("IRC native in-flight steering", () => {
 		try {
 			await harness.startParent();
 			const original = harness.createOriginalChild();
-			await peer.wait(original.agent.prompt("Finish the original task"));
-			await original.waitForIdle();
+			await peer.wait(original.prompt("Finish the original task"));
+			await original.waitForRunEnd();
 			await harness.park();
 			expect(harness.registry.get(harness.childId)).toMatchObject({ status: "parked", session: null });
 
@@ -455,7 +474,7 @@ describe("IRC native in-flight steering", () => {
 				delta: STREAMED_FINISH,
 			});
 			finishText(liveSocket, "resp_investigation", STREAMED_PROGRESS + STREAMED_FINISH);
-			await peer.wait(child.waitForIdle());
+			await peer.wait(waitForRunIdle(child));
 			await child.waitForIrcReplies();
 
 			expect(peer.frames.map(({ frame }) => frame.type)).toEqual([
@@ -481,7 +500,8 @@ describe("IRC native in-flight steering", () => {
 			expect(occurrences(followUpInput, PRIOR_ANSWER)).toBe(1);
 			expect(occurrences(followUpInput, STREAMED_PROGRESS + STREAMED_FINISH)).toBe(1);
 			expect(harness.findings).toEqual([FINDINGS_BODY]);
-			const assistants = child.messages.filter(message => message.role === "assistant");
+			const transcript = await readTranscript(child);
+			const assistants = transcript.filter(message => message.role === "assistant");
 			expect(assistants.map(messageText)).toEqual([
 				PRIOR_ANSWER,
 				FINDINGS_BODY,
@@ -489,7 +509,7 @@ describe("IRC native in-flight steering", () => {
 				CORRECTED_ANSWER,
 			]);
 			expect(assistants.map(message => message.stopReason)).toEqual(["stop", "toolUse", "stop", "stop"]);
-			const corrections = child.messages.filter(
+			const corrections = transcript.filter(
 				message =>
 					message.role === "user" &&
 					(messageText(message).includes(FIRST_CORRECTION) || messageText(message).includes(SECOND_CORRECTION)),
@@ -515,7 +535,8 @@ describe("IRC native in-flight steering", () => {
 			expect(firstConsumedCorrection).toBeLessThan(secondConsumedCorrection);
 			expect(harness.registry.get(harness.childId)?.status).toBe("idle");
 			expect(harness.bus.inbox(harness.childId)).toEqual([]);
-			expect(child.drainPendingIrcInboxMessages(harness.childId)).toEqual([]);
+			expect(child.hasQueuedIrcFrom(harness.parentId)).toBe(false);
+			expect(child.ircWakesPending).toBe(false);
 			// A prior interim reply suppresses only the redundant success relay, not failures.
 			expect(incomingBodies(harness.parentRecords)).toEqual([FINDINGS_BODY]);
 		} finally {
@@ -544,8 +565,8 @@ describe("IRC native in-flight steering", () => {
 		try {
 			await harness.startParent();
 			const original = harness.createOriginalChild();
-			await peer.wait(original.agent.prompt("Finish the original task"));
-			await original.waitForIdle();
+			await peer.wait(original.prompt("Finish the original task"));
+			await original.waitForRunEnd();
 			await harness.park();
 			const handoff = await harness.write(WAKE_BODY);
 			expect(handoff.isError).toBe(false);
@@ -555,10 +576,10 @@ describe("IRC native in-flight steering", () => {
 			if (!child) throw new Error("The parked child was not restored");
 			await peer.wait(harness.progressSeen);
 			send(socket, NATIVE_ERROR_FRAME);
-			await peer.wait(child.waitForIdle());
+			await peer.wait(waitForRunIdle(child));
 			await child.waitForIrcReplies();
 
-			const last = child.getLastAssistantMessage();
+			const last = (await readTranscript(child)).findLast(message => message.role === "assistant");
 			expect(last?.stopReason).toBe("error");
 			expect(last?.errorMessage).toContain(NATIVE_ERROR_CODE);
 			expect(last && messageText(last)).toBe(STREAMED_PROGRESS);
@@ -567,7 +588,8 @@ describe("IRC native in-flight steering", () => {
 			expect(notifications).toHaveLength(1);
 			expect(notifications[0]).toContain(NATIVE_ERROR_CODE);
 			expect(harness.bus.inbox(harness.childId)).toEqual([]);
-			expect(child.drainPendingIrcInboxMessages(harness.childId)).toEqual([]);
+			expect(child.hasQueuedIrcFrom(harness.parentId)).toBe(false);
+			expect(child.ircWakesPending).toBe(false);
 		} finally {
 			try {
 				await harness.close();

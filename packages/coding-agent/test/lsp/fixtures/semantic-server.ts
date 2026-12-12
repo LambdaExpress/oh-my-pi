@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { Project, ts } from "ts-morph";
 import { encodeMessageFrame, MessageFramer } from "../../../src/jsonrpc/message-framing";
 import type { Diagnostic, Location, TextEdit, WorkspaceEdit } from "../../../src/lsp/types";
-import { fileToUri, uriToFile } from "../../../src/lsp/utils";
+import { fileToUri, uriToFile } from "../../../src/lsp/uri";
 
 // Standalone stdio peer: real TypeScript semantics with controllable protocol
 // defects. Run by the consumer tests as a child process, not a mocked module.

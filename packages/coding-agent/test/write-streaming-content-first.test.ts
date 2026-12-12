@@ -1,64 +1,51 @@
-import { describe, expect, it } from "bun:test";
-import * as themeModule from "@oh-my-pi/pi-tui/theme";
-import { writeToolRenderer } from "@oh-my-pi/pi-tui/tools/write";
+import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { ToolCall } from "../src/ui/transcript/tool-block";
+import { toolCallText } from "./helpers/tool-text";
 
-const stripAnsi = (s: string): string => s.replace(/\u001b\[[0-9;]*m/g, "");
+const calls: ToolCall[] = [];
+beforeAll(() => initTheme());
+afterEach(() => {
+	for (const call of calls) call.dispose();
+	calls.length = 0;
+});
 
 describe("write streaming preview renders when content precedes path", () => {
-	let initialized = false;
-
-	async function getUiTheme() {
-		if (!initialized) {
-			await themeModule.initTheme();
-			initialized = true;
-		}
-		const uiTheme = (await themeModule.getThemeByName("dark")) ?? (await themeModule.getThemeByName("light"));
-		if (!uiTheme) throw new Error("expected an initialized theme");
-		return uiTheme;
-	}
-
-	const options = { expanded: false, isPartial: true, spinnerFrame: 0 };
-
-	it("renders the streaming content with the path placeholder before the path arrives", async () => {
-		const uiTheme = await getUiTheme();
-		const component = writeToolRenderer.renderCall({ content: "line 1\nline 2" }, options, uiTheme);
-		// Regression: models that emit `content` before `path` used to hit the
-		// hasPath gate and show no preview at all until the args completed.
-		if (!component) throw new Error("expected a rendered component for a content-first write stream");
-		const text = stripAnsi(component.render(120).join("\n"));
-		expect(text).toContain("Write");
+	it("renders streamed content before the path arrives", () => {
+		const call = new ToolCall({ id: "content-first", name: "write", args: { content: "line 1\nline 2" } });
+		calls.push(call);
+		const text = toolCallText(call, 120);
 		expect(text).toContain("line 1");
 		expect(text).toContain("line 2");
-		// Placeholder path, swapped for the real one once the path lands.
-		expect(text).toContain("…");
-		expect(text).toContain("(streaming)");
+		expect(call.state().argsComplete).toBe(false);
+		expect(call.view()?.term?.streaming).toBe(true);
 	});
 
-	it("swaps the placeholder path for the streamed path once it arrives", async () => {
-		const uiTheme = await getUiTheme();
-		const withoutPath = writeToolRenderer.renderCall({ content: "line 1\nline 2" }, options, uiTheme);
-		if (!withoutPath) throw new Error("expected a rendered component for a content-first write stream");
-		expect(stripAnsi(withoutPath.render(120).join("\n"))).toContain("…");
-
-		const withPath = writeToolRenderer.renderCall(
-			{ content: "line 1\nline 2", path: "/tmp/content-first.ts" },
-			options,
-			uiTheme,
-		);
-		if (!withPath) throw new Error("expected a rendered component once the path arrives");
-		const text = stripAnsi(withPath.render(120).join("\n"));
+	it("updates the same live card when the path arrives without losing its content", () => {
+		const call = new ToolCall({ id: "streamed-path", name: "write", args: { content: "line 1\nline 2" } });
+		calls.push(call);
+		expect(toolCallText(call, 120)).toContain("line 1");
+		call.updateArgs({ content: "line 1\nline 2", path: "/tmp/content-first.ts" });
+		const text = toolCallText(call, 120);
 		expect(text).toContain("content-first.ts");
-		// The streaming footer stays while the call is still partial.
-		expect(text).toContain("(streaming)");
+		expect(text).toContain("line 1");
+		expect(text).toContain("line 2");
+		expect(call.view()?.term?.streaming).toBe(true);
+		call.setArgsComplete();
+		expect(call.view()?.term?.streaming).toBe(false);
 	});
 
-	it("renders nothing when neither field has streamed yet", async () => {
-		const uiTheme = await getUiTheme();
-		expect(writeToolRenderer.renderCall({}, options, uiTheme)).toBeUndefined();
+	it("does not invent a file body before either field streams", () => {
+		const call = new ToolCall({ id: "empty-write", name: "write", args: {} });
+		calls.push(call);
+		expect(call.view()).toBeUndefined();
 	});
 
-	it("still defers a half-typed xd:// path without content", async () => {
-		const uiTheme = await getUiTheme();
-		expect(writeToolRenderer.renderCall({ path: "xd://ast_e" }, options, uiTheme)).toBeUndefined();
+	it("does not turn a partial peer URL into a local file preview", () => {
+		const call = new ToolCall({ id: "partial-peer", name: "write", args: { path: "agent://Par" } });
+		calls.push(call);
+		expect(call.view()?.body).toBeUndefined();
+		expect(call.view()?.head?.href).toBeUndefined();
+		expect(call.view()?.term?.look).not.toBe("write");
 	});
 });

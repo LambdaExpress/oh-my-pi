@@ -1,204 +1,187 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui/native/node";
-import { SessionSelectorComponent } from "@oh-my-pi/pi-tui/overlays/session-selector";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import { afterAll, describe, expect, it } from "bun:test";
+import type { SessionSelectorEntry } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/session-selector";
+import { mountSessionSelector, sessionEntry } from "../../helpers/session-selector";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
-const selectors: SessionSelectorComponent<SessionInfo>[] = [];
-const cx: DescribeContext = {
-	cols: 120,
-	reduceMotion: false,
-	dark: true,
-	supports: kind => kind !== "picker",
-	feature: () => true,
-};
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
-beforeAll(async () => {
-	await initTheme();
-});
-
-afterEach(() => {
-	for (const selector of selectors) selector.dispose();
-	selectors.length = 0;
-});
-
-function scope(selector: SessionSelectorComponent<SessionInfo>): string | undefined {
-	const nodes: NativeNode[] = [selector.describe(cx)];
-	for (const node of nodes) {
-		if (node.k === "tabs" && node.key === "scope") return node.p?.active;
-		for (const child of node.c ?? []) if ("k" in child) nodes.push(child);
-	}
-	throw new Error("no scope tabs");
-}
-
-function createSession(id: string, title: string, cwd: string, parentSessionPath?: string): SessionInfo {
-	return {
+function createSession(id: string, title: string, cwd: string, parentSessionPath?: string): SessionSelectorEntry {
+	return sessionEntry(id, title, "2024-01-02T00:00:00Z", {
 		path: `${cwd}/${id}.jsonl`,
-		id,
 		cwd,
-		title,
-		created: new Date("2024-01-01T00:00:00Z"),
-		modified: new Date("2024-01-02T00:00:00Z"),
-		messageCount: 1,
-		size: 0,
 		firstMessage: `${title} first message`,
 		allMessagesText: `${title} first message`,
 		...(parentSessionPath ? { parentSessionPath } : {}),
-	};
+	});
 }
 
-const TAB = "\t";
+/** Let a scope switch's listing land. */
+async function settle(): Promise<void> {
+	for (let i = 0; i < 5; i++) await Promise.resolve();
+}
 
-describe("SessionSelectorComponent scope toggle", () => {
-	it("cycles folder → flat → grouped → folder on Tab and surfaces each session's directory", async () => {
-		const folder = [createSession("local", "Local", "/work/current")];
-		const global = [
-			createSession("local", "Local", "/work/current"),
-			createSession("remote", "Remote", "/work/other-project"),
-		];
+describe("session selector scope toggle", () => {
+	it("lists Tab results newest first across projects, each naming its folder", async () => {
+		const local = createSession("local", "First local", "/work/amber");
+		const remote = createSession("remote", "Second project", "/work/cobalt");
+		const older = createSession("older", "Older local", "/work/amber");
+		// Interleave projects by recency: another project's session sits between this folder's two.
+		local.modified = new Date("2024-01-04T00:00:00Z");
+		remote.modified = new Date("2024-01-03T00:00:00Z");
+		const folder = [local, older];
+		const global = [local, remote, older];
 		let loads = 0;
-		const selector = new SessionSelectorComponent(
-			folder,
-			() => {},
-			() => {},
-			() => {},
-			{
-				loadAllSessions: async () => {
-					loads++;
-					return global;
-				},
+		const picker = mountSessionSelector({
+			sessions: folder,
+			loadAllSessions: async () => {
+				loads++;
+				return { sessions: global };
 			},
-		);
-		selectors.push(selector);
+		});
+		try {
+			expect(picker.screen()).toContain("(current folder)");
+			expect(picker.screen()).not.toContain("amber");
 
-		expect(scope(selector)).toBe("folder");
-		expect(selector.render(120).join("\n")).not.toContain("other-project");
+			picker.press("tab");
+			await settle();
+			const rendered = picker.screen();
+			expect(rendered).toContain("(all projects)");
+			expect(rendered.match(/amber|First local|Older local|cobalt|Second project/g)).toEqual([
+				"First local",
+				"amber",
+				"Second project",
+				"cobalt",
+				"Older local",
+				"amber",
+			]);
+			picker.press("down");
+			expect(picker.enter()?.id).toBe(remote.id);
+			picker.press("down");
+			expect(picker.enter()?.id).toBe(older.id);
+			expect(loads).toBe(1);
 
-		selector.handleInput(TAB);
-		await Bun.sleep(0);
+			// The second Tab groups the cached all-project listing by parent.
+			picker.press("tab");
+			await settle();
+			expect(picker.screen()).toContain("(by parent)");
+			expect(picker.screen()).toContain("Second project");
+			picker.press("tab");
+			await settle();
+			expect(picker.screen()).toContain("(current folder)");
+			expect(picker.screen()).not.toContain("amber");
+			expect(picker.screen()).not.toContain("Second project");
+			expect(loads).toBe(1);
 
-		let rendered = selector.render(120).join("\n");
-		expect(scope(selector)).toBe("flat");
-		expect(rendered).toContain("other-project");
-		expect(loads).toBe(1);
-
-		// Second Tab: grouped (by parent) scope, group headers with each session.
-		selector.handleInput(TAB);
-		await Bun.sleep(0);
-		rendered = selector.render(120).join("\n");
-		expect(scope(selector)).toBe("grouped");
-		expect(rendered).toContain("(1)");
-		expect(rendered).toContain("Local");
-		expect(rendered).toContain("Remote");
-		expect(loads).toBe(1);
-
-		// Third Tab: back to folder scope without reloading.
-		selector.handleInput(TAB);
-		await Bun.sleep(0);
-		expect(scope(selector)).toBe("folder");
-		expect(selector.render(120).join("\n")).not.toContain("other-project");
-		expect(loads).toBe(1);
+			// Re-entering all scope reuses the cached global list.
+			picker.press("tab");
+			await settle();
+			expect(loads).toBe(1);
+		} finally {
+			picker.term.dispose();
+		}
 	});
 
-	it("shows directories in folder scope only when the list spans worktrees, across a Tab round-trip", () => {
-		const single = new SessionSelectorComponent(
-			[createSession("a", "Alpha", "/work/repo"), createSession("b", "Beta", "/work/repo")],
-			() => {},
-			() => {},
-			() => {},
-		);
-		selectors.push(single);
-		expect(single.render(120).join("\n")).not.toContain("/work/repo");
-
+	it("omits worktree paths from folder rows, including after a Tab round-trip", async () => {
 		const folder = [createSession("main", "Main", "/work/repo"), createSession("wt", "Moved", "/work/repo-wt")];
-		const remote = createSession("other", "Foreign", "/work/other-project");
-		const selector = new SessionSelectorComponent(
-			folder,
-			() => {},
-			() => {},
-			() => {},
-			// Preloaded, so each scope change applies synchronously.
-			{ allSessions: [...folder, remote] },
-		);
-		selectors.push(selector);
-		expect(selector.render(120).join("\n")).toContain("/work/repo-wt");
+		const picker = mountSessionSelector({ sessions: folder, loadAllSessions: async () => ({ sessions: folder }) });
+		try {
+			expect(picker.screen()).not.toContain("repo-wt");
+			picker.press("tab");
+			await settle();
+			expect(picker.screen()).toContain("repo-wt");
+			picker.press("tab");
+			await settle();
+			expect(picker.screen()).toContain("(by parent)");
+			picker.press("tab");
+			await settle();
+			expect(picker.screen()).not.toContain("repo-wt");
+		} finally {
+			picker.term.dispose();
+		}
+	});
 
-		selector.handleInput(TAB);
-		expect(scope(selector)).toBe("flat");
-		expect(selector.render(120).join("\n")).toContain(remote.cwd);
-		selector.handleInput(TAB);
-		expect(scope(selector)).toBe("grouped");
-		expect(selector.render(120).join("\n")).toContain(remote.cwd);
-		selector.handleInput(TAB);
-		const rendered = selector.render(120).join("\n");
-		expect(scope(selector)).toBe("folder");
-		expect(rendered).toContain("/work/repo-wt");
-		expect(rendered).not.toContain(remote.cwd);
+	it("applies the completed all-projects listing, including a query typed before it settles", async () => {
+		const preliminary = [createSession("local", "Local", "/work/current")];
+		const completed = [
+			createSession("local", "Local", "/work/current"),
+			sessionEntry("remote", "Remote", "2024-01-02T00:00:00Z", { model: "openai/gpt-5.2" }),
+		];
+		const { promise: complete, resolve: resolveListing } = Promise.withResolvers<SessionSelectorEntry[]>();
+		const picker = mountSessionSelector({
+			sessions: preliminary,
+			loadAllSessions: async () => ({ sessions: preliminary, complete }),
+		});
+		try {
+			picker.press("tab");
+			await settle();
+			// The preliminary rows show at once, but carry no model facts.
+			expect(picker.screen()).toContain("Local");
+			expect(picker.screen()).not.toContain("openai/gpt-5.2");
+
+			picker.press("g");
+			picker.press("p");
+			picker.press("t");
+			await settle();
+			// A query entered before the full scan resolves matches nothing yet.
+			expect(picker.screen()).not.toContain("openai/gpt-5.2");
+
+			resolveListing(completed);
+			await settle();
+			const rendered = picker.screen();
+			// The completed rows replace the indexed ones and the query already
+			// in place now finds the session by its model.
+			expect(rendered).toContain("openai/gpt-5.2");
+			expect(rendered).not.toContain("first message local");
+		} finally {
+			picker.term.dispose();
+		}
 	});
 
 	it("returns the full selected session, including its cwd", async () => {
-		const folder = [createSession("local", "Local", "/work/current")];
 		const remote = createSession("remote", "Remote", "/work/other-project");
-		const selected: SessionInfo[] = [];
-		const selector = new SessionSelectorComponent(
-			folder,
-			session => selected.push(session),
-			() => {},
-			() => {},
-			{ loadAllSessions: async () => [remote] },
-		);
-		selectors.push(selector);
-
-		selector.handleInput(TAB);
-		await Bun.sleep(0);
-		selector.handleInput("\n");
-
-		expect(selected).toHaveLength(1);
-		expect(selected[0]?.path).toBe(remote.path);
-		expect(selected[0]?.cwd).toBe("/work/other-project");
+		const picker = mountSessionSelector({
+			sessions: [createSession("local", "Local", "/work/current")],
+			loadAllSessions: async () => ({ sessions: [remote] }),
+		});
+		try {
+			picker.press("tab");
+			await settle();
+			const picked = picker.enter();
+			expect(picked?.path).toBe(remote.path);
+			expect(picked?.cwd).toBe("/work/other-project");
+		} finally {
+			picker.term.dispose();
+		}
 	});
 
-	it("starts in current-folder scope even when the cwd is empty and a global list is preloaded (#3099)", () => {
-		const remote = createSession("remote", "Remote", "/work/other-project");
-		const selected: SessionInfo[] = [];
-		const selector = new SessionSelectorComponent(
-			[],
-			session => selected.push(session),
-			() => {},
-			() => {},
-			{ allSessions: [remote] },
-		);
-		selectors.push(selector);
-
-		const rendered = selector.render(120).join("\n");
-		expect(scope(selector)).toBe("folder");
-		expect(rendered).not.toContain("other-project");
-		selector.handleInput("\n");
-		expect(selected).toEqual([]);
-		selector.handleInput(TAB);
-		expect(scope(selector)).toBe("flat");
-		expect(selector.render(120).join("\n")).toContain(remote.cwd);
+	it("starts in current-folder scope even when the cwd is empty (#3099)", () => {
+		const global = [createSession("remote", "Remote", "/work/other-project")];
+		const picker = mountSessionSelector({ sessions: [], loadAllSessions: async () => ({ sessions: global }) });
+		try {
+			const rendered = picker.screen();
+			// The header stays scoped to the cwd so the user is never silently shown
+			// other projects' sessions just because the current folder is empty.
+			expect(rendered).toContain("(current folder)");
+			expect(rendered).not.toContain("(all projects)");
+			expect(rendered).not.toContain("other-project");
+		} finally {
+			picker.term.dispose();
+		}
 	});
 
-	it("marks only forked child sessions in the native catalogue", () => {
+	it("marks forked child sessions", () => {
 		const parent = createSession("root", "Incident", "/work/current");
 		const child = createSession("child", "Incident", "/work/current", parent.path);
-		const selector = new SessionSelectorComponent(
-			[parent, child],
-			() => {},
-			() => {},
-			() => {},
-		);
-		selectors.push(selector);
-
-		const picker = selector.describe({ ...cx, supports: () => true });
-		if (picker.k !== "picker") throw new Error("no session picker");
-		const items = picker.p?.items;
-		if (!items) throw new Error("no session catalogue");
-		const parentItem = items.find(item => item.id === parent.path);
-		const childItem = items.find(item => item.id === child.path);
-		if (!parentItem || !childItem) throw new Error("the catalogue is missing a session");
-		expect(parentItem.badges).toBeUndefined();
-		expect(childItem.badges).toHaveLength(1);
+		const picker = mountSessionSelector({ sessions: [parent, child] });
+		try {
+			const forkLines = picker
+				.screen()
+				.split("\n")
+				.filter(line => line.includes("fork"));
+			expect(forkLines).toHaveLength(1);
+		} finally {
+			picker.term.dispose();
+		}
 	});
 });

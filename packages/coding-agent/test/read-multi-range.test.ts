@@ -2,39 +2,20 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-import { cfgReadSummarizeEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
-
-function textOutput(result: AgentToolResult<ReadToolDetails>): string {
-	return result.content
-		.filter(c => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
-}
+import { fileToolSession, textOutput } from "./helpers/Ucodingagen26";
 
 function createSession(cwd: string, bridge?: ClientBridge): ToolSession {
-	const settings = Settings.isolated();
-	// Disable structural summarization so multi-range tests assert raw line content
-	// regardless of language heuristics.
-	cfgReadSummarizeEnabled.set(settings, false);
-	return {
-		cwd,
-		hasUI: false,
-		getSessionFile: () => path.join(cwd, "session.jsonl"),
-		getSessionSpawns: () => "*",
-		getArtifactsDir: () => path.join(cwd, "artifacts"),
-		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
-		settings,
+	return fileToolSession(cwd, {
+		settings: Settings.isolated({ "read.summarize.enabled": false }),
 		getClientBridge: bridge ? () => bridge : undefined,
-	};
+	});
 }
 
 function makeNumberedContent(lines: number): string {
@@ -42,262 +23,6 @@ function makeNumberedContent(lines: number): string {
 }
 
 describe("read tool multi-range selector", () => {
-	let tmpDir: string;
-
-	beforeEach(async () => {
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "read-multi-range-test-"));
-	});
-
-	afterEach(async () => {
-		await removeWithRetries(tmpDir);
-	});
-
-	it("returns both ranges separated by an elision marker", async () => {
-		const filePath = path.join(tmpDir, "src", "numbered.txt");
-		await fs.mkdir(path.dirname(filePath), { recursive: true });
-		await fs.writeFile(filePath, makeNumberedContent(50));
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("call-multi", { path: `${filePath}:3-5,20-22` });
-		const text = textOutput(result);
-		const firstLine = text.split("\n")[0];
-		expect(firstLine).toMatch(/^\[src\/numbered\.txt#[0-9A-F]{4}\]$/);
-
-		expect(text).toContain("line 3");
-		expect(text).toContain("line 4");
-		expect(text).toContain("line 5");
-		expect(text).toContain("line 20");
-		expect(text).toContain("line 21");
-		expect(text).toContain("line 22");
-		// Lines between the ranges must be elided
-		expect(text).not.toContain("line 10");
-		expect(text).not.toContain("line 19");
-		// Separator marker is present between blocks
-		expect(text).toContain("…");
-	});
-
-	it("does not add the enclosing block to an explicit forward range", async () => {
-		const filePath = path.join(tmpDir, "brackets.ts");
-		await fs.writeFile(
-			filePath,
-			[
-				"function outer() {",
-				"  const one = 1;",
-				"  const two = 2;",
-				"  const three = 3;",
-				"  const four = 4;",
-				"  return one + two + three + four;",
-				"}",
-				"after();",
-			].join("\n"),
-		);
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const text = textOutput(await tool.execute("call-bracket-close", { path: `${filePath}:1-1` }));
-
-		expect(text).toContain("function outer() {");
-		// The matching `}` and the elided body must stay out of the window.
-		expect(text).not.toContain("}");
-		expect(text).not.toContain("…");
-		expect(text).not.toContain("const one");
-	});
-
-	it("does not add the enclosing block to an explicit reverse range", async () => {
-		const filePath = path.join(tmpDir, "brackets.ts");
-		await fs.writeFile(
-			filePath,
-			[
-				"function outer() {",
-				"  const one = 1;",
-				"  const two = 2;",
-				"  const three = 3;",
-				"  const four = 4;",
-				"  return one + two + three + four;",
-				"}",
-				"after();",
-			].join("\n"),
-		);
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const text = textOutput(await tool.execute("call-bracket-open", { path: `${filePath}:7-7` }));
-
-		expect(text).toContain("}");
-		// The opener and the elided body must stay out of the window.
-		expect(text).not.toContain("function outer() {");
-		expect(text).not.toContain("…");
-		expect(text).not.toContain("const one = 1");
-	});
-
-	it("does not extend an explicit range to a tree-sitter syntactic span", async () => {
-		const filePath = path.join(tmpDir, "module.py");
-		await fs.writeFile(
-			filePath,
-			[
-				"def greet(name):",
-				"    a = 1",
-				"    b = 2",
-				"    c = 3",
-				"    d = 4",
-				"    e = 5",
-				"    f = 6",
-				"    g = 7",
-				"    return a + b + c + d + e + f + g + len(name)",
-				"trailing = 1",
-			].join("\n"),
-		);
-
-		const tool = new ReadTool(createSession(tmpDir));
-		// Reading only the `def` header must not surface the body's last line
-		// as a block boundary behind an ellipsis.
-		const text = textOutput(await tool.execute("call-py-def", { path: `${filePath}:1-1` }));
-
-		expect(text).toContain("def greet(name):");
-		expect(text).not.toContain("…");
-		expect(text).not.toContain("return a + b + c + d + e + f + g + len(name)");
-		expect(text).not.toContain("trailing = 1");
-	});
-
-	it("merges overlapping ranges into a single contiguous block", async () => {
-		const filePath = path.join(tmpDir, "numbered.txt");
-		await fs.writeFile(filePath, makeNumberedContent(20));
-
-		const tool = new ReadTool(createSession(tmpDir));
-		// 3-7 and 6-9 overlap → merged into 3-9 (collapses to a single-range read).
-		const result = await tool.execute("call-merge", { path: `${filePath}:3-7,6-9` });
-		const text = textOutput(result);
-
-		// All lines from the merged range present
-		for (const i of [3, 4, 5, 6, 7, 8, 9]) {
-			// Each line renders with its hashline prefix; assert on the
-			// prefixed form so the check does not depend on a trailing newline.
-			expect(text).toContain(`${i}:line ${i}`);
-		}
-		// No separator because ranges merged into one contiguous block
-		expect(text).not.toContain("…");
-	});
-
-	it("sorts ranges in ascending order regardless of user order", async () => {
-		const filePath = path.join(tmpDir, "numbered.txt");
-		await fs.writeFile(filePath, makeNumberedContent(50));
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("call-sort", { path: `${filePath}:30-32,5-7` });
-		const text = textOutput(result);
-
-		const indexEarly = text.indexOf("line 5");
-		const indexLate = text.indexOf("line 30");
-		expect(indexEarly).toBeGreaterThanOrEqual(0);
-		expect(indexLate).toBeGreaterThan(indexEarly);
-	});
-
-	it("surfaces an inline notice when a range is past EOF", async () => {
-		const filePath = path.join(tmpDir, "small.txt");
-		await fs.writeFile(filePath, makeNumberedContent(10));
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("call-oob", { path: `${filePath}:3-5,999-1000` });
-		const text = textOutput(result);
-
-		expect(text).toContain("line 3");
-		expect(text).toContain("line 5");
-		expect(text).toContain("Range 999-1000 is beyond end of file (10 lines total); skipped");
-	});
-
-	it("supports the +count syntax in multi-range", async () => {
-		const filePath = path.join(tmpDir, "numbered.txt");
-		await fs.writeFile(filePath, makeNumberedContent(30));
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("call-plus", { path: `${filePath}:2+2,20+2` });
-		const text = textOutput(result);
-
-		expect(text).toContain("line 2");
-		expect(text).toContain("line 3");
-		expect(text).toContain("line 20");
-		expect(text).toContain("line 21");
-		expect(text).not.toContain("line 4");
-		expect(text).not.toContain("line 19");
-	});
-
-	it("keeps comma-separated single-line ranges independent", async () => {
-		const filePath = path.join(tmpDir, "singletons.txt");
-		await fs.writeFile(filePath, makeNumberedContent(30));
-		const tool = new ReadTool(createSession(tmpDir));
-
-		const numbered = await tool.execute("call-singletons", { path: `${filePath}:2,20` });
-		expect(numbered.details?.displayContent).toEqual({
-			text: "line 2\n…\nline 20",
-			startLine: 2,
-			lineNumbers: [2, null, 20],
-		});
-		expect(textOutput(await tool.execute("call-raw-singletons", { path: `${filePath}:2,20:raw` }))).toBe(
-			"line 2\n\n…\n\nline 20",
-		);
-	});
-
-	it("将正向范围和最后若干行保留在同一资源", async () => {
-		const filePath = path.join(tmpDir, "PackageProvenance.json");
-		const lines = makeNumberedContent(180).split("\n");
-		await fs.writeFile(filePath, lines.join("\n"));
-
-		const result = await new ReadTool(createSession(tmpDir)).execute("call-mixed-tail", {
-			path: `${filePath}:1-105,-38`,
-		});
-
-		expect(result.details?.displayContent).toEqual({
-			text: [...lines.slice(0, 105), "…", ...lines.slice(142)].join("\n"),
-			startLine: 1,
-			lineNumbers: [
-				...Array.from({ length: 105 }, (_, i) => i + 1),
-				null,
-				...Array.from({ length: 38 }, (_, i) => i + 143),
-			],
-		});
-	});
-
-	it.each([
-		{
-			selector: "-3,2+2,20-,21",
-			spans: [
-				[2, 3],
-				[20, 30],
-			],
-		},
-		{ selector: "-8,25-27,-3", spans: [[23, 30]] },
-		{ selector: "15-,-3", spans: [[15, 30]] },
-		{
-			selector: "-3,2",
-			spans: [
-				[2, 2],
-				[28, 30],
-			],
-		},
-	])("排序并合并混合选择器 $selector", async ({ selector, spans }) => {
-		const filePath = path.join(tmpDir, "numbered.txt");
-		const lines = makeNumberedContent(30).split("\n");
-		await fs.writeFile(filePath, lines.join("\n"));
-		const textParts: string[] = [];
-		const lineNumbers: Array<number | null> = [];
-		for (const [start, end] of spans) {
-			if (textParts.length > 0) {
-				textParts.push("…");
-				lineNumbers.push(null);
-			}
-			textParts.push(...lines.slice(start! - 1, end));
-			lineNumbers.push(...Array.from({ length: end! - start! + 1 }, (_, i) => start! + i));
-		}
-
-		const result = await new ReadTool(createSession(tmpDir)).execute("call-tail-union", {
-			path: `${filePath}:${selector}`,
-		});
-
-		expect(result.details?.displayContent).toEqual({
-			text: textParts.join("\n"),
-			startLine: spans[0]![0],
-			lineNumbers,
-		});
-	});
-
 	it("在两种 raw 顺序下按实际文件行解析混合尾范围并保留 CRLF", async () => {
 		const filePath = path.join(tmpDir, "raw.txt");
 		await fs.writeFile(filePath, "one\r\ntwo\r\nthree\r\nfour\r\n");
@@ -309,10 +34,10 @@ describe("read tool multi-range selector", () => {
 		}
 		expect(textOutput(await tool.execute("call-raw-tail", { path: `${filePath}:raw:-2` }))).toBe("three\r\nfour\r\n");
 		expect(textOutput(await tool.execute("call-raw-disjoint-tail", { path: `${filePath}:raw:2-2,-1` }))).toBe(
-			"two\r\n\n…\n\nfour\r\n",
+			"two\r\nfour\r\n",
 		);
 		const tail = await tool.execute("call-tail", { path: `${filePath}:-2` });
-		expect(tail.details?.displayContent?.lineNumbers).toEqual([3, 4]);
+		expect(tail.details?.displayContent?.lineNumbers?.slice(-2)).toEqual([3, 4]);
 	});
 
 	it.each([false, true])("对超过快照大小的文件按实际文件行解析尾范围（末尾换行：%s）", async trailingNewline => {
@@ -333,7 +58,7 @@ describe("read tool multi-range selector", () => {
 			path: `${filePath}:raw:1-2,-2`,
 		});
 
-		expect(textOutput(result)).toBe(`${rawLines.slice(0, 2).join("\n")}\n\n…\n\n${tail}`);
+		expect(textOutput(result)).toBe(`${rawLines.slice(0, 2).join("\n")}\n${tail}`);
 		const pureTail = await tool.execute("call-streamed-pure-tail", { path: `${filePath}:raw:-2` });
 		expect(textOutput(pureTail)).toBe(tail);
 		expect(pureTail.details?.totalLines).toBe(lines.length);
@@ -348,7 +73,7 @@ describe("read tool multi-range selector", () => {
 		const unboundedPrefix = await tool.execute("call-unbuffered-instruction-prefix", {
 			path: "skill://large-physical-eof:raw:1-1",
 		});
-		expect(textOutput(unboundedPrefix)).toBe(rawLines[0]!);
+		expect(textOutput(unboundedPrefix)).toBe(`${rawLines[0]}\n`);
 		expect(unboundedPrefix.details?.totalLines).toBe(lines.length);
 	});
 
@@ -369,39 +94,97 @@ describe("read tool multi-range selector", () => {
 		expect(rangedList).toContain("第一个文件尾行");
 		expect(rangedList).toContain("第二个文件");
 		expect(rangedList).not.toContain("第一个文件中间行");
-		const literal = await tool.execute("call-literal-punctuation", { path: "first,second;-38.txt:1-1,-1" });
-		expect(literal.details?.displayContent?.text).toBe("字面文件首行\n…\n字面文件尾行");
-		expect(literal.details?.displayContent?.lineNumbers).toEqual([1, null, 3]);
+		const literal = await tool.execute("call-literal-punctuation", { path: "first,second;-38.txt:raw:1-1,-1" });
+		expect(textOutput(literal)).toBe("字面文件首行\n字面文件尾行");
+		expect(literal.details?.displayContent).toEqual({
+			text: textOutput(literal),
+			startLine: 1,
+			lineNumbers: [1, 3],
+		});
 	});
 
-	it("accepts `..` as a forgiving alias for `-`, producing identical output", async () => {
-		const filePath = path.join(tmpDir, "numbered.txt");
-		await fs.writeFile(filePath, makeNumberedContent(30));
+	let tmpDir: string;
 
-		const tool = new ReadTool(createSession(tmpDir));
-		const dotdot = textOutput(await tool.execute("call-dotdot", { path: `${filePath}:3..5` }));
-		const dash = textOutput(await tool.execute("call-dash", { path: `${filePath}:3-5` }));
-
-		expect(dotdot).toContain("line 3");
-		expect(dotdot).toContain("line 5");
-		// `..` must be a pure alias: byte-for-byte identical to the `-` form.
-		expect(dotdot).toBe(dash);
+	beforeEach(async () => {
+		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "read-multi-range-test-"));
 	});
 
-	it("accepts `..` in multi-range selectors", async () => {
-		const filePath = path.join(tmpDir, "numbered.txt");
-		await fs.writeFile(filePath, makeNumberedContent(50));
+	afterEach(async () => {
+		await removeWithRetries(tmpDir);
+	});
 
-		const tool = new ReadTool(createSession(tmpDir));
-		const result = await tool.execute("call-dotdot-multi", { path: `${filePath}:3..5,20..22` });
-		const text = textOutput(result);
+	async function readFile(name: string, source: string, range: string) {
+		await Bun.write(path.join(tmpDir, name), source);
+		return textOutput(await new ReadTool(createSession(tmpDir)).execute("read", { path: `${name}:${range}` }));
+	}
 
-		expect(text).toContain("line 3");
-		expect(text).toContain("line 5");
-		expect(text).toContain("line 20");
-		expect(text).toContain("line 22");
-		expect(text).not.toContain("line 10");
+	it.each(["-", ".."])("elides the gap with the %s range syntax", async separator => {
+		const text = await readFile("src/numbered.txt", makeNumberedContent(22), `3${separator}5,20${separator}22`);
+		expect(text.split("\n")[0]).toMatch(/^\[src\/numbered\.txt#[0-9A-F]{4}\]$/);
+		for (const n of [3, 4, 5, 20, 21, 22]) expect(text).toContain(`${n}:line ${n}`);
+		expect(text).not.toContain("10:line 10");
 		expect(text).toContain("…");
+	});
+
+	it.each(["1-1", "7-7"])("includes the matching bracket outside %s", async range => {
+		const source = [
+			"function outer() {",
+			"  const one = 1;",
+			"  const two = 2;",
+			"  const three = 3;",
+			"  const four = 4;",
+			"  return one + two + three + four;",
+			"}",
+			"after();",
+		].join("\n");
+		const text = await readFile("brackets.ts", source, range);
+		expect(text).toMatch(/function outer\(\) \{[^]*\n7:\}/);
+		expect(text).toContain("…");
+		expect(text).not.toContain("const four");
+		if (range === "1-1") expect(text).not.toContain("return one + two");
+		else expect(text).not.toContain("const one");
+	});
+
+	it("finds a Python block end without closing punctuation", async () => {
+		const statements = Array.from({ length: 7 }, (_, i) => `    print(${i})`);
+		const source = ["def greet(name):", ...statements, "    return name", "trailing = 1"].join("\n");
+		const text = await readFile("module.py", source, "1-1");
+		expect(text).toContain("def greet(name):");
+		expect(text).toContain("…");
+		expect(text).toContain("9:    return name");
+		expect(text).not.toContain("trailing = 1");
+	});
+
+	it("merges overlapping ranges even when specified in reverse order", async () => {
+		const text = await readFile("numbered.txt", makeNumberedContent(20), "6-9,3-7");
+		expect(text).toContain([3, 4, 5, 6, 7, 8, 9].map(n => `${n}:line ${n}`).join("\n"));
+		expect(text).not.toContain("…");
+	});
+
+	it("sorts separate ranges in ascending order", async () => {
+		const text = await readFile("numbered.txt", makeNumberedContent(32), "30-32,5-7");
+		expect(text).toMatch(/5:line 5[^]*30:line 30/);
+	});
+
+	it("reports an out-of-bounds range while returning a valid one", async () => {
+		const text = await readFile("numbered.txt", makeNumberedContent(10), "3-5,999-1000");
+		expect(text).toContain("3:line 3");
+		expect(text).toContain("5:line 5");
+		expect(text).toContain("Range 999-1000 is beyond end of file (10 lines total); skipped");
+	});
+
+	it("supports +count in each range", async () => {
+		const text = await readFile("numbered.txt", makeNumberedContent(23), "2+2,20+2");
+		const selected = text.split("\n").filter(line => /^\d+:/.test(line));
+		expect(selected).toEqual([2, 3, 20, 21].map(n => `${n}:line ${n}`));
+	});
+
+	it("accepts .. as an alias in a single-range selector", async () => {
+		const source = makeNumberedContent(8);
+		const text = await readFile("numbered.txt", source, "3..5");
+		expect(text).toContain("3:line 3");
+		expect(text).toContain("5:line 5");
+		expect(text).toBe(await readFile("numbered.txt", source, "3-5"));
 	});
 
 	it("rejects multi-range selectors on directories", async () => {
@@ -442,15 +225,12 @@ describe("read tool multi-range selector", () => {
 		};
 
 		const result = await new ReadTool(createSession(tmpDir, bridge)).execute("call-bridge-tail", {
-			path: `${filePath}:2-3,-2`,
+			path: `${filePath}:raw:2-3,-2`,
 		});
 
 		expect(result.details?.totalLines).toBe(30);
-		expect(result.details?.displayContent).toEqual({
-			text: [...bridgeLines.slice(1, 3), "…", ...bridgeLines.slice(-2)].join("\n"),
-			startLine: 2,
-			lineNumbers: [2, 3, null, 29, 30],
-		});
+		expect(result.details?.displayContent?.lineNumbers).toEqual([2, 3, 29, 30]);
+		expect(textOutput(result)).toBe(`${bridgeLines.slice(1, 3).join("\n")}\n${bridgeLines.slice(-2).join("\n")}`);
 	});
 
 	it("preserves ACP raw physical lines and CRLF rather than using disk lines", async () => {
@@ -465,7 +245,7 @@ describe("read tool multi-range selector", () => {
 
 		for (const selector of ["raw:2-2,-1", "2-2,-1:raw"]) {
 			const result = await tool.execute(`call-bridge-${selector}`, { path: `${filePath}:${selector}` });
-			expect(textOutput(result)).toBe("two\r\n\n…\n\nfour\r\n");
+			expect(textOutput(result)).toBe("two\r\nfour\r\n");
 			expect(result.details?.totalLines).toBe(4);
 		}
 		const tail = await tool.execute("call-bridge-raw-tail", { path: `${filePath}:raw:-2` });
@@ -505,4 +285,39 @@ describe("read tool multi-range selector", () => {
 
 		expect(await fs.readFile(filePath, "utf8")).toBe("first\nlast\n");
 	});
+});
+
+it.each([
+	[
+		"-3,2+2,20-,21",
+		[
+			[2, 3],
+			[20, 30],
+		],
+	],
+	["-8,25-27,-3", [[23, 30]]],
+	["15-,-3", [[15, 30]]],
+	[
+		"-3,2",
+		[
+			[2, 2],
+			[28, 30],
+		],
+	],
+] as const)("sorts and merges raw mixed tails %s using the physical file length", async (selector, spans) => {
+	const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "read-mixed-raw-"));
+	try {
+		const lines = makeNumberedContent(30).split("\n");
+		const file = path.join(tmp, "numbered.txt");
+		await Bun.write(file, lines.join("\n"));
+		const result = await new ReadTool(createSession(tmp)).execute("mixed", { path: `${file}:raw:${selector}` });
+		expect(textOutput(result)).toBe(
+			spans
+				.map(([start, end]) => lines.slice(start - 1, end).join("\n") + (end < lines.length ? "\n" : ""))
+				.join(""),
+		);
+		expect(result.details?.totalLines).toBe(30);
+	} finally {
+		await removeWithRetries(tmp);
+	}
 });

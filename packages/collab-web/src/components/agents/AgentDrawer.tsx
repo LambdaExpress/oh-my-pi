@@ -1,4 +1,10 @@
-import type { AgentSnapshot, SessionEntry, SubagentLifecyclePayload, SubagentProgressPayload } from "@oh-my-pi/pi-wire";
+import type {
+	AgentSnapshot,
+	SessionEntry,
+	SubagentLifecyclePayload,
+	SubagentProgressPayload,
+	TranscriptFileIdentity,
+} from "@oh-my-pi/pi-wire";
 import { OctagonX, RotateCcw, SendHorizontal, X } from "lucide-react";
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
 import { useEffect, useId, useRef, useState } from "react";
@@ -99,6 +105,7 @@ export function AgentDrawer(props: {
 		let inFlight = false;
 		let cursor = 0;
 		let carry = "";
+		let file: TranscriptFileIdentity | undefined;
 		let acc: readonly SessionEntry[] = [];
 		let idlePolls = 0;
 		let timer: Timer | null = null;
@@ -112,9 +119,12 @@ export function AgentDrawer(props: {
 			if (disposed || failed || inFlight) return;
 			inFlight = true;
 			try {
-				const reply = await client.fetchTranscript(agent.id, cursor);
+				const reply = await client.fetchTranscript(agent.id, cursor, {
+					atRecordStart: cursor > 0 && carry === "",
+					file,
+				});
 				if (disposed) return;
-				const decision = decideTranscriptPoll(reply, carry);
+				const decision = decideTranscriptPoll(reply, carry, cursor);
 				switch (decision.action) {
 					case "retry":
 						return; // timeout/transient → keep polling from the same cursor
@@ -123,10 +133,19 @@ export function AgentDrawer(props: {
 						stopPolling();
 						setFetchError(decision.message);
 						return;
+					case "reset":
+						cursor = 0;
+						carry = "";
+						file = undefined;
+						acc = [];
+						idlePolls = 0;
+						setEntries(acc);
+						return;
 					case "advance": {
 						const grew = decision.newSize !== cursor;
 						cursor = decision.newSize;
 						carry = decision.carry;
+						file = decision.file;
 						if (decision.fresh.length > 0) {
 							acc = [...acc, ...decision.fresh];
 							setEntries(acc);

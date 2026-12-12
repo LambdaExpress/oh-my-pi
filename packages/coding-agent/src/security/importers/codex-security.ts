@@ -21,6 +21,7 @@ import {
 	createSecurityScanId,
 	encodeSecurityProjectKey,
 	parseSecurityScanBundle,
+	repositoryRelativePath,
 } from "../contracts";
 
 interface CodexManifest {
@@ -110,13 +111,8 @@ function stringArray(value: unknown): string[] {
 }
 
 function importedLocationPath(value: string): string {
-	const normalized = value.replaceAll("\\", "/").replace(/^\.\//, "");
-	if (
-		!normalized ||
-		normalized.startsWith("/") ||
-		/^[a-zA-Z]:\//.test(normalized) ||
-		normalized.split("/").includes("..")
-	) {
+	const normalized = repositoryRelativePath(value);
+	if (normalized === undefined) {
 		throw new Error(t("Codex Security bundle locations must be repository-relative: {value}", { value }));
 	}
 	return normalized;

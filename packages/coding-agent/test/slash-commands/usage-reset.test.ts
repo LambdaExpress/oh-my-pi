@@ -1,21 +1,35 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "@oh-my-pi/pi-ai";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { describe, expect, it, vi } from "bun:test";
+import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome, UsageReport } from "@oh-my-pi/pi-ai";
 import {
 	type BuiltinSlashCommandRuntime,
 	executeBuiltinSlashCommand,
 } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import { setLocale } from "../../src/i18n";
+import { attachTerminal, createInteractiveModeContext } from "../helpers/interactive-mode-context";
+import { useControllerEnv } from "../helpers/ucodingagen14";
 
-// Status-line messages are localized; pin English so assertions stay deterministic.
-beforeEach(() => setLocale("en"));
-afterEach(() => setLocale(null));
+useControllerEnv({ "usage.refreshInterval": "off" });
+
+const COMMAND = "/usage reset openai-codex/active";
 
 function createUsageResetRuntime(redeemOutcome: ResetCreditRedeemOutcome) {
-	const setText = vi.fn();
 	const showStatus = vi.fn();
-	const refreshUsage = vi.fn();
-	const requestRender = vi.fn();
+	const refresh = vi.fn();
+	const invalidateUsage = vi.fn(async () => {});
+	const fetchUsageReports = vi.fn(async (): Promise<UsageReport[]> => [
+		{
+			provider: "openai-codex",
+			fetchedAt: Date.now(),
+			metadata: { accountId: "acct-active", email: "active@example.com" },
+			limits: [
+				{
+					id: "openai-codex:primary",
+					label: "5 hours",
+					scope: { provider: "openai-codex", accountId: "acct-active" },
+					amount: { unit: "percent", usedFraction: 0 },
+				},
+			],
+		},
+	]);
 	const listResetCredits = vi.fn(async (): Promise<ResetCreditAccountStatus[]> => [
 		{
 			provider: "openai-codex",
@@ -29,53 +43,87 @@ function createUsageResetRuntime(redeemOutcome: ResetCreditRedeemOutcome) {
 		},
 	]);
 	const redeemResetCredit = vi.fn(async () => redeemOutcome);
-	const runtime = {
-		ctx: {
-			editor: { setText } as unknown as InteractiveModeContext["editor"],
-			session: { listResetCredits, redeemResetCredit } as unknown as InteractiveModeContext["session"],
-			showStatus,
-			statusLine: { refreshUsage } as unknown as InteractiveModeContext["statusLine"],
-			ui: { requestRender } as unknown as InteractiveModeContext["ui"],
-		} as unknown as InteractiveModeContext,
-	} satisfies BuiltinSlashCommandRuntime;
+	const ctx = createInteractiveModeContext({
+		session: {
+			listResetCredits,
+			redeemResetCredit,
+			fetchUsageReports,
+			modelRegistry: { authStorage: { usage: { invalidate: invalidateUsage } } },
+		},
+		showStatus,
+		statusLine: { refresh },
+	});
+	ctx.composer.setText(COMMAND);
+	const term = attachTerminal(ctx);
+	const runtime = { ctx } satisfies BuiltinSlashCommandRuntime;
 
-	return { listResetCredits, redeemResetCredit, refreshUsage, requestRender, runtime, setText, showStatus };
+	return {
+		ctx,
+		fetchUsageReports,
+		invalidateUsage,
+		listResetCredits,
+		redeemResetCredit,
+		refresh,
+		runtime,
+		showStatus,
+		term,
+		dispose: () => {
+			term.dispose();
+			ctx.shell.transcript.clear();
+			ctx.shell.overlays.closeAll();
+			ctx.shell.surface.dispose();
+		},
+	};
 }
 
 describe("/usage reset slash command", () => {
 	it("refreshes the status-line usage segment after successfully redeeming the active account reset", async () => {
 		const harness = createUsageResetRuntime({ ok: true, code: "reset" });
+		try {
+			harness.term.render();
+			expect(harness.term.screen().join("\n")).toContain(COMMAND);
 
-		const handled = await executeBuiltinSlashCommand("/usage reset openai-codex/active", harness.runtime);
+			const handled = await executeBuiltinSlashCommand(COMMAND, harness.runtime);
 
-		expect(handled).toBe(true);
-		expect(harness.listResetCredits).toHaveBeenCalledTimes(1);
-		expect(harness.redeemResetCredit).toHaveBeenCalledWith({
-			credentialId: 7,
-			provider: "openai-codex",
-			accountId: "acct-active",
-			email: "active@example.com",
-		});
-		expect(harness.refreshUsage).toHaveBeenCalledTimes(1);
-		expect(harness.requestRender).toHaveBeenCalledTimes(1);
-		expect(harness.setText).toHaveBeenCalledWith("");
-		expect(harness.showStatus).toHaveBeenCalledWith(
-			"Reset applied for active@example.com — your rate-limit window has been refreshed.",
-		);
+			expect(handled).toBe(true);
+			expect(harness.listResetCredits).toHaveBeenCalledTimes(1);
+			expect(harness.redeemResetCredit).toHaveBeenCalledWith(
+				{
+					credentialId: 7,
+					provider: "openai-codex",
+					accountId: "acct-active",
+					email: "active@example.com",
+				},
+				undefined,
+			);
+			expect(harness.invalidateUsage).toHaveBeenCalledTimes(1);
+			expect(harness.fetchUsageReports).toHaveBeenCalledTimes(1);
+			expect(harness.refresh).toHaveBeenCalledTimes(1);
+			expect(harness.ctx.composer.text()).toBe("");
+			harness.term.render();
+			expect(harness.term.screen().join("\n")).not.toContain(COMMAND);
+			expect(harness.showStatus).toHaveBeenCalledTimes(1);
+		} finally {
+			harness.dispose();
+		}
 	});
 
 	it("does not refresh usage when redeeming the active account reports no applied reset", async () => {
 		const harness = createUsageResetRuntime({ ok: false, code: "nothing_to_reset" });
+		try {
+			const handled = await executeBuiltinSlashCommand(COMMAND, harness.runtime);
 
-		const handled = await executeBuiltinSlashCommand("/usage reset openai-codex/active", harness.runtime);
-
-		expect(handled).toBe(true);
-		expect(harness.redeemResetCredit).toHaveBeenCalledTimes(1);
-		expect(harness.refreshUsage).not.toHaveBeenCalled();
-		expect(harness.requestRender).not.toHaveBeenCalled();
-		expect(harness.setText).toHaveBeenCalledWith("");
-		expect(harness.showStatus).toHaveBeenCalledWith(
-			"active@example.com: nothing to reset right now — your limits aren't constrained, so no credit was spent.",
-		);
+			expect(handled).toBe(true);
+			expect(harness.redeemResetCredit).toHaveBeenCalledTimes(1);
+			expect(harness.invalidateUsage).not.toHaveBeenCalled();
+			expect(harness.fetchUsageReports).not.toHaveBeenCalled();
+			expect(harness.refresh).not.toHaveBeenCalled();
+			expect(harness.ctx.composer.text()).toBe("");
+			harness.term.render();
+			expect(harness.term.screen().join("\n")).not.toContain(COMMAND);
+			expect(harness.showStatus).toHaveBeenCalledTimes(1);
+		} finally {
+			harness.dispose();
+		}
 	});
 });

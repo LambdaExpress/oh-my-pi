@@ -1,7 +1,11 @@
-// Fake omp core for Rust integration tests: mirrors the real core stdout contract.
-import { writeSync } from "node:fs";
+// RPC fixture for the Rust subprocess boundary: real JSON ready, live stdout and stdin-EOF shutdown.
+import { writeFileSync, writeSync } from "node:fs";
 
 const args = process.argv.slice(2);
+if (args[args.indexOf("--mode") + 1] !== "rpc-ui" || process.env.OMP_DESKTOP_HOST !== "1" || args.includes("--no-open")) {
+	writeSync(2, "Expected rpc-ui with OMP_DESKTOP_HOST=1 and no obsolete core-mode flags.\n");
+	process.exit(1);
+}
 const expectedCwdArg = args.find(arg => arg.startsWith("--expect-project-cwd="));
 if (expectedCwdArg) {
 	const expected = expectedCwdArg.slice("--expect-project-cwd=".length);
@@ -18,8 +22,25 @@ if (args.includes("--fail")) {
 	process.exit(1);
 }
 if (!args.includes("--silent")) {
-	console.log("ctrl: http://127.0.0.1:0/#ws://127.0.0.1:0/r/ctrl-fake.key");
-	console.log("session: http://127.0.0.1:0/#ws://127.0.0.1:0/r/room.key");
+	if (args.includes("--notice-first")) console.log(JSON.stringify({ type: "notice", message: "starting" }));
+	console.log(JSON.stringify({
+		type: "ready",
+		protocolVersion: 1,
+		...(args.includes("--no-desktop") ? {} : {
+			collab: {
+				controlLink: "http://127.0.0.1:0/#ws://127.0.0.1:0/r/ctrl-fake.key",
+				sessionLink: "http://127.0.0.1:0/#ws://127.0.0.1:0/r/room.key",
+			},
+		}),
+	}));
 }
-// Keep the process alive until killed (mirrors the real core running silently).
-setInterval(() => {}, 60_000);
+const timer = setInterval(() => {
+	if (args.includes("--burst")) console.log(JSON.stringify({ type: "notice", message: "x".repeat(8192) }));
+}, args.includes("--burst") ? 10 : 60_000);
+process.stdin.resume();
+process.stdin.once("end", () => {
+	clearInterval(timer);
+	const marker = args.find(arg => arg.startsWith("--shutdown-marker="))?.slice("--shutdown-marker=".length);
+	if (marker) writeFileSync(marker, "stdin closed");
+	process.exit(0);
+});

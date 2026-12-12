@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { matchUiElements, parseUiHierarchy, sameUiElement } from "@oh-my-pi/pi-coding-agent/adb/ui-hierarchy";
 import type { AdbUiElement, AdbUiSelector } from "@oh-my-pi/pi-coding-agent/adb/ui-types";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 
 function hierarchy(nodes: string, rotation = "0"): string {
 	return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><hierarchy rotation="${rotation}">${nodes}</hierarchy>`;
@@ -16,7 +16,7 @@ describe("Android UI hierarchy parsing", () => {
 		const result = parseUiHierarchy(
 			hierarchy(
 				node(
-					`text="  中文 &amp; &lt; &gt; &quot; &apos; &#65; &#x20000; &amp;#65;  " resource-id="001" content-desc=" false " class="android.widget.TextView" package="example.app" clickable="true" long-clickable="true" scrollable="true" checkable="true" checked="false" focusable="true" focused="true" selected="false"`,
+					`text="  中文 a > b &amp; &lt; &gt; &quot; &apos; &#65; &#x20000; &amp;#65;  " resource-id="001" content-desc=" false " class="android.widget.TextView" package="example.app" clickable="true" long-clickable="true" scrollable="true" checkable="true" checked="false" focusable="true" focused="true" selected="false"`,
 					node('text="child"'),
 				) + node('text="sibling"'),
 				"3",
@@ -25,7 +25,7 @@ describe("Android UI hierarchy parsing", () => {
 		);
 		expect(result.rotation).toBe(3);
 		expect(result.elements.map(element => [element.ref, element.parentIndex, element.depth, element.text])).toEqual([
-			["first:0", undefined, 0, `  中文 & < > " ' A 𠀀 &#65;  `],
+			["first:0", undefined, 0, `  中文 a > b & < > " ' A 𠀀 &#65;  `],
 			["first:1", 0, 1, "child"],
 			["first:2", undefined, 0, "sibling"],
 		]);
@@ -85,8 +85,10 @@ describe("Android UI hierarchy parsing", () => {
 			hierarchy("", "4"),
 			hierarchy("", "false"),
 			"<hierarchy/>",
+			'<hierarchy other:rotation="0"/>',
 			hierarchy('<node bounds="[0,0][2147483648,1]"/>'),
 			hierarchy("<node/>"),
+			hierarchy('<node other:bounds="[0,0][1,1]"/>'),
 			hierarchy(node('checked="0"')),
 			hierarchy(node('visible-to-user="TRUE"')),
 		]) {

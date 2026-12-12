@@ -337,27 +337,46 @@ export function buildLineEntriesWithBlockContext(
 	options: {
 		lineText?: (lineNumber: number, sourceText: string, context: boolean) => string;
 		blockContext?: boolean;
+		/** Remaining rendered byte budget for extra context; selected source rows are never dropped. */
+		contextMaxBytes?: number;
 	} = {},
 ): LineEntry[] {
 	const spans = normalizeLineSpans(visibleSpans, fullLines.length);
 	const visible = visibleLineNumbers(spans);
-	const context = options.blockContext === false ? undefined : findBlockContextLines(fullLines, visible, source);
+	const context =
+		options.blockContext === false ? new Map<number, string>() : findBlockContextLines(fullLines, visible, source);
 	const allLines = new Set<number>(visible);
 	if (context) for (const lineNumber of context.keys()) allLines.add(lineNumber);
 
 	const sorted = [...allLines].sort((left, right) => left - right);
 	const entries: LineEntry[] = [];
 	let previousLine: number | undefined;
+	let contextBytes = 0;
 	for (const lineNumber of sorted) {
-		if (previousLine !== undefined && lineNumber > previousLine + 1) {
-			entries.push({ kind: "ellipsis" });
-		}
 		const sourceText = fullLines[lineNumber - 1] ?? "";
 		const isContext = context?.has(lineNumber) ?? false;
+		const text = options.lineText?.(lineNumber, sourceText, isContext) ?? sourceText;
+		if (isContext && options.contextMaxBytes !== undefined) {
+			const gapBytes =
+				previousLine !== undefined && lineNumber > previousLine + 1 && entries.at(-1)?.kind !== "ellipsis" ? 4 : 0;
+			const bytes = Buffer.byteLength(text, "utf-8") + String(lineNumber).length + 2 + gapBytes;
+			if (contextBytes + bytes > options.contextMaxBytes) {
+				if (entries.at(-1)?.kind !== "ellipsis") {
+					entries.push({ kind: "ellipsis" });
+					contextBytes += 4;
+				}
+				continue;
+			}
+			contextBytes += bytes - gapBytes;
+		}
+		if (previousLine !== undefined && lineNumber > previousLine + 1 && entries.at(-1)?.kind !== "ellipsis") {
+			entries.push({ kind: "ellipsis" });
+			if (options.contextMaxBytes !== undefined) contextBytes += 4;
+		}
 		entries.push({
 			kind: "line",
 			lineNumber,
-			text: options.lineText?.(lineNumber, sourceText, isContext) ?? sourceText,
+			text,
 			context: isContext,
 		});
 		previousLine = lineNumber;

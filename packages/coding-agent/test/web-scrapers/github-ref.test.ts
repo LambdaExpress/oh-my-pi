@@ -1,21 +1,24 @@
-import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
-import { handleGitHub } from "../../src/web/scrapers/github";
+import { describe, expect, it } from "bun:test";
+import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { readUrl } from "../../src/web/read";
 
-function serveGitHub(routes: Record<string, unknown>) {
-	const fixtureFetch: typeof fetch = Object.assign(
-		async (input: string | Request | URL) => {
-			const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-			const route = routes[url];
-			if (route === undefined) return new Response("not found", { status: 404 });
-			return typeof route === "string" ? new Response(route) : Response.json(route);
-		},
-		{
-			preconnect: () => {
-				throw new Error("Unexpected preconnect in the isolated GitHub fixture");
-			},
-		},
-	);
-	return spyOn(globalThis, "fetch").mockImplementation(fixtureFetch);
+async function readGitHub(url: string, routes: Record<string, unknown>, missing: readonly string[] = []) {
+	const requests: string[] = [];
+	const unexpected: string[] = [];
+	const fetchImpl: FetchImpl = async input => {
+		const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+		requests.push(target);
+		if (missing.includes(target)) return new Response("not found", { status: 404 });
+		if (!Object.hasOwn(routes, target)) {
+			unexpected.push(target);
+			throw new Error(`Unexpected GitHub fixture request: ${target}`);
+		}
+		const route = routes[target];
+		return typeof route === "string" ? new Response(route) : Response.json(route);
+	};
+	const result = await readUrl(url, { fetch: fetchImpl, browser: false, remote: [] });
+	if (unexpected.length > 0) throw new Error(`Unexpected GitHub fixture requests: ${unexpected.join(", ")}`);
+	return { result, requests };
 }
 
 const API = "https://api.github.com/repos/owner/repository";
@@ -24,12 +27,8 @@ const repo = { full_name: "owner/repository", default_branch: "main" };
 const refs = [{ ref: "refs/heads/2022/full", object: { sha: "9fa89524cab15930c21a46fa4f6d28f5996c0e92" } }];
 
 describe("GitHub slash-containing references", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
 	it("reads the slash branch root and its README instead of inventing branch 2022", async () => {
-		serveGitHub({
+		const { result, requests } = await readGitHub("https://github.com/owner/repository/tree/2022/full", {
 			[API]: repo,
 			[`${API}/git/matching-refs/heads/2022`]: refs,
 			[`${API}/git/matching-refs/tags/2022`]: [],
@@ -39,72 +38,85 @@ describe("GitHub slash-containing references", () => {
 			],
 			[`${RAW}/2022%2Ffull/README.md`]: "# Full branch README",
 		});
-		const result = await handleGitHub("https://github.com/owner/repository/tree/2022/full", 5);
-		expect(result?.method).toBe("github-tree");
-		expect(result?.content).toContain("**Branch:** 2022/full\n");
-		expect(result?.content).toContain("[dir] Assets");
-		expect(result?.content).toContain("# Full branch README");
+		expect(result.strategy).toBe("github-tree");
+		expect(result.content).toContain("2022/full");
+		expect(result.content).toContain("Assets");
+		expect(result.content).toContain("Full branch README");
+		expect(requests).toContain(`${API}/contents/?ref=2022%2Ffull`);
 	});
 
 	it("separates the directory from an authoritative slash branch", async () => {
-		serveGitHub({
-			[API]: repo,
-			[`${API}/git/matching-refs/heads/2022`]: refs,
-			[`${API}/git/matching-refs/tags/2022`]: [],
-			[`${API}/contents/Assets/Scenes?ref=2022%2Ffull`]: [
-				{ name: "Scene.unity", type: "file", path: "Assets/Scenes/Scene.unity" },
-			],
-		});
-		const result = await handleGitHub("https://github.com/owner/repository/tree/2022/full/Assets/Scenes", 5);
-		expect(result?.content).toContain("# owner/repository/Assets/Scenes");
-		expect(result?.content).toContain("**Branch:** 2022/full\n");
-		expect(result?.content).toContain("Scene.unity");
+		const { result, requests } = await readGitHub(
+			"https://github.com/owner/repository/tree/2022/full/Assets/Scenes",
+			{
+				[API]: repo,
+				[`${API}/git/matching-refs/heads/2022`]: refs,
+				[`${API}/git/matching-refs/tags/2022`]: [],
+				[`${API}/contents/Assets/Scenes?ref=2022%2Ffull`]: [
+					{ name: "Scene.unity", type: "file", path: "Assets/Scenes/Scene.unity" },
+				],
+			},
+		);
+		expect(result.strategy).toBe("github-tree");
+		expect(result.content).toContain("owner/repository/Assets/Scenes");
+		expect(result.content).toContain("2022/full");
+		expect(result.content).toContain("Scene.unity");
+		expect(requests).toContain(`${API}/contents/Assets/Scenes?ref=2022%2Ffull`);
 	});
 
 	it("uses the same authoritative reference for blob reads and percent-encoded slashes", async () => {
-		serveGitHub({
-			[`${API}/git/matching-refs/heads/2022`]: refs,
-			[`${API}/git/matching-refs/tags/2022`]: [],
-			[`${RAW}/2022%2Ffull/Assets/config.json`]: '{"branch":"2022/full"}',
-		});
-		const result = await handleGitHub("https://github.com/owner/repository/blob/2022%2Ffull/Assets/config.json", 5);
-		expect(result?.method).toBe("github-raw");
-		expect(result?.content).toBe('{"branch":"2022/full"}');
+		const { result, requests } = await readGitHub(
+			"https://github.com/owner/repository/blob/2022%2Ffull/Assets/config.json",
+			{
+				[`${API}/git/matching-refs/heads/2022`]: refs,
+				[`${API}/git/matching-refs/tags/2022`]: [],
+				[`${RAW}/2022%2Ffull/Assets/config.json`]: '{"branch":"2022/full"}',
+			},
+		);
+		expect(result.strategy).toBe("github-raw");
+		expect(result.content).toBe('{"branch":"2022/full"}');
+		expect(requests).toContain(`${RAW}/2022%2Ffull/Assets/config.json`);
 	});
 
 	it("does not claim a successful directory when the authoritative contents request fails", async () => {
-		serveGitHub({
-			[API]: repo,
-			[`${API}/git/matching-refs/heads/2022`]: refs,
-			[`${API}/git/matching-refs/tags/2022`]: [],
-		});
-		expect(await handleGitHub("https://github.com/owner/repository/tree/2022/full/missing", 5)).toBeNull();
+		const url = "https://github.com/owner/repository/tree/2022/full/missing";
+		const contents = `${API}/contents/missing?ref=2022%2Ffull`;
+		const { result, requests } = await readGitHub(
+			url,
+			{
+				[API]: repo,
+				[`${API}/git/matching-refs/heads/2022`]: refs,
+				[`${API}/git/matching-refs/tags/2022`]: [],
+			},
+			[contents, url],
+		);
+		expect(result.kind).toBe("failed");
+		expect(requests).toContain(contents);
 	});
 
 	it("reports ambiguous repository refs instead of guessing a branch/path split", async () => {
-		serveGitHub({
+		const { result, requests } = await readGitHub("https://github.com/owner/repository/tree/2022/full", {
 			[`${API}/git/matching-refs/heads/2022`]: [{ ref: "refs/heads/2022" }],
 			[`${API}/git/matching-refs/tags/2022`]: [{ ref: "refs/tags/2022/full" }],
 		});
-		const result = await handleGitHub("https://github.com/owner/repository/tree/2022/full", 5);
-		expect(result?.method).toBe("github-ref-ambiguous");
-		expect(result?.content).toContain("2022/full");
-		expect(result?.content).toContain("explicit ref");
-		expect(result?.content).not.toContain("## Contents");
+		expect(result.strategy).toBe("github-ref-ambiguous");
+		expect(result.content).toContain("refs/heads/2022");
+		expect(result.content).toContain("refs/tags/2022/full");
+		expect(requests).toEqual([`${API}/git/matching-refs/heads/2022`, `${API}/git/matching-refs/tags/2022`]);
 	});
 
 	it("resolves a commit URL's tree without interpreting its file path as a branch", async () => {
 		const sha = "9fa89524cab15930c21a46fa4f6d28f5996c0e92";
-		serveGitHub({
+		const { result, requests } = await readGitHub("https://github.com/owner/repository/tree/9fa8952/Assets", {
 			[API]: repo,
 			[`${API}/git/matching-refs/heads/9fa8952`]: [],
 			[`${API}/git/matching-refs/tags/9fa8952`]: [],
 			[`${API}/commits/9fa8952`]: { sha },
 			[`${API}/contents/Assets?ref=${sha}`]: [{ name: "Scene.unity", type: "file", path: "Assets/Scene.unity" }],
 		});
-		const result = await handleGitHub("https://github.com/owner/repository/tree/9fa8952/Assets", 5);
-		expect(result?.method).toBe("github-tree");
-		expect(result?.content).toContain(`**Branch:** ${sha}\n`);
-		expect(result?.content).toContain("Scene.unity");
+		expect(result.strategy).toBe("github-tree");
+		expect(result.content).toContain(sha);
+		expect(result.content).toContain("Scene.unity");
+		expect(requests).toContain(`${API}/commits/9fa8952`);
 	});
 });

@@ -7,7 +7,7 @@ Runs PowerShell 7 scripts directly via `pwsh`; use only when PowerShell itself i
 - `cwd` sets the working directory; avoid `Set-Location` prefixes.
 - `env: { NAME: "…" }` sets child-process environment variables.
 - Use multiline `script` for PowerShell control flow, pipelines, and `$env:` references.
-- Internal URIs (`skill://`, `agent://`, `artifact://`, `local://`, …) auto-resolve to quoted filesystem paths.
+- Internal URIs (`skill://`, `agent://`, `local://`, …) auto-resolve to quoted filesystem paths.
 - Runs with the current `omp` process privileges; it does not elevate to administrator.
 - Prefer `bash` for POSIX commands, Git/Bun/Cargo/Node CLIs, and simple pipelines unless PowerShell behavior is the subject.
 - Prefer `eval` for JavaScript/Python/Ruby/Julia code with persistent runtime state.
@@ -16,7 +16,7 @@ Runs PowerShell 7 scripts directly via `pwsh`; use only when PowerShell itself i
 <output>
 - Returns merged stdout/stderr output.
 - Exit code shown on non-zero exit.
-- Truncated output → `artifact://<id>`.
+- Truncated output → `local://<id>.log`.
 </output>
 
 <critical>

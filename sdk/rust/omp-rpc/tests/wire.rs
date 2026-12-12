@@ -37,6 +37,27 @@ fn session_event_routes_through_notification() {
 }
 
 #[test]
+fn injected_sources_route_and_round_trip() {
+	let raw = json!({"type": "context_injected", "items": [{"kind": "skill", "label": "reviewer", "count": 2, "preview": "Check cancellation ownership."}]});
+	let RpcNotification::RpcAgentEvent(RpcAgentEvent::ContextInjected(event)) = notification(raw.clone()).unwrap() else {
+		panic!("injected source was not a typed session event")
+	};
+	assert_eq!(event.items[0].label, "reviewer");
+	assert_eq!(event.items[0].count, Some(2));
+	assert_eq!(serde_json::to_value(RpcNotification::RpcAgentEvent(RpcAgentEvent::ContextInjected(event))).unwrap(), raw);
+}
+
+#[test]
+fn html_form_keeps_the_exact_consumer_payload() {
+	let raw = json!({"type": "extension_ui_request", "id": "form-1", "method": "form", "html": "<form><input name=\"target\" value=\"生产\" required></form>"});
+	let RpcNotification::ExtensionUiRequest(ExtensionUiRequest::Form(request)) = notification(raw.clone()).unwrap() else {
+		panic!("HTML form was not routed")
+	};
+	assert_eq!(request.html, raw["html"].as_str().unwrap());
+	assert_eq!(serde_json::to_value(RpcNotification::ExtensionUiRequest(ExtensionUiRequest::Form(request))).unwrap(), raw);
+}
+
+#[test]
 fn extension_ui_request_routes_by_method() {
 	let raw = json!({
 		 "type": "extension_ui_request", "id": "ui_1", "method": "select",

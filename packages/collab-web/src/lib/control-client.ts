@@ -1,5 +1,5 @@
 /**
- * Guest-side replica for a core-mode control room.
+ * Guest-side replica for a desktop session-management control room.
  *
  * Mirrors {@link GuestClient} (in `./client`) — same socket lifecycle, hello
  * handshake, welcome timeout, reconnect semantics and
@@ -66,9 +66,6 @@ export class ControlClient {
 		this.#socket = new CollabSocket({ wsUrl: parsed.wsUrl, role: "guest", key: importRoomKey(parsed.key) });
 		this.#socket.onOpen = () => this.#handleOpen();
 		this.#socket.onFrame = frame => this.#applyFrameSafe(frame as ControlHostFrame);
-		this.#socket.onControl = msg => {
-			if (msg.t === "room-closed") this.#end("room closed");
-		};
 		this.#socket.onClose = (reason, willReconnect) => this.#handleClose(reason, willReconnect);
 		this.#snapshot = this.#buildSnapshot();
 	}
@@ -89,8 +86,7 @@ export class ControlClient {
 	}
 
 	close(): void {
-		this.#clearWelcomeTimer();
-		this.#socket.close();
+		this.#end("closed");
 	}
 
 	subscribe(listener: () => void): () => void {
@@ -123,6 +119,8 @@ export class ControlClient {
 
 	#handleOpen(): void {
 		this.#socket.send({ t: "ctrl-hello", proto: COLLAB_PROTO, name: this.#name, writeToken: this.#writeToken });
+		this.#clearWelcomeTimer();
+		this.#welcomeTimer = setTimeout(() => this.#end("timed out waiting for the host's welcome"), WELCOME_TIMEOUT_MS);
 		this.#phase = this.#everConnected ? "reconnecting" : "waiting";
 		this.#everConnected = true;
 		this.#commit();
@@ -186,6 +184,7 @@ export class ControlClient {
 				return;
 			case "ctrl-error":
 				this.onError?.(frame.message);
+				if (!this.#welcomed) this.#end(frame.message);
 				return;
 			case "ctrl-bye":
 				this.#end(frame.reason);

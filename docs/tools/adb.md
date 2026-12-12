@@ -4,7 +4,8 @@
 
 ## Source
 
-- Entry, schema, approval policy, execution, result details, and renderer: `packages/coding-agent/src/tools/adb.ts`
+- Entry, schema, approval policy and execution: `packages/coding-agent/src/tools/adb.ts`
+- Result presenter: `packages/coding-agent/src/ui/tools/adb.tsx`
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/adb.md`
 - Registration: `packages/coding-agent/src/tools/index.ts`
 - Direct ADB process execution and executable discovery: `packages/coding-agent/src/adb/adb-executor.ts`
@@ -15,7 +16,7 @@
 
 `adb` has no enable setting. `AdbTool.createIf()` registers it only when the `adb` executable can be resolved. Resolution uses `PATH`, `ANDROID_SDK_ROOT`, or `ANDROID_HOME`; after changing that environment, refresh the session's tool inventory or start a new session so availability is evaluated again.
 
-The tool has `discoverable` load mode and exclusive concurrency. Under the normal discoverable-tool policy it is mounted through the existing xdev path; explicitly selecting `toolNames: ["adb"]` keeps it as a top-level tool. There is no ADB-specific refresh mechanism.
+The tool has `discoverable` load mode. With `tools.commands` and `bash` enabled it runs as a mounted `adb` command; `adb --help` shows the schema-derived operation forms. Explicit tool selection can keep it top-level. There is no ADB-specific refresh mechanism.
 
 Requirements depend on the operation:
 
@@ -108,7 +109,7 @@ Malformed input and unknown or missing operations classify as exec rather than f
 
 ## Outputs and artifacts
 
-Most successful operations return text. Text execution streams recent output to the renderer and uses the shared output limits. When output exceeds the inline spill threshold, the complete text is retained as a session artifact and the result points to `artifact://<id>`; previews retain the bounded tail. A successful command with no stdout returns `(no output)`.
+Most successful operations return text. Text execution streams recent output to the renderer and uses the shared output limits. When output exceeds the inline spill threshold, the complete text is retained at `local://<id>.log`; previews retain the bounded tail. A successful command with no stdout returns `(no output)`.
 
 `pull` transfers into a same-volume staging path and publishes only after the transfer succeeds. An existing file remains unchanged on failed or cancelled transfer. Existing-directory pulls preserve basename and recursive-merge behavior, including unrelated destination entries. Publication errors retain their operation and path context.
 

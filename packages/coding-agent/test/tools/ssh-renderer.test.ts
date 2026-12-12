@@ -1,14 +1,14 @@
+import * as os from "node:os";
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { SSHHost } from "@oh-my-pi/pi-coding-agent/capability/ssh";
-import { getThemeByName, highlightCode } from "@oh-my-pi/pi-tui/theme";
-import { streamTailUpdates, TailBuffer } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { SSHHost } from "@oh-my-pi/pi-coding-agent/ssh/host-registry";
+import { streamTailUpdates, TailBuffer } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import * as connectionManager from "@oh-my-pi/pi-coding-agent/ssh/connection-manager";
 import * as sshExecutor from "@oh-my-pi/pi-coding-agent/ssh/ssh-executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { type SSHToolDetails, SshTool, sshToolRenderer } from "@oh-my-pi/pi-coding-agent/tools/ssh";
+import { type SSHToolDetails, SshTool } from "@oh-my-pi/pi-coding-agent/tools/ssh";
 import { formatSshHostEntry } from "@oh-my-pi/pi-coding-agent/tools/ssh-hosts";
-import { writeToolRenderer } from "@oh-my-pi/pi-tui/tools/write";
+import { toolCall, toolCallText } from "../helpers/tool-text";
 
 const host: SSHHost = {
 	name: "remote",
@@ -18,15 +18,13 @@ const host: SSHHost = {
 
 function createTool(): SshTool {
 	const session = {
-		settings: { get: () => undefined },
+		cwd: os.tmpdir(),
+		hasUI: false,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated(),
 	} as unknown as ToolSession;
 	return new SshTool(session, [host.name], new Map([[host.name, host]]), "Test SSH tool");
-}
-
-async function darkTheme() {
-	const uiTheme = await getThemeByName("dark");
-	if (!uiTheme) throw new Error("Expected dark theme");
-	return uiTheme;
 }
 
 describe("SSH command highlighting", () => {
@@ -124,95 +122,23 @@ describe("SSH command highlighting", () => {
 		expect(result.details?.commandLanguage).toBe("bash");
 	});
 
-	it("renders detected Bash and PowerShell commands with the shared syntax highlighter", async () => {
-		const uiTheme = await darkTheme();
-		const cases = [
-			{ commandLanguage: "bash" as const, command: 'if true; then echo "ok"; fi' },
-			{ commandLanguage: "powershell" as const, command: "$items = Get-Process | Where-Object { $_.CPU -gt 1 }" },
-		];
-
-		for (const { commandLanguage, command } of cases) {
-			const expected = highlightCode(command, commandLanguage, uiTheme)[0];
-			for (const isPartial of [true, false]) {
-				const component = sshToolRenderer.renderResult(
-					{
-						content: [{ type: "text", text: isPartial ? "running" : "complete" }],
-						details: { commandLanguage },
-					},
-					{ expanded: true, isPartial },
-					uiTheme,
-					{ host: "remote", command },
-				);
-				const commandLine = component.render(200).find(line => Bun.stripANSI(line).includes(command));
-				expect(commandLine).toBeDefined();
-				expect(commandLine).toContain(expected);
-			}
-		}
-	});
-
-	it("highlights partially streamed command arguments from the cached host shell", async () => {
-		vi.spyOn(connectionManager, "getCachedHostInfoSync").mockReturnValue({
-			version: 5,
-			os: "windows",
-			shell: "powershell",
-			compatEnabled: false,
-		});
-		const uiTheme = await darkTheme();
-		const tool = createTool();
-		const command = "$items = Get-Process | Where-Object {";
-		const partialJson = `{"host":"remote","command":"${command}`;
-		const args = { __partialJson: partialJson };
-		const expected = highlightCode(command, "powershell", uiTheme)[0];
-
-		expect(tool.renderCall).toBeDefined();
-		const direct = tool.renderCall!(args as never, { expanded: true, isPartial: true }, uiTheme) as {
-			render(width: number): readonly string[];
-		};
-		const directLine = direct.render(200).find(line => Bun.stripANSI(line).includes(command));
-		expect(directLine).toContain(expected);
-
-		const mounted = writeToolRenderer.renderCall(
-			{ path: "xd://ssh", content: partialJson },
-			{
+	it.each(["bash", "powershell"] as const)(
+		"keeps a %s command and its output in a width-bounded node",
+		commandLanguage => {
+			const command =
+				commandLanguage === "powershell" ? "$items = Get-Process | Where-Object {" : "if true; then echo first; fi";
+			const call = toolCall({
+				name: "ssh",
+				args: { host: "remote", command },
+				result: { content: [{ type: "text", text: "complete" }], details: { commandLanguage } },
 				expanded: true,
-				isPartial: true,
-				renderContext: { resolveXdevMounted: () => tool as unknown as AgentTool },
-			},
-			uiTheme,
-		);
-		const mountedText = Bun.stripANSI(mounted?.render(200).join("\n") ?? "");
-		expect(mountedText).toContain("SSH");
-		expect(mountedText).not.toContain("queued");
-		const mountedLine = mounted?.render(200).find(line => Bun.stripANSI(line).includes(command));
-		expect(mountedLine).toContain(expected);
-	});
-
-	it("highlights the first streamed command before any host shell is cached", async () => {
-		vi.spyOn(connectionManager, "getCachedHostInfoSync").mockReturnValue(undefined);
-		const uiTheme = await darkTheme();
-		const tool = createTool();
-		const cases = [
-			{ language: "bash" as const, command: "if true; then echo first; fi" },
-			{ language: "powershell" as const, command: "$items = Get-Process | Where-Object {" },
-		];
-
-		for (const { language, command } of cases) {
-			const partialJson = `{"host":"remote","command":"${command}`;
-			const expected = highlightCode(command, language, uiTheme)[0];
-			const mounted = writeToolRenderer.renderCall(
-				{ path: "xd://ssh", content: partialJson },
-				{
-					expanded: true,
-					isPartial: true,
-					renderContext: { resolveXdevMounted: () => tool as unknown as AgentTool },
-				},
-				uiTheme,
-			);
-			const commandLine = mounted?.render(200).find(line => Bun.stripANSI(line).includes(command));
-			expect(commandLine).toContain(expected);
-		}
-	});
-
+			});
+			const text = toolCallText(call, 120);
+			expect(text).toContain(command);
+			expect(text).toContain("complete");
+			expect(text.split("\n").every(line => Bun.stringWidth(line) <= 120)).toBe(true);
+		},
+	);
 	it("allows streaming tail updates to retain caller-supplied details", () => {
 		const updates: SSHToolDetails[] = [];
 		const tail = new TailBuffer(1024);

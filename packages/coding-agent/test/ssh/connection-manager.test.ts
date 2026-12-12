@@ -843,3 +843,16 @@ describe("SSH WSL host detection", () => {
 		}
 	});
 });
+
+describe("configured SSH multiplexing", () => {
+	it("passes no Control* options when the target opts out of multiplexing (#17532)", async () => {
+		const args = await connectionManager.buildRemoteCommand(
+			{ name: "host", host: "192.168.3.146", multiplexing: false },
+			"ls -la",
+			{ platform: "linux" },
+		);
+		expect(args.some(arg => arg.startsWith("Control"))).toBe(false);
+		expect(args).toContain("BatchMode=yes");
+		expect(args.slice(-2)).toEqual(["192.168.3.146", "ls -la"]);
+	});
+});

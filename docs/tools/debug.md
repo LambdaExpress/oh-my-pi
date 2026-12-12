@@ -3,34 +3,37 @@
 > Drive one DAP debug session; adjacent debug UI code reuses the same subsystem for logs, raw SSE capture, reports, profiling, and system diagnostics.
 
 ## Source
+
 - Entry: `packages/coding-agent/src/tools/debug.ts`
 - Model-facing prompt: `packages/coding-agent/src/prompts/tools/debug.md`
 - Key collaborators:
-  - `packages/coding-agent/src/dap/session.ts` — session lifecycle, breakpoint/state cache
-  - `packages/coding-agent/src/dap/client.ts` — adapter process/socket transport, DAP message loop
-  - `packages/coding-agent/src/dap/config.ts` — adapter resolution and auto-selection
-  - `packages/coding-agent/src/dap/defaults.json` — built-in adapter definitions
-  - `packages/coding-agent/src/dap/types.ts` — request/response/capability shapes
-  - `packages/coding-agent/src/tools/tool-timeouts.ts` — per-tool timeout clamp
-  - `packages/coding-agent/src/debug/index.ts` — interactive debug selector menu
-  - `packages/tui/src/apps/debug/log-viewer.ts` — recent-log TUI viewer
-  - `packages/tui/src/apps/debug/raw-sse.ts` — raw SSE TUI viewer
-  - `packages/tui/src/apps/debug/raw-sse-buffer.ts` — bounded SSE capture buffer
-  - `packages/coding-agent/src/debug/remote-debugger.ts` — one-shot JavaScriptCore remote inspector socket
-  - `packages/coding-agent/src/debug/profiler.ts` — CPU/heap profiling helpers
-  - `packages/coding-agent/src/debug/report-bundle.ts` — `.tar.gz` report bundling, log source, cache cleanup
-  - `packages/coding-agent/src/debug/system-info.ts` — system snapshot collection and env redaction
-  - `packages/tui/src/apps/debug/terminal-info.ts` — terminal state collection/formatting
-  - `packages/tui/src/apps/debug/protocol-probe.ts` — terminal protocol probe panel and sample image
+   - `packages/coding-agent/src/dap/session.ts` — session lifecycle, breakpoint/state cache
+   - `packages/coding-agent/src/dap/client.ts` — adapter process/socket transport, DAP message loop
+   - `packages/coding-agent/src/dap/config.ts` — adapter resolution and auto-selection
+   - `packages/coding-agent/src/dap/defaults.json` — built-in adapter definitions
+   - `packages/coding-agent/src/dap/types.ts` — request/response/capability shapes
+   - `packages/coding-agent/src/tools/tool-timeouts.ts` — per-tool timeout clamp
+   - `packages/coding-agent/src/debug/index.tsx` — reactive `DebugSelector` / `DebugTools` routes
+   - `packages/coding-agent/src/ui/apps/log-viewer/log-viewer.tsx` — recent-log TUI viewer
+   - `packages/coding-agent/src/ui/apps/raw-sse/raw-sse.tsx` — raw SSE TUI viewer
+   - `packages/coding-agent/src/debug/raw-sse-buffer.ts` — bounded SSE capture buffer
+   - `packages/coding-agent/src/debug/remote-debugger.ts` — one-shot JavaScriptCore remote inspector socket
+   - `packages/coding-agent/src/debug/profiler.ts` — CPU/heap profiling helpers
+   - `packages/coding-agent/src/debug/report-bundle.ts` — `.tar.gz` report bundling, log source, cache cleanup
+   - `packages/coding-agent/src/debug/system-info.ts` — system snapshot collection and env redaction
+   - `packages/coding-agent/src/modes/view-model/apps/debug/terminal-info.ts` — terminal state collection/formatting
+   - `packages/coding-agent/src/ui/apps/protocol-probe/protocol-probe.tsx` — terminal protocol probe panel and sample image
 
 ## Inputs
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `action` | `"launch" \| "attach" \| "set_breakpoint" \| "remove_breakpoint" \| "set_instruction_breakpoint" \| "remove_instruction_breakpoint" \| "data_breakpoint_info" \| "set_data_breakpoint" \| "remove_data_breakpoint" \| "continue" \| "wait_for_stop" \| "step_over" \| "step_in" \| "step_out" \| "pause" \| "evaluate" \| "stack_trace" \| "threads" \| "scopes" \| "variables" \| "disassemble" \| "read_memory" \| "write_memory" \| "modules" \| "loaded_sources" \| "custom_request" \| "output" \| "terminate" \| "sessions"` | Yes | Dispatch key for the tool switch in `packages/coding-agent/src/tools/debug.ts`. |
+| `action` | `"adapters" \| "launch" \| "attach" \| "set_breakpoint" \| "remove_breakpoint" \| "set_instruction_breakpoint" \| "remove_instruction_breakpoint" \| "data_breakpoint_info" \| "set_data_breakpoint" \| "remove_data_breakpoint" \| "continue" \| "wait_for_stop" \| "step_over" \| "step_in" \| "step_out" \| "pause" \| "evaluate" \| "stack_trace" \| "threads" \| "scopes" \| "variables" \| "disassemble" \| "read_memory" \| "write_memory" \| "modules" \| "loaded_sources" \| "custom_request" \| "output" \| "terminate" \| "sessions"` | Yes | Dispatch key for the tool switch in `packages/coding-agent/src/tools/debug.ts`. |
 | `wait_for_stop` | `boolean` | No | `continue` only. Defaults to `true`; `false` returns after the DAP control request with an execution id. |
 | `execution_id` | `string` | No | Execution record returned by non-blocking `continue`. Required for the `wait_for_stop` action. |
 | `trigger_job_id` | `string` | No | Optional same-owner, same-scope async Bash job raced by `wait_for_stop`. |
+| `wait_for` | `string` | No | `output` only: a non-empty regex to await in the current execution output. |
+| `all_output` | `boolean` | No | `output` only: include full buffered history rather than only the current execution. |
 | `program` | `string` | No | Launch target path. Required for `launch`. Resolved relative to `cwd` if provided, otherwise session cwd. |
 | `args` | `string[]` | No | Program argv for `launch`. |
 | `adapter` | `string` | No | Explicit adapter name. Otherwise `selectLaunchAdapter()` / `selectAttachAdapter()` auto-pick from `packages/coding-agent/src/dap/config.ts`. |
@@ -68,6 +71,7 @@
 | `timeout` | `number` | No | Per-request seconds, default `30`; `clampTimeout("debug", ...)` applies the positive `tools.maxTimeout` cap first, then the tool's `5..300` range (so the 5-second floor still wins over a lower global cap). |
 
 ### Action-specific requirements
+
 - `launch`: `program`
 - `attach`: `pid` or `port`, unless an explicit adapter supplies its attach arguments
 - `set_breakpoint` / `remove_breakpoint`: `function`, or `file` + `line`
@@ -85,10 +89,13 @@
 - `custom_request`: `command`
 
 ### Interactive selector values
+
 `packages/coding-agent/src/debug/index.ts` also exposes a fixed UI-only selector with values `open-artifacts`, `performance`, `work`, `dump`, `memory`, `logs`, `system`, `terminal`, `protocols`, `raw-sse`, `remote-debugger`, `transcript`, `clear-cache`. These are not model-callable through `debugSchema`; they are local TUI menu routes.
 
 ## Outputs
+
 The agent tool returns a standard `toolResult()` payload from `packages/coding-agent/src/tools/debug.ts`:
+
 - `content`: one text block. Every action renders human-readable text; there is no structured JSON block in `content`.
 - `details.action`: echoed action.
 - `details.success`: always initialized `true`; failures surface by throwing before a result is returned.
@@ -113,15 +120,17 @@ The agent tool returns a standard `toolResult()` payload from `packages/coding-a
   - `sessions`: `sessions`
 
 Streaming/UI behavior:
+
 - The discoverable tool's renderer merges call and result (`mergeCallAndResult: true`), renders inline, and enables animated partial-result presentation while arguments/results are still being assembled.
 - `debug.ts` itself does not emit progress updates through `_onUpdate`; execution result delivery is single-shot.
 - Approval is action-sensitive: read-only actions (`output`, `threads`, `stack_trace`, `scopes`, `variables`, `disassemble`, `read_memory`, `loaded_sources`, `modules`, `sessions`) request read approval; all other actions request exec approval.
 - The interactive selector is UI-driven instead of model-driven. It swaps TUI components, appends status lines to the chat pane, opens files in external viewers, writes archives/temp files, or starts the process-wide JavaScriptCore inspector socket.
 
 Side-channel artifacts outside the model tool result:
+
 - `createReportBundle()` writes `omp-report-<timestamp>.tar.gz` under the reports dir and returns the filesystem path to the UI handler.
 - `#handleWorkReport()` writes `/tmp/work-profile-<Date.now()>.svg` before opening it.
-- `RawSseViewerComponent` and `DebugLogViewerComponent` can copy captured text to the clipboard.
+- `RawSseViewer` and `LogViewer` can copy captured text to the clipboard.
 
 ## Flow
 
@@ -144,73 +153,76 @@ Side-channel artifacts outside the model tool result:
 14. `stack_trace`, `scopes`, `variables`, and `evaluate` default to the current stopped child/thread/frame when the caller omits ids and cached state is available.
 15. `output` reads the in-memory output ring from the active `DapSession`. `terminate` walks from the root through every child, sends best-effort `terminate`/`disconnect`, and disposes the complete tree even when an adapter times out.
 16. `sessions` reads the manager’s current map and formats root and child summaries. Only one root tree can exist; recursive adapter-requested children are tracked with `parentSessionId` / `childSessionIds`.
-17. The interactive selector in `packages/coding-agent/src/debug/index.ts` builds a `SelectList` of fixed values and dispatches each to a handler:
-   - `performance`: `startCpuProfile()`, wait for Enter/Escape, stop profiling, read a 30-second work profile with `getWorkProfile(30)`, then bundle via `createReportBundle()`
-   - `work`: read `getWorkProfile(30)`, write a temp SVG, open it externally
-   - `dump`: create a report bundle immediately
-   - `memory`: force GC, collect numeric process and heap statistics with `collectMemoryStats()`, then bundle
-   - `logs`: build a `DebugLogSource` and mount `DebugLogViewerComponent`
-   - `raw-sse`: resolve a `RawSseDebugBuffer` from the session and mount `RawSseViewerComponent`
-   - `remote-debugger`: reuse or start a loopback JavaScriptCore `RemoteInspectorServer` socket and display its host/port; the Bun API is process-wide and has no stop operation
-   - `system`: call `collectSystemInfo()` and render `formatSystemInfo()` into the chat pane
-   - `terminal`: `collectTerminalState()` + `formatTerminalState()` rendered into the chat pane
-   - `protocols`: fires a test desktop notification (unless suppressed), then mounts `ProtocolProbeComponent` with a sample image
-   - `open-artifacts`: open the current session artifact directory if it exists
-   - `transcript`: delegates to `ctx.handleDebugTranscriptCommand()`
-   - `clear-cache`: show confirmation, then remove artifact directories older than 30 days with `clearArtifactCache()`
+17. The interactive selector in `packages/coding-agent/src/debug/index.tsx` renders the reactive `DebugSelector` with `SelectCard` / `SelectSheet` and dispatches each to a handler:
+
+- `performance`: `startCpuProfile()`, wait for Enter/Escape, stop profiling, read a 30-second work profile with `getWorkProfile(30)`, then bundle via `createReportBundle()`
+- `work`: read `getWorkProfile(30)`, write a temp SVG, open it externally
+- `dump`: create a report bundle immediately
+- `request`: every live agent's latest provider request (main, subagents at any depth, advisors) with its phase, timing, retries and response headers, refreshed each second; a worker-homed subagent's request is mirrored to main whether or not it is focused
+- `memory`: force GC, collect numeric process and heap statistics with `collectMemoryStats()`, then bundle
+- `logs`: build a `DebugLogSource` and mount `LogViewer`
+- `raw-sse`: mount `RawSseViewer` on the viewed session's capture (a focused worker-homed subagent's capture is mirrored while the viewer is open)
+- `remote-debugger`: reuse or start a loopback JavaScriptCore `RemoteInspectorServer` socket and display its host/port; the Bun API is process-wide and has no stop operation
+- `system`: call `collectSystemInfo()` and render `formatSystemInfo()` into the chat pane
+- `terminal`: `collectTerminalState()` + `formatTerminalState()` rendered into the chat pane
+- `protocols`: fires a test desktop notification (unless suppressed), then mounts `ProtocolProbe` with a sample image
+- `open-artifacts`: open the current session artifact directory if it exists
+- `transcript`: delegates to `ctx.handleDebugTranscriptCommand()`
+- `clear-cache`: The confirmation shows the count and size of the saved tool outputs in the folders of sessions in the sessions folder, and the oldest last use among those sessions. If confirmed, `clearArtifactCache()` removes only saved tool outputs from sessions unused for 30 days and keeps transcripts and other session files. Neither reads `%TEMP%/omp-local`, so on Windows the saved tool outputs that a session with a long path keeps there stay.
 
 ### Request-triggered breakpoint flow
 1. Launch or attach, then set the breakpoint.
 2. Call `continue` with `wait_for_stop:false` and retain its execution id.
-3. Start the reproducing request with `bash(async:true, pty:false)` and retain its job id. A foreground request can deadlock while the debuggee is paused.
+3. Start the reproducing request with Bash `command: "<request> &"`, `pty:false`, and a deadline that covers breakpoint inspection; retain its job id. A foreground request can deadlock while the debuggee is paused.
 4. Call `wait_for_stop` with both ids. A stop winner includes the bounded snapshot; a trigger winner usually means the path missed the breakpoint or the request failed.
-5. After inspecting or fixing the stop, resume with another non-blocking `continue`, then collect the still-running trigger with `hub wait`.
-6. Reproduce the fixed path by replaying the prior Bash call with identical `command`, `cwd`, `env`, `timeout`, `pty`, and `async` values.
+5. After inspecting or fixing the stop, resume with another non-blocking `continue`, then collect the still-running trigger with `wait`.
+6. Reproduce the fixed path by replaying the same background request, working directory and environment encoded in `command`, with the same `timeout` and `pty` values.
 
 ## Modes / Variants
+
 - **Availability gate**
-  - Tool hidden when `debug.enabled` is false; the setting defaults to `true`. The tool uses discoverable loading and exclusive concurrency.
+   - Tool hidden when `debug.enabled` is false; the setting defaults to `true`. The tool uses discoverable loading and waits for every earlier call of its batch before running.
 - **Adapter selection**
-  - Built-in adapter ids are `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `js-debug-adapter`, `netcoredbg`, `kotlin-debug-adapter`, `rdbg`, `php-debug-adapter`, `bash-debug-adapter`, `dart-debug-adapter`, `flutter-debug-adapter`, and `elixir-ls-debugger`.
-  - `launch`: explicit `adapter` wins. Otherwise extension-matching adapters are tried first; if configured matches exist but none resolve, the tool reports their installation/configuration failure rather than silently choosing an unrelated debugger. Root markers are checked up the target's ancestry. Package directories prefer matching directory-capable adapters; remaining candidates rank by extension match, root match, then native-debugger preference (`gdb`, `lldb-dap`).
-  - Delve uses `mode: "debug"` for directories and `.go` sources, and `mode: "exec"` for existing compiled binaries, overriding its static launch default.
-  - `attach`: explicit `adapter` wins; otherwise remote `port` prefers `debugpy`, then native debuggers, then first available adapter.
+   - Built-in adapter ids are `gdb`, `lldb-dap`, `codelldb`, `debugpy`, `dlv`, `js-debug-adapter`, `netcoredbg`, `kotlin-debug-adapter`, `rdbg`, `php-debug-adapter`, `bash-debug-adapter`, `dart-debug-adapter`, `flutter-debug-adapter`, and `elixir-ls-debugger`.
+   - `launch`: explicit `adapter` wins. Otherwise extension-matching adapters are tried first; if configured matches exist but none resolve, the tool reports their installation/configuration failure rather than silently choosing an unrelated debugger. Root markers are checked up the target's ancestry. Package directories prefer matching directory-capable adapters; remaining candidates rank by extension match, root match, then native-debugger preference (`gdb`, `lldb-dap`).
+   - Delve uses `mode: "debug"` for directories and `.go` sources, and `mode: "exec"` for existing compiled binaries, overriding its static launch default.
+   - `attach`: explicit `adapter` wins. A `pid` selects the runtime adapter by the live process's executable image (not its display name). A `port` serving a V8 inspector prefers `js-debug-adapter`; other ports prefer `debugpy`. If none match, native debuggers then the first available adapter are tried.
 - **Custom adapter config**
-  - Debug adapters can be added or overridden with `dap.json`, `.dap.json`, `dap.yaml`, `.dap.yaml`, `dap.yml`, or `.dap.yml`.
-  - Search order: selected cwd, its project config dirs (`.omp/`, `.claude/`, `.codex/`, `.gemini/`), enabled user config dirs (`~/.omp/agent/`, Claude's active config directory, `~/.codex/`, `~/.gemini/`), plugin roots, then home-root fallback. `CLAUDE_CONFIG_DIR` overrides Claude's user directory. Files are merged from lowest to highest priority.
-  - Config shape may be either `{ "adapters": { ... } }` or a top-level adapter map.
-  - Adapter fields:
-    - `command`: executable name or path. Required.
-    - `args`: adapter argv.
-    - `languages`: display/filter metadata.
-    - `fileTypes`: lowercase file extensions used for launch auto-selection.
-    - `rootMarkers`: files/directories used to rank adapters for a project.
-    - `launchDefaults`: default DAP launch arguments merged before the selected program/cwd/args.
-    - `attachDefaults`: default DAP attach arguments. An explicit adapter may attach without a PID or port; its adapter validates these arguments. `skipAttachRequest: true` performs initialization/configuration without sending DAP `attach`.
-    - `connectMode`: `"stdio"` (default), `"socket"` (Delve-style platform-dependent socket/callback), or `"tcp"` (spawn a local DAP server with `${port}` substituted into `args`).
-    - `acceptsDirectoryProgram`: set `true` for adapters such as `dlv` that can launch a package/project directory.
+   - Debug adapters can be added or overridden with `dap.json`, `.dap.json`, `dap.yaml`, `.dap.yaml`, `dap.yml`, or `.dap.yml`.
+   - Search order: selected cwd, its project config dir (`.omp/`), the user config dir (`~/.omp/agent/`), plugin roots, then home-root fallback. Files are merged from lowest to highest priority.
+   - Config shape may be either `{ "adapters": { ... } }` or a top-level adapter map.
+   - Adapter fields:
+      - `command`: executable name or path. Required.
+      - `args`: adapter argv.
+      - `languages`: display/filter metadata.
+      - `fileTypes`: lowercase file extensions used for launch auto-selection.
+      - `rootMarkers`: files/directories used to rank adapters for a project.
+      - `launchDefaults`: default DAP launch arguments merged before the selected program/cwd/args.
+      - `attachDefaults`: default DAP attach arguments. An explicit adapter may attach without a PID or port; its adapter validates these arguments. `skipAttachRequest: true` performs initialization/configuration without sending DAP `attach`.
+      - `connectMode`: `"stdio"` (default), `"socket"` (Delve-style platform-dependent socket/callback), or `"tcp"` (spawn a local DAP server with `${port}` substituted into `args`).
+      - `acceptsDirectoryProgram`: set `true` for adapters such as `dlv` that can launch a package/project directory.
 
 Example `.omp/dap.json`:
 
 ```json
 {
-  "adapters": {
-    "custom-jvm": {
-      "command": "kotlin-debug-adapter",
-      "args": ["--stdio"],
-      "languages": ["java", "kotlin"],
-      "fileTypes": [".java", ".kt", ".kts"],
-      "rootMarkers": ["pom.xml", "build.gradle", "build.gradle.kts"],
-      "launchDefaults": {
-        "request": "launch",
-        "projectRoot": "."
-      },
-      "attachDefaults": {
-        "request": "attach",
-        "host": "127.0.0.1"
-      }
-    }
-  }
+	"adapters": {
+		"custom-jvm": {
+			"command": "kotlin-debug-adapter",
+			"args": ["--stdio"],
+			"languages": ["java", "kotlin"],
+			"fileTypes": [".java", ".kt", ".kts"],
+			"rootMarkers": ["pom.xml", "build.gradle", "build.gradle.kts"],
+			"launchDefaults": {
+				"request": "launch",
+				"projectRoot": "."
+			},
+			"attachDefaults": {
+				"request": "attach",
+				"host": "127.0.0.1"
+			}
+		}
+	}
 }
 ```
 
@@ -218,28 +230,24 @@ GDB example for an OpenOCD remote target:
 
 ```json
 {
-  "adapters": {
-    "pico-openocd": {
-      "command": "gdb",
-      "args": [
-        "-q",
-        "-ex",
-        "file zig-out/firmware/gc9a01-test.elf",
-        "-i",
-        "dap"
-      ],
-      "attachDefaults": {
-        "target": ":3334"
-      }
-    }
-  }
+	"adapters": {
+		"pico-openocd": {
+			"command": "gdb",
+			"args": ["-q", "-ex", "file zig-out/firmware/gc9a01-test.elf", "-i", "dap"],
+			"attachDefaults": {
+				"target": ":3334"
+			}
+		}
+	}
 }
 ```
+
 - **Transport**
-  - `stdio`: direct adapter `stdin`/`stdout` framing.
-  - `socket`: Unix domain socket on Linux; adapter callback to a local TCP listener on macOS/other.
-  - `tcp`: reserve a loopback port, substitute it for `${port}` in adapter args, wait for the adapter to listen, then connect. This is used by the resolved JavaScript/TypeScript adapter and is required for recursive `startDebugging` child sessions.
+   - `stdio`: direct adapter `stdin`/`stdout` framing.
+   - `socket`: Unix domain socket on Linux; adapter callback to a local TCP listener on macOS/other.
+   - `tcp`: reserve a loopback port, substitute it for `${port}` in adapter args, wait for the adapter to listen, then connect. This is used by the resolved JavaScript/TypeScript adapter and is required for recursive `startDebugging` child sessions.
 - **DAP agent-tool actions**
+  - `adapters` — list configured adapter availability and resolved commands for the current or supplied cwd before launch/attach.
   - `launch` — spawn adapter, initialize session, maybe stop on entry; returns formatted session snapshot and `details.adapter`.
   - `attach` — connect to a live process or remote port; same output shape as `launch`.
   - `set_breakpoint` — source or function breakpoint add/update; returns the current breakpoint list for that target.
@@ -262,51 +270,54 @@ GDB example for an OpenOCD remote target:
   - `loaded_sources` — require `supportsLoadedSourcesRequest`; returns loaded source descriptors.
   - `custom_request` — sends any DAP request name with arbitrary arguments.
   - `output` — dumps cached DAP output events plus stdout drained from `runInTerminal` debuggees.
+  - `output(wait_for: "regex")` waits on current-execution output and reports `outputMatched`; `all_output: true` includes the full bounded history. Results retain `snapshot`, `outputSegments` and real timeout state.
   - `terminate` — disconnects and disposes the active session; returns `No debug session to terminate.` when none exists.
   - `sessions` — lists all cached session summaries.
 - **Interactive selector routes (UI-only)**
-  - `logs` — loads today’s log tail and optional older daily log files into `DebugLogViewerComponent`; supports copy, range selection, pid filtering, load-older.
-  - `raw-sse` — live view over the session’s `RawSseDebugBuffer`; supports tail-follow, scrolling, copy-all.
-  - `remote-debugger` — starts or reuses the process-wide JavaScriptCore WebKit inspector on `127.0.0.1` and an automatically reserved port; it is experimental, cannot be stopped/rebound, and requires a compatible Safari/WebKit inspector client.
-  - `performance` — CPU profile + 30-second work profile + report bundle.
-  - `memory` — numeric memory statistics (`memory.json`) + report bundle.
-  - `dump` — report bundle without profiler artifacts.
-  - `work` — standalone work-profile flamegraph export/open.
-  - `system` — formatted OS/arch/CPU/memory/version/cwd/shell/terminal dump.
-  - `terminal` — formatted terminal subprotocol/geometry/scrollback state dump.
-  - `protocols` — terminal protocol test: desktop-notification side effect plus a probe panel sampling special protocols.
-  - `open-artifacts` / `transcript` / `clear-cache` — artifact directory open, transcript export, artifact-cache pruning.
+   - `logs` — loads today’s log tail and optional older daily log files into reactive `LogViewer`; supports copy, range selection, pid filtering, load-older.
+   - `raw-sse` — live view over the session’s `RawSseDebugBuffer`; supports tail-follow, scrolling, copy-all.
+   - `remote-debugger` — starts or reuses the process-wide JavaScriptCore WebKit inspector on `127.0.0.1` and an automatically reserved port; it is experimental, cannot be stopped/rebound, and requires a compatible Safari/WebKit inspector client.
+   - `performance` — CPU profile + 30-second work profile + report bundle.
+   - `memory` — numeric memory statistics (`memory.json`) + report bundle.
+   - `dump` — report bundle without profiler artifacts.
+   - `work` — standalone work-profile flamegraph export/open.
+   - `system` — formatted OS/arch/CPU/memory/version/cwd/shell/terminal dump.
+   - `terminal` — formatted terminal subprotocol/geometry/scrollback state dump.
+   - `protocols` — terminal protocol test: desktop-notification side effect plus a probe panel sampling special protocols.
+   - `open-artifacts` / `transcript` / `clear-cache` — artifact directory open, transcript export, removal of saved tool outputs from sessions unused for 30 days.
 
 ## Side Effects
+
 - Filesystem
-  - Resolves program/file/cwd paths against the session cwd.
-  - Report creation writes `.tar.gz` bundles and reads the current session JSONL, its recursive artifact subtree (including nested subagent transcripts/artifacts), and same-day logs. Unrelated sibling sessions are not included.
-  - Memory reports include only numeric process/heap counters, not heap snapshots or runtime-derived type names. Session data, artifacts, logs, settings, raw SSE diagnostics, and environment values may still contain private data; review the archive before sharing. Environment redaction matches variable names, not arbitrary secrets in values.
-  - Older memory reports containing `heap.heapsnapshot` must be treated as credential-bearing files. Do not share them; if one was already shared, revoke or rotate exposed provider and MCP credentials, including OAuth refresh tokens, and remove shared copies.
-  - Work-profile export writes `/tmp/work-profile-<timestamp>.svg`.
-  - Log source reads daily log files from the logs dir.
-  - Artifact-cache cleanup removes session artifact directories older than the cutoff.
-  - `resolveRawSseDebugBuffer()` reuses an explicit `rawSseDebugBuffer` property on the owner when present, otherwise caches a buffer under a private `Symbol("debug.rawSseBuffer")` key (silently skipped when the owner is non-extensible).
+   - Resolves program/file/cwd paths against the session cwd.
+   - Report creation writes `.tar.gz` bundles and reads the viewed session's JSONL, its recursive artifact subtree (including nested subagent transcripts/artifacts), and same-day logs. Unrelated sibling sessions are not included; their log records are left out of `session-logs.txt` but still appear in the per-file tails of `logs.txt`.
+   - Every bundle (`/debug` reports and `omp debug report`/`memory`) adds `agents.md`, one section per registered agent of the process (status, model, activity, session file, latest provider request), and `raw-sse/<agent>.txt` with each agent's raw SSE capture. Each live transcript is flushed first; a session that does not answer within 5 seconds (a hung worker) is listed as unreadable instead of holding up the report.
+   - Memory reports include only numeric process/heap counters, not heap snapshots or runtime-derived type names. Session data, artifacts, logs, settings, raw SSE diagnostics, and environment values may still contain private data; review the archive before sharing. Environment redaction matches variable names, not arbitrary secrets in values.
+   - Older memory reports containing `heap.heapsnapshot` must be treated as credential-bearing files. Do not share them; if one was already shared, revoke or rotate exposed provider and MCP credentials, including OAuth refresh tokens, and remove shared copies.
+   - Work-profile export writes `/tmp/work-profile-<timestamp>.svg`.
+   - Log source reads daily log files from the logs dir.
+   - Artifact-cache cleanup removes saved tool outputs (and their staging files and replacement backups) from sessions unused for 30 days. It then removes only the folders it leaves empty. Transcripts and other session files stay.
+   - Each session owns its `rawSseDebugBuffer`; main reads a worker-homed session's capture through its mirror.
 - Network
-  - Socket/TCP-mode adapters bind or connect local sockets; remote attach may connect through the adapter to a remote debug port.
-  - The UI-only `remote-debugger` route opens a process-wide JavaScriptCore inspector on a randomly reserved `127.0.0.1` TCP port. It probes the socket for readiness and has no stop operation.
+   - Socket/TCP-mode adapters bind or connect local sockets; remote attach may connect through the adapter to a remote debug port.
+   - The UI-only `remote-debugger` route opens a process-wide JavaScriptCore inspector on a randomly reserved `127.0.0.1` TCP port. It probes the socket for readiness and has no stop operation.
 - Subprocesses / native bindings
-  - Spawns debugger adapters (`gdb`, `lldb-dap`, `python -m debugpy.adapter`, `dlv`, and others from `defaults.json`) detached.
-  - Reverse DAP `runInTerminal` requests spawn the debuggee detached via `ptree.spawn()`; its stdout is consumed in a background drain for its lifetime.
-  - `getWorkProfile(30)` comes from `@oh-my-pi/pi-natives`.
-  - CPU profiling uses `node:inspector/promises`; memory statistics use `process.memoryUsage()` and numeric counters from `bun:jsc`'s `heapStats()` after GC; raw/log viewers sanitize text via `sanitizeText()` from `@oh-my-pi/pi-utils`.
-  - `openPath()` launches the OS default file/browser handler for artifact dirs and SVGs.
-  - Log/raw-SSE viewers can call `copyToClipboard()`.
+   - Spawns debugger adapters (`gdb`, `lldb-dap`, `python -m debugpy.adapter`, `dlv`, and others from `defaults.json`) detached.
+   - Reverse DAP `runInTerminal` requests spawn the debuggee detached via `ptree.spawn()`; its stdout is consumed in a background drain for its lifetime.
+   - `getWorkProfile(30)` comes from `@oh-my-pi/pi-natives`.
+   - CPU profiling uses `node:inspector/promises`; memory statistics use `process.memoryUsage()` and numeric counters from `bun:jsc`'s `heapStats()` after GC; raw/log viewers sanitize text via `sanitizeText()` from `@oh-my-pi/pi-utils`.
+   - `openPath()` launches the OS default file/browser handler for artifact dirs and SVGs.
+   - Log/raw-SSE viewers can call `copyToClipboard()`.
 - Session state (transcript, memory, jobs, checkpoints, registries)
   - `DapSessionManager` keeps session summaries, breakpoints, stop generations, monotonic execution records, frozen stop output tails, bounded snapshots, capabilities, and last-used timestamps in memory.
   - Active-session id is global to the singleton `dapSessionManager`.
   - `RawSseDebugBuffer` stores recent SSE events per owner/session.
   - `remote-debugger.ts` caches the live inspector endpoint and coalesces concurrent starts; the underlying Bun inspector is one-way for the process.
-  - The tool is `exclusive`; concurrent debug tool calls are blocked by the scheduler.
+  - Each call waits for every earlier call of its batch, so debug calls of one message run in order.
 - User-visible prompts / interactive UI
-  - Debug selector shows confirmation before cache deletion.
-  - Performance profiling temporarily hijacks editor Enter/Escape handlers until profiling stops.
-  - Log/raw-SSE viewers replace the editor pane with custom components.
+   - The debug selector asks for confirmation before removing saved tool outputs from sessions unused for 30 days. Transcripts and other session files stay.
+   - Performance profiling temporarily hijacks editor Enter/Escape handlers until profiling stops.
+   - Log/raw-SSE viewers replace the editor pane with custom components.
 - Background work / cancellation
   - DAP requests and execution observations accept an `AbortSignal`; cancelling or timing out an observation leaves the execution record and debuggee alive for a later wait.
   - A coordinated trigger wait temporarily watches and suppresses the selected async Bash job. Settled results returned by `debug` stay acknowledged; unconsumed jobs resume normal async delivery.
@@ -314,6 +325,7 @@ GDB example for an OpenOCD remote target:
   - Raw SSE viewers subscribe to buffer updates until closed.
 
 ## Limits & Caps
+
 - Tool timeout clamp: `default=30`, `min=5`, `max=300` in `packages/coding-agent/src/tools/tool-timeouts.ts`.
 - Per-request DAP default timeout: `DEFAULT_REQUEST_TIMEOUT_MS = 30_000` in `packages/coding-agent/src/dap/client.ts`.
 - Single active session: enforced by `#ensureLaunchSlot()` in `packages/coding-agent/src/dap/session.ts`.
@@ -325,22 +337,23 @@ GDB example for an OpenOCD remote target:
 - Variable values are capped at 2,000 characters; stopped output is a frozen 16 KiB tail. Snapshot collection is bounded to 5 seconds and does not recurse into child variables.
 - `variables` paging arguments are sent only when the adapter advertises `supportsVariablePaging`; otherwise the client requests direct variables and applies the 50-item cap locally.
 - Socket-mode adapter readiness timeout: `10_000` ms in `waitForCondition()` and TCP connect timeout logic in `packages/coding-agent/src/dap/client.ts`.
-- Raw SSE buffer caps in `packages/tui/src/apps/debug/raw-sse-buffer.ts`:
-  - `MAX_RAW_SSE_EVENTS = 1_000`
-  - `MAX_RAW_SSE_CHARS = 512_000`
-  - `MAX_RAW_SSE_EVENT_CHARS = 64_000` per event; over-budget events first compact long `tools` schemas/descriptions to 200-character previews (name/type retained), then, if still oversized, use head+tail trimming with `: omp-debug-elided chars=...`. Trimmed events end with `: omp-debug-truncated originalChars=...`.
-- Log viewer window in `packages/tui/src/apps/debug/log-viewer.ts`:
-  - `INITIAL_LOG_CHUNK = 50`
-  - `LOAD_OLDER_CHUNK = 50`
+- Raw SSE buffer caps in `packages/coding-agent/src/debug/raw-sse-buffer.ts`:
+   - `MAX_RAW_SSE_EVENTS = 1_000`
+   - `MAX_RAW_SSE_CHARS = 512_000`
+   - `MAX_RAW_SSE_EVENT_CHARS = 64_000` per event; over-budget events first compact long `tools` schemas/descriptions to 200-character previews (name/type retained), then, if still oversized, use head+tail trimming with `: omp-debug-elided chars=...`. Trimmed events end with `: omp-debug-truncated originalChars=...`.
+- Log viewer window in `packages/coding-agent/src/ui/apps/log-viewer/entries.ts`:
+   - `LOG_CHUNK = 50` (initial window and each older-chunk load)
 - Report/log ingestion caps in `packages/coding-agent/src/debug/report-bundle.ts`:
-  - `MAX_LOG_LINES = 5000` for interactive log reading
-  - `MAX_LOG_BYTES = 2 * 1024 * 1024` tail-read ceiling
-  - report bundles include up to `1000` tail lines from each same-day PID-qualified/rotated log file, ordered by mtime with filename separators
-  - artifact inclusion recursively follows only the current session's artifact subtree; there is no separate ten-subagent cap
+   - `MAX_LOG_LINES = 5000` for interactive log reading
+   - `MAX_LOG_BYTES = 2 * 1024 * 1024` tail-read ceiling
+   - report bundles include up to `1000` tail lines from each same-day PID-qualified/rotated log file, ordered by mtime with filename separators
+   - `session-logs.txt` holds the last `MAX_LOG_LINES` same-day records whose `sessionId` is the bundled session's or one of its bundled subagent transcripts', read from whole files, not tails
+   - artifact inclusion recursively follows only the current session's artifact subtree; there is no separate ten-subagent cap
 - Interactive profiling windows in `packages/coding-agent/src/debug/index.ts`: both performance and work reports request `getWorkProfile(30)`.
-- Artifact cache pruning default: `30` days in `clearArtifactCache()` and the selector confirmation text.
+- Saved tool outputs are eligible for removal after 30 days of session inactivity by default. The confirmation text names the same 30 days, and the clear keeps transcripts and other session files.
 
 ## Errors
+
 - Parameter validation in `packages/coding-agent/src/tools/debug.ts` throws `ToolError` with explicit messages such as:
   - `program is required for launch`
   - `attach requires pid or port` when no explicit adapter is selected
@@ -371,26 +384,26 @@ GDB example for an OpenOCD remote target:
 - An explicitly rejected DAP control request rolls back and deletes its new record. A request timeout or transport interruption keeps the record because the adapter may have executed it; the error includes the execution id for `wait_for_stop`.
 - `terminate` suppresses adapter errors while sending `terminate`/`disconnect`; it still disposes the client and returns the last summary when possible.
 - Interactive selector handlers report UI errors instead of throwing:
-  - profiler start/stop, report bundling, log reading, system-info collection, cache clearing, artifact opening, and remote-inspector startup use `ctx.showError(...)` / `ctx.showWarning(...)`
-  - empty logs and empty artifact caches are warnings/status messages, not failures
-  - copy failures in log/raw-SSE viewers become status/error text in the UI
+   - profiler start/stop, report bundling, log reading, system-info collection, cache clearing, artifact opening, and remote-inspector startup use `ctx.showError(...)` / `ctx.showWarning(...)`
+   - empty logs and empty artifact caches are warnings/status messages, not failures
+   - copy failures in log/raw-SSE viewers become status/error text in the UI
 - Report-bundle helpers are intentionally best-effort for many file reads: missing session files, missing artifact dirs, unreadable artifact files, missing log dirs, inaccessible cache dirs, and missing subagent files are skipped silently.
 - `collectSystemInfo()` is best-effort for CPU probing; failure there falls back to `Unknown CPU`.
 - Remote-inspector startup refuses a port already in use and fails if the selected loopback socket does not become reachable within its probe deadline. The UI reports this as `Failed to start remote debugger: ...`.
 
 ## Notes
-- `packages/coding-agent/src/prompts/tools/debug.md` documents one active root session and the non-blocking continue → async Bash trigger → coordinated wait → resume → hub wait recipe.
+- `packages/coding-agent/src/prompts/tools/debug.md` documents one active root session and the non-blocking continue → background Bash trigger → coordinated wait → resume → `wait` recipe.
 - `packages/coding-agent/src/prompts/tools/debug.md` tells the model only one active root session is supported. Adapter-requested child sessions belong to that root tree.
 - The default JavaScript/TypeScript adapter runs vscode-js-debug's `dapDebugServer.js` over TCP. Install it one of these ways; the first and last are auto-discovered by `resolveJsDebugServerPath()` in `packages/coding-agent/src/dap/config.ts`. (Don't try `npm i -g js-debug-adapter` — it 404s; `js-debug-adapter` is the omp adapter id, not an npm package.)
-  - Release tarball, extracted so `dapDebugServer.js` lands at `~/.local/opt/js-debug/src/dapDebugServer.js`:
-    ```sh
-    curl -sL -o js-debug-dap.tar.gz \
-      https://github.com/microsoft/vscode-js-debug/releases/download/v1.117.0/js-debug-dap-v1.117.0.tar.gz
-    mkdir -p ~/.local/opt && tar -xzf js-debug-dap.tar.gz -C ~/.local/opt
-    ```
-    Replace `v1.117.0` with the latest tag from the [releases page](https://github.com/microsoft/vscode-js-debug/releases).
-  - Any other location via `JS_DEBUG_DAP_SERVER=<path-to-dapDebugServer.js>`.
-  - Neovim users with Mason: `:MasonInstall js-debug-adapter` → discovered at `~/.local/share/nvim/mason/packages/js-debug-adapter/js-debug/src/dapDebugServer.js`.
+   - Release tarball, extracted so `dapDebugServer.js` lands at `~/.local/opt/js-debug/src/dapDebugServer.js`:
+      ```sh
+      curl -sL -o js-debug-dap.tar.gz \
+        https://github.com/microsoft/vscode-js-debug/releases/download/v1.117.0/js-debug-dap-v1.117.0.tar.gz
+      mkdir -p ~/.local/opt && tar -xzf js-debug-dap.tar.gz -C ~/.local/opt
+      ```
+      Replace `v1.117.0` with the latest tag from the [releases page](https://github.com/microsoft/vscode-js-debug/releases).
+   - Any other location via `JS_DEBUG_DAP_SERVER=<path-to-dapDebugServer.js>`.
+   - Neovim users with Mason: `:MasonInstall js-debug-adapter` → discovered at `~/.local/share/nvim/mason/packages/js-debug-adapter/js-debug/src/dapDebugServer.js`.
 - The adapter runs under `node` if on `PATH`, otherwise under the omp host (Bun); `resolveDefaultJsDebugAdapter()` falls back to `process.execPath`, so a Bun-only setup is supported.
 - `configurationDone` is sent automatically during root and child launch/attach handshakes and lazily before later requests if the initial handshake did not complete.
 - `startDebugging` reverse requests create recursive child sessions on the same TCP server; a stopped child becomes the target for thread-level actions.
@@ -402,7 +415,7 @@ GDB example for an OpenOCD remote target:
 - `RawSseDebugBuffer.recordEvent()` increments `totalEvents` before bounded retention. A snapshot can therefore show fewer retained records than total observed events.
 - Raw SSE buffer listener failures are swallowed so viewer bugs do not break capture.
 - `createDebugLogSource()` starts with the current process's log and orders other PID-qualified/rotated logs by day newest-first; `loadOlderLogs()` reverses each requested slice before concatenation.
-- `clearArtifactCache()` deletes directories by directory mtime, not per-file age.
+- `clearArtifactCache()` removes only saved tool outputs, their staging files, and their replacement backups from sessions unused for 30 days. It checks the session folder, each nested spill root (`<x>/` beside a regular `<x>.jsonl` transcript in a spill root), and each spill root's `local/` child. It compares names exactly. A folder named `local`, in any case, is never a spill root, so a clone or subagent with that name keeps its outputs, and the session's `local://` root loses only its `<N>.log` spills. It keeps all other files, including transcripts, subagent transcripts, drafts, and `/btw` conversations. It removes only folders that the clear leaves empty. Session age uses the newest modification time of the session folder, its transcript, and each regular transcript directly in a spill root of the session (so a resumed subagent or clone keeps the whole session fresh), not the age of individual outputs. A child folder is a nested spill root only beside a transcript that subagent discovery (`listSubSessionFiles()`) reads, so an advisor transcript (`__advisor.jsonl`, `__advisor.<slug>.jsonl`) or a transcript whose name holds `.bak` does not make its sibling folder a spill root. The clear and the stats (`getArtifactCacheStats()`) read only the folders of sessions in the sessions folder, read no transcript header and nothing outside the sessions folder; on Windows, when `<session>/local` reaches 180 characters, `resolveLocalRoot()` puts the `local://` root at `%TEMP%/omp-local/<session id>`, and the saved tool outputs there stay.
 - `addDirectoryToArchive()` reads artifact files as text with `Bun.file(...).text()`. Binary artifact contents are not preserved byte-for-byte in the report bundle.
 - The tool renderer truncates displayed output for the TUI preview, but the underlying text result still contains the full returned string.
 - The UI-only JavaScriptCore remote debugger is idempotent after startup and cannot be stopped because `bun:jsc` returns no handle. It binds only to `127.0.0.1`; a loopback readiness probe determines success because Bun may throw a spurious bind error on macOS even when the socket came up.

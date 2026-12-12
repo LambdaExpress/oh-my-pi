@@ -1,4 +1,4 @@
-import type { SSHHostConfig } from "../capability/ssh";
+import type { SSHHostConfig } from "../ssh/config-writer";
 import type { SessionEntry } from "./session-entries";
 
 export interface SessionSshConfig {

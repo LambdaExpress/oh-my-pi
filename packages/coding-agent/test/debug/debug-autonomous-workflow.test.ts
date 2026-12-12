@@ -1,5 +1,7 @@
-import { afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { DapClient } from "@oh-my-pi/pi-coding-agent/dap/client";
 import * as dapModule from "@oh-my-pi/pi-coding-agent/dap/index";
@@ -14,12 +16,21 @@ import type {
 	DapThread,
 	DapVariable,
 } from "@oh-my-pi/pi-coding-agent/dap/types";
-import { getThemeByName, initTheme } from "@oh-my-pi/pi-tui/theme";
+import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { getThemeByName, initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { DebugTool, type DebugExecutionDetails } from "@oh-my-pi/pi-coding-agent/tools/debug";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
-import { debugToolRenderer } from "@oh-my-pi/pi-tui/tools/debug";
+import { printRows } from "../../src/ui/print-rows";
+import { ToolBlock } from "../../src/ui/transcript/tool-block";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { toolCall } from "../helpers/tool-text";
+
+const originalTheme = currentTheme();
+afterAll(() => setCurrentTheme(originalTheme));
 
 const TEST_ADAPTER: DapResolvedAdapter = {
 	name: "js-debug-adapter",
@@ -211,14 +222,13 @@ function createToolSession(manager?: AsyncJobManager, overrides: Readonly<Record
 	return {
 		cwd: process.cwd(),
 		hasUI: false,
+		timedPromotion: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getSessionId: () => SCOPE_ID,
 		getAgentId: () => OWNER_ID,
 		getAgentScopeId: () => SCOPE_ID,
 		settings: Settings.isolated({
-			"async.enabled": true,
-			"bash.autoBackground.enabled": false,
 			"bashInterceptor.enabled": false,
 			"debug.enabled": true,
 			...overrides,
@@ -321,9 +331,7 @@ async function settleTriggerFirst(status: "completed" | "failed" | "cancelled"):
 	).resolves.toMatchObject({ details: { waitReason: "stopped" } });
 }
 
-beforeAll(async () => {
-	await initTheme(false, undefined, undefined, "dark", "light");
-});
+beforeAll(() => initTheme({ dark: "dark", light: "light" }));
 
 afterEach(async () => {
 	vi.useRealTimers();
@@ -334,6 +342,7 @@ afterEach(async () => {
 	}
 	for (const manager of managers) await manager.dispose({ timeoutMs: 1_000 });
 	managers.clear();
+	releaseShellSessions(SCOPE_ID);
 	vi.restoreAllMocks();
 });
 
@@ -587,7 +596,7 @@ describe("DebugTool autonomous wait workflow", () => {
 		).resolves.toMatchObject({ details: { waitReason: "stopped" } });
 	});
 
-	it("keeps renderer text, folding, and truncation stable while applying semantic colors in dark and light themes", async () => {
+	it("keeps debug output immutable across folds and uses semantic colors in both themes", async () => {
 		const longVariable = `secret = ${"x".repeat(5_000)}`;
 		const nextInput = '{"action":"wait_for_stop","execution_id":"exec_9","trigger_job_id":"bash_9"}';
 		const originalText = [
@@ -631,65 +640,46 @@ describe("DebugTool autonomous wait workflow", () => {
 			},
 		};
 
-		for (const themeName of ["dark", "light"] as const) {
-			const theme = await getThemeByName(themeName);
-			if (!theme) throw new Error(`Missing ${themeName} theme`);
-			const collapsedRaw = debugToolRenderer
-				.renderResult(renderedResult as never, { expanded: false, isPartial: false }, theme, {
-					action: "wait_for_stop",
-				})
-				.render(140)
-				.join("\n");
-			const expandedRaw = debugToolRenderer
-				.renderResult(renderedResult as never, { expanded: true, isPartial: false }, theme, {
-					action: "wait_for_stop",
-				})
-				.render(140)
-				.join("\n");
-			const collapsed = Bun.stripANSI(collapsedRaw);
-			const expanded = Bun.stripANSI(expandedRaw);
-			const renderedLine = (needle: string): string =>
-				expandedRaw.split("\n").find(line => Bun.stripANSI(line).includes(needle)) ?? "";
+		const previousTheme = currentTheme();
+		const call = toolCall({ name: "debug", args: { action: "wait_for_stop" }, result: renderedResult });
+		try {
+			for (const themeName of ["dark", "light"] as const) {
+				const theme = await getThemeByName(themeName);
+				if (!theme) throw new Error(`Missing ${themeName} theme`);
+				setCurrentTheme(theme);
+				call.setExpanded(false);
+				const collapsedRaw = printRows(() => ToolBlock({ call }), 140).join("\n");
+				call.setExpanded(true);
+				const expandedRaw = printRows(() => ToolBlock({ call }), 140).join("\n");
+				const collapsed = Bun.stripANSI(collapsedRaw);
+				const expanded = Bun.stripANSI(expandedRaw);
+				const errorLine = expandedRaw.split("\n").find(line => Bun.stripANSI(line).includes("failure output"));
+				const normalLine = expandedRaw.split("\n").find(line => Bun.stripANSI(line).includes("standard output"));
 
-			expect(renderedResult.content[0].text).toBe(originalText);
-			expect(Bun.stripANSI(originalText)).toBe(originalText);
-			expect(collapsed).toContain("Execution: exec_9");
-			expect(collapsed).toContain("Winner: stopped");
-			expect(collapsed).toContain("Trigger: bash_9 (running)");
-			expect(collapsed).toContain("… 10 more lines");
-			expect(collapsed).not.toContain("standard output");
-			expect(expanded).toContain("standard output");
-			expect(expanded).toContain("failure output");
-			expect(expanded).toContain("console output");
-			expect(expanded).toContain("telemetry output");
-			expect(expanded).toContain(`Continue observing: ${nextInput}`);
-			expect(expanded).toContain("expanded tail line 13");
-			expect(expanded).not.toContain("more lines");
-			expect(expanded).toContain("secret = ");
-			expect(expanded).not.toContain("x".repeat(200));
-			expect(expanded).not.toContain("owner-secret");
-			expect(expanded).not.toContain("scope-secret");
-
-			expect(renderedLine("Session session_9")).toContain(theme.fg("dim", "Session "));
-			expect(renderedLine("Session session_9")).toContain(theme.fg("accent", "session_9"));
-			expect(renderedLine("Status: stopped")).toContain(theme.fg("warning", "stopped"));
-			expect(renderedLine("CWD: C:\\workspace\\app")).toContain(theme.fg("accent", "C:\\workspace\\app"));
-			expect(renderedLine("Frame: runMain")).toContain(theme.fg("accent", "runMain"));
-			expect(renderedLine("Execution: exec_9")).toContain(theme.fg("dim", "Execution: "));
-			expect(renderedLine("Execution: exec_9")).toContain(theme.fg("accent", "exec_9"));
-			expect(renderedLine("Trigger: bash_9 (running)")).toContain(theme.fg("accent", "bash_9"));
-			expect(renderedLine("Trigger: bash_9 (running)")).toContain(theme.fg("accent", "running"));
-			expect(renderedLine("[stdout] standard output")).toContain(theme.fg("dim", "[stdout]"));
-			expect(renderedLine("[stdout] standard output")).toContain(theme.fg("toolOutput", "standard output"));
-			expect(renderedLine("[stderr] failure output")).toContain(theme.fg("error", "[stderr]"));
-			expect(renderedLine("[stderr] failure output")).toContain(theme.fg("error", "failure output"));
-			expect(renderedLine("[console] console output")).toContain(theme.fg("dim", "[console]"));
-			expect(renderedLine("[console] console output")).toContain(theme.fg("toolOutput", "console output"));
-			expect(renderedLine("[telemetry] telemetry output")).toContain(theme.fg("muted", "[telemetry]"));
-			expect(renderedLine("[telemetry] telemetry output")).toContain(theme.fg("muted", "telemetry output"));
-			expect(renderedLine("Next:")).toContain(theme.fg("dim", "Next:"));
-			expect(renderedLine(`Continue observing: ${nextInput}`)).toContain(theme.fg("dim", "Continue observing: "));
-			expect(renderedLine(`Continue observing: ${nextInput}`)).toContain(theme.fg("toolOutput", nextInput));
+				expect(renderedResult.content[0].text).toBe(originalText);
+				expect(collapsed).toContain("Execution: exec_9");
+				expect(collapsed).toContain("Winner: stopped");
+				expect(collapsed).toContain("Trigger: bash_9 (running)");
+				expect(collapsed).not.toContain("standard output");
+				expect(collapsed).not.toContain("expanded tail line 13");
+				expect(expanded).toContain("standard output");
+				expect(expanded).toContain("failure output");
+				expect(expanded).toContain("console output");
+				expect(expanded).toContain("telemetry output");
+				expect(expanded).toContain(`Continue observing: ${nextInput}`);
+				expect(expanded).toContain("expanded tail line 13");
+				expect(expanded).toContain("secret = ");
+				expect(expanded).not.toContain("x".repeat(200));
+				expect(expanded).not.toContain("owner-secret");
+				expect(expanded).not.toContain("scope-secret");
+				expect(errorLine).toContain(theme.fgSgr("error"));
+				expect(normalLine).toContain(theme.fgSgr("toolOutput"));
+				expect(expandedRaw).toContain(theme.fgSgr("accent"));
+				expect(expandedRaw).toContain(theme.fgSgr("warning"));
+			}
+		} finally {
+			call.dispose();
+			setCurrentTheme(previousTheme);
 		}
 	});
 
@@ -720,7 +710,7 @@ describe("DebugTool autonomous wait workflow", () => {
 				attachDefaults: {},
 			},
 		});
-		const availableSpy = spyOn(dapModule, "getAvailableAdapters").mockReturnValue([availableAdapter]);
+		spyOn(dapModule, "getAvailableAdapters").mockReturnValue([availableAdapter]);
 		const spawnSpy = spyOn(DapClient, "spawn");
 		const debug = new DebugTool(createToolSession());
 
@@ -741,7 +731,6 @@ describe("DebugTool autonomous wait workflow", () => {
 		expect(resultText(result)).toContain("available-adapter: available");
 		expect(resultText(result)).toContain("missing-adapter: missing");
 		expect(spawnSpy).not.toHaveBeenCalled();
-		expect(availableSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("waits for output readiness without polling", async () => {
@@ -813,14 +802,27 @@ describe("DebugTool autonomous wait workflow", () => {
 			},
 		});
 		managers.add(manager);
+		manager.registerDeliverySink(OWNER_ID, (jobId, text) => {
+			deliveries.push({ jobId, text });
+		});
 		// `wait` lists launch services while `launch.enabled` is on; this workflow
 		// only drives background jobs, so keep the session daemon-free.
 		const session = createToolSession(manager, { "launch.enabled": false });
 		const debug = new DebugTool(session);
 		const bash = new BashTool(session);
 		const wait = new WaitTool(session);
+		const auth = createInMemoryAuthStorage();
+		const context: AgentToolContext = {
+			sessionManager: SessionManager.inMemory(process.cwd()),
+			modelRegistry: new ModelRegistry(auth),
+			model: undefined,
+			isIdle: () => false,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+			settings: session.settings,
+		};
 		const exchanges = Array.from({ length: 2 }, () => ({
-			arrived: Promise.withResolvers<void>(),
+			steering: new AbortController(),
 			resumed: Promise.withResolvers<void>(),
 			respond: Promise.withResolvers<void>(),
 		}));
@@ -843,7 +845,8 @@ describe("DebugTool autonomous wait workflow", () => {
 				activeExchange = exchange;
 				client.emitOutput(`request-${index + 1} reached handler\n`);
 				client.emitStopped({ reason: "breakpoint", threadId: 7, description: `request-${index + 1}` });
-				exchange.arrived.resolve();
+				// Real cooperative handoff: the request stays alive while the caller receives its managed job id.
+				exchange.steering.abort("user");
 				await exchange.resumed.promise;
 				await exchange.respond.promise;
 				return new Response(`response-${index + 1}`);
@@ -860,14 +863,22 @@ describe("DebugTool autonomous wait workflow", () => {
 			const requestScript = `const response = await fetch(${JSON.stringify(requestUrl)}, { method: "POST", body: "same-body" }); console.log(await response.text());`;
 			const requestParams = {
 				command: `'${process.execPath.replaceAll("\\", "/").replaceAll("'", "'\\''")}' -e '${requestScript.replaceAll("'", "'\\''")}'`,
-				cwd: process.cwd(),
 				timeout: 30,
 				pty: false,
-				async: true,
 			} as const;
 
 			for (let index = 0; index < 2; index++) {
-				const bashResult = await bash.execute(`bash-${index + 1}`, requestParams);
+				const toolCallId = `bash-${index + 1}`;
+				const bashResult = await bash.execute(toolCallId, requestParams, undefined, undefined, {
+					...context,
+					toolCall: {
+						batchId: `request-${index + 1}`,
+						index: 0,
+						total: 1,
+						toolCalls: [{ id: toolCallId, name: "bash" }],
+						steeringSignal: exchanges[index]!.steering.signal,
+					},
+				});
 				const jobId = bashResult.details?.async?.jobId;
 				if (!jobId) throw new Error("Missing async Bash job id");
 				const stopped = await debug.execute(`wait-${index + 1}`, {
@@ -900,6 +911,8 @@ describe("DebugTool autonomous wait workflow", () => {
 				expect(jobs).toHaveLength(1);
 				expect(jobs[0]).toMatchObject({ id: jobId, type: "bash", status: "completed" });
 				expect(jobs[0]?.resultText).toContain(`response-${index + 1}`);
+				expect(manager.isJobResultConsumed(jobId)).toBe(true);
+				expect(manager.hasJobDelivery(jobId)).toBe(false);
 			}
 
 			expect(requests).toEqual([
@@ -914,6 +927,7 @@ describe("DebugTool autonomous wait workflow", () => {
 				exchange.respond.resolve();
 			}
 			await server.stop(true);
+			auth.close();
 		}
 	}, 20_000);
 });

@@ -7,19 +7,26 @@
  * entry per operation and hand it back as a native redirect, so handle I/O,
  * links, and metadata are the host filesystem's own. Other schemes are
  * read-only files holding their rendered resource bytes (or directories, for
- * enumerable containers). Writes reach only mutable file-written schemes
- * (`local://`), within the tier the command was approved at; handler-owned
- * writes (messages, process stdin, devices) stay with the `write` tool.
+ * enumerable containers). Writes reach mutable file-written schemes (`local://`)
+ * natively and handler-written schemes (`proc://`, `agent://`, `cfg://`,
+ * `out://`, …) through write-only handles whose bytes become one handler write
+ * when the handle closes, all within the tier the command was approved at.
  *
  * Node types never depend on the operation: a bare `skill://<name>` is the
  * skill directory everywhere (its instructions are `skill://<name>/SKILL.md`),
  * and a symlink whose target is a URL is followed through this filesystem
  * while `readlink` keeps its literal spelling.
+ *
+ * A URL ending in a read selector names what `read` shows for it: `:raw` is the
+ * entry itself, and a line selector (`:10-20`, `:raw:5`, `:-30`) is a read-only
+ * file holding exactly those lines. An existing entry spelled that way wins.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import {
+	type ShellAccess,
+	type ShellFileChange,
 	type ShellFilesystem,
 	ShellFsFileType,
 	type ShellFsMetadata,
@@ -30,20 +37,30 @@ import {
 	type ShellFsResponse,
 } from "@oh-my-pi/pi-natives";
 import { isFsError } from "@oh-my-pi/pi-utils";
+import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import { TIER_RANK } from "../tools/approval";
+import { type ParsedSelector, parseSel, resolveTailSelector } from "../tools/read-selector";
 import { UrlContainmentError } from "./filesystem-resource";
 import { parseInternalUrl } from "./parse";
 import { InternalUrlRouter } from "./router";
-import type { InternalResource, ProtocolHandler, ResolveContext, SchemeSpec } from "./types";
+import type {
+	InternalResource,
+	InternalWriteResult,
+	ProtocolHandler,
+	ResolveContext,
+	SchemeSpec,
+	WriteContext,
+} from "./types";
 
 const URL_PATH_RE = /^([a-z][a-z0-9+.-]*):\/\/(.*)$/is;
 /** Symlink hops before ELOOP (Linux MAXSYMLINKS). */
 const MAX_SYMLINK_HOPS = 40;
 const VIRTUAL_FILE_MODE = 0o444;
 const VIRTUAL_DIR_MODE = 0o555;
+const SINK_FILE_MODE = 0o222;
 const ERRNO_CODE_RE = /^E[A-Z0-9]+$/;
 const DENIED_MESSAGE_RE = /\b(?:not allowed|escapes|outside)\b/i;
-const INVALID_MESSAGE_RE = /\b(?:requires? an?|invalid|malformed)\b/i;
+const INVALID_MESSAGE_RE = /\b(?:requires? an?|invalid|malformed|must be numeric)\b/i;
 const MISSING_MESSAGE_RE = /\b(?:not found|unknown|does not exist|no such|unavailable)\b/i;
 
 /** Whether `input` is spelled `scheme://…`: the only form the shell filesystem hands to URL handlers. */
@@ -63,7 +80,7 @@ export class UrlFsError extends Error {
 	}
 }
 
-/** A URL split at its mount root, with `.`/`..`/empty segments resolved lexically. */
+/** A URL split at its mount root; remote paths keep their server-side path semantics. */
 interface UrlPath {
 	scheme: string;
 	/** `scheme://` for path authorities; otherwise the fixed authority, including an explicit host-root `/`. */
@@ -76,6 +93,14 @@ function parseUrlPath(input: string, spec: SchemeSpec): UrlPath {
 	const match = URL_PATH_RE.exec(input);
 	if (!match) throw new UrlFsError("EINVAL", `Not a URL path: ${input}`);
 	const scheme = match[1].toLowerCase();
+	if (spec.backing === "remote" && !spec.pathAuthority) {
+		// Remote paths retain symlink, HOME and repeated-slash semantics without ever popping the authority.
+		const [authority, ...segments] = match[2].split("/");
+		if (authority === "" && segments.some(segment => segment !== "")) {
+			throw new UrlFsError("EINVAL", `${scheme}:// requires a host before its absolute path: ${input}`);
+		}
+		return { scheme, root: `${scheme}://${authority}`, segments };
+	}
 	let root = `${scheme}://`;
 	let pathname = match[2];
 	if (!spec.pathAuthority) {
@@ -97,10 +122,16 @@ function parseUrlPath(input: string, spec: SchemeSpec): UrlPath {
 	return { scheme, root, segments };
 }
 
+/** `scheme:`: a bare `scheme://` root once its slashes are trimmed. */
+const BARE_SCHEME_RE = /^[a-z][a-z0-9+.-]*:$/i;
+
 /** `url` followed by `segments`, without doubling the slash after a bare `scheme://`. */
 function appendSegments(url: string, segments: readonly string[]): string {
 	if (segments.length === 0) return url;
-	return `${url}${url.endsWith("/") ? "" : "/"}${segments.join("/")}`;
+	const trimmed = url.replace(/\/+$/, "");
+	// Trimming `scheme://` leaves `scheme:`; its segments follow the `//` directly. An authority
+	// may end in `:` too: a wrapped resource URI (`mcp://test://x`) keeps its `test:` authority.
+	return BARE_SCHEME_RE.test(trimmed) ? `${trimmed}//${segments.join("/")}` : `${trimmed}/${segments.join("/")}`;
 }
 
 function formatUrlPath(target: UrlPath): string {
@@ -135,7 +166,7 @@ function encodeSegment(name: string): string {
 
 /**
  * `base` URL followed by a `/`-separated path of raw entry names (a native
- * walk's root-relative result), each name percent-encoded as `pi_vfs::child_path` does.
+ * walk's root-relative result), each name percent-encoded as `omp_vfs::child_path` does.
  */
 export function joinUrlPath(base: string, relative: string): string {
 	return appendSegments(
@@ -176,9 +207,36 @@ interface VirtualNode {
 	entries?: ReadonlyMap<string, ShellFsFileType>;
 	/** Host directory a directory resource lists. */
 	sourcePath?: string;
+	/** JSON path named no stored value. Bytes stay the `"null"` sentinel. */
+	absent?: boolean;
 }
 
 type FsNode = NativeNode | HostNode | VirtualNode;
+
+/**
+ * Write-only handle on a handler-written URL (`proc://<id>/kill`, `agent://<id>`, `out://`, …):
+ * bytes buffer until close, then reach the scheme's `write()` as one payload.
+ */
+interface WriteSink {
+	kind: "sink";
+	url: string;
+	/** A reply URL (`out://`): blank text is dropped, and delivered text also reaches the run's reply sink. */
+	reply: boolean;
+	chunks: Uint8Array[];
+	size: number;
+	/** The scheme's `write.maxBytes`; writes past it fail with EFBIG and discard the payload. */
+	maxBytes: number;
+	overflowed: boolean;
+}
+
+/** A handler's answer to one write a shell command made to a handler-written URL other than a reply. */
+export interface UrlWriteReport {
+	url: string;
+	/** The handler's model-facing text, or why the write was refused; empty when the handler said nothing. */
+	text: string;
+	/** The write was refused; the command saw its open, write, or close fail. */
+	failed: boolean;
+}
 
 /** Handler and spec serving a URL's scheme (the MCP resource fallback has no handler of its own). */
 interface Route {
@@ -213,6 +271,32 @@ function childEntries(leaves: Iterable<string>, url: string): Map<string, ShellF
 	return entries;
 }
 
+/** A read selector naming lines of its resource, pinned to absolute lines or counted from the end. */
+type LineSelector = Extract<ParsedSelector, { kind: "lines" | "tail" }>;
+
+/**
+ * Bytes of the lines `selector` names in `bytes`, each with its terminator, in
+ * file order. Lines past the end select nothing, as `sed -n` prints nothing for them.
+ */
+function selectLines(bytes: Uint8Array, selector: LineSelector): Uint8Array {
+	const starts: number[] = [];
+	if (bytes.length > 0) {
+		starts.push(0);
+		for (let at = bytes.indexOf(10); at !== -1 && at + 1 < bytes.length; at = bytes.indexOf(10, at + 1)) {
+			starts.push(at + 1);
+		}
+	}
+	const resolved = resolveTailSelector(selector, starts.length);
+	if (resolved.kind !== "lines") return bytes;
+	const chunks: Uint8Array[] = [];
+	for (const { startLine, endLine } of resolved.ranges) {
+		if (startLine > starts.length) break;
+		const end = endLine === undefined || endLine >= starts.length ? bytes.length : starts[endLine];
+		chunks.push(bytes.subarray(starts[startLine - 1], end));
+	}
+	return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+}
+
 async function isHostDirectory(hostPath: string): Promise<boolean> {
 	try {
 		return (await fs.stat(hostPath)).isDirectory();
@@ -233,6 +317,11 @@ export interface UrlFileStat {
 	size: number;
 	/** Host modification time; 0 for rendered resources, which have none. */
 	mtimeMs: number;
+	/**
+	 * The URL named no stored JSON value. Bytes are still the `"null"` sentinel.
+	 * Only the search-list split probe treats this as missing.
+	 */
+	absent?: boolean;
 }
 
 export interface InternalUrlFilesystemOptions {
@@ -240,6 +329,32 @@ export interface InternalUrlFilesystemOptions {
 	context: ResolveContext;
 	/** Approval tier the shell command ran under; schemes whose read or write tier exceeds it are refused. */
 	tier: ToolTier;
+	/**
+	 * Receives the text a command wrote to a reply URL (`out://`) once its handle closes, after
+	 * the scheme's handler accepted it. Absent: reply URLs refuse writes (EROFS).
+	 */
+	onReply?: (text: string) => void;
+	/**
+	 * Receives the handler's answer to each write a command made to another handler-written URL
+	 * (`proc://<id>/kill`, `agent://<id>`, …), including refusals: on Unix the shell
+	 * reports only the errno, so this is where the reason surfaces. Absent: such URLs refuse writes
+	 * (EROFS), so search and edit tools never act through a handler.
+	 */
+	onWrite?: (report: UrlWriteReport) => void;
+	/**
+	 * Receives each eligible host text file a command changed, with its
+	 * content before and after: a builtin's write, rename or removal (`sed -i`, `cp`, `mv`, `rm`)
+	 * and a redirection's target, once the command is done with it. Absent: changes are not tracked.
+	 */
+	onFileChange?: (change: ShellFileChange) => void;
+	/**
+	 * Receives each escalation of the run's work through the filesystem, host and URL paths alike:
+	 * `read`, then `write`, then `execute` (a program launched), each at most once and only upward.
+	 * Absent: access is not tracked.
+	 */
+	onAccess?: (access: ShellAccess) => void;
+	/** Tool call the command runs under; handler writes carry its id. */
+	toolCallId?: string;
 }
 
 /**
@@ -251,7 +366,12 @@ export class InternalUrlFilesystem {
 	readonly #router: InternalUrlRouter;
 	readonly #context: ResolveContext;
 	readonly #tier: ToolTier;
-	readonly #handles = new Map<number, VirtualNode>();
+	readonly #onReply: ((text: string) => void) | undefined;
+	readonly #onWrite: ((report: UrlWriteReport) => void) | undefined;
+	readonly #onFileChange: ((change: ShellFileChange) => void) | undefined;
+	readonly #onAccess: ((access: ShellAccess) => void) | undefined;
+	readonly #toolCallId: string | undefined;
+	readonly #handles = new Map<number, VirtualNode | WriteSink>();
 	#nextHandle = 1;
 	/** Sandbox schemes whose session root this run has already created. */
 	readonly #sandboxRoots = new Set<string>();
@@ -265,19 +385,94 @@ export class InternalUrlFilesystem {
 		// Directory nodes never serve their rendered listing, so handlers skip building it.
 		this.#context = { ...options.context, skipDirectoryListing: true };
 		this.#tier = options.tier;
+		this.#onReply = options.onReply;
+		this.#onWrite = options.onWrite;
+		this.#onFileChange = options.onFileChange;
+		this.#onAccess = options.onAccess;
+		this.#toolCallId = options.toolCallId;
 	}
 
 	/** Native shell binding: URL paths reach {@link handle}; host paths stay on the native filesystem. */
 	shellFilesystem(): ShellFilesystem {
+		const onFileChange = this.#onFileChange;
+		const onAccess = this.#onAccess;
 		return {
 			handler: (error, request) =>
 				error ? Promise.resolve({ error: { code: "EIO", message: error.message } }) : this.handle(request),
 			nativeLocalPaths: true,
+			changePrivacy: onFileChange ? getFileChangePrivacy(this.#context) : undefined,
+			onFileChange:
+				onFileChange &&
+				((error, change) => {
+					if (!error) onFileChange(change);
+				}),
+			onAccess:
+				onAccess &&
+				((error, access) => {
+					if (!error) onAccess(access);
+				}),
 		};
+	}
+
+	/** Track native search failures without treating optional ancestor probes as searched files. */
+	searchFilesystem(roots: readonly string[]): { filesystem: ShellFilesystem; failure: () => string | undefined } {
+		const filesystem = this.shellFilesystem();
+		const router = this.#router;
+		const keyOf = (value: string): string => {
+			if (router.canHandle(value)) return value;
+			const normalized = path.normalize(path.resolve(value));
+			return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+		};
+		const scopeRoots = new Map<string, string>();
+		const addRoot = (value: string): void => {
+			const key = keyOf(value);
+			const separator = router.canHandle(value) ? "/" : path.sep;
+			scopeRoots.set(key, key.endsWith(separator) ? key : `${key}${separator}`);
+		};
+		for (const root of roots) addRoot(root);
+		let failure: string | undefined;
+		const handle = filesystem.handler;
+		filesystem.handler = async (error, request) => {
+			let containmentRefusal = false;
+			const response = error
+				? await handle(error, request)
+				: await this.#respond(request, error => {
+						containmentRefusal = error instanceof UrlContainmentError;
+					});
+			const key = request.path === undefined ? undefined : keyOf(request.path);
+			const atRoot = key !== undefined && scopeRoots.has(key);
+			// Ignore optional ancestor probes, never failures at a scan root or inside its tree.
+			let inScope = key === undefined || atRoot;
+			if (!inScope && key !== undefined) {
+				for (const prefix of scopeRoots.values()) {
+					if (key.startsWith(prefix)) {
+						inScope = true;
+						break;
+					}
+				}
+			}
+			if (atRoot && request.op === ShellFsOp.Canonicalize && response.path !== undefined) addRoot(response.path);
+			if (
+				inScope &&
+				response.error &&
+				failure === undefined &&
+				// A refused descendant link is pruned, not searched. Root refusals and real permissions stay fatal.
+				!(containmentRefusal && key !== undefined && !atRoot) &&
+				(atRoot || (response.error.code !== "ENOENT" && response.error.code !== "ENOTDIR"))
+			) {
+				failure = `Cannot search ${request.path ?? "internal URL"}: ${response.error.message}`;
+			}
+			return response;
+		};
+		return { filesystem, failure: () => failure };
 	}
 
 	/** Serve one shell filesystem request; failures come back as errno data. */
 	async handle(request: ShellFsRequest): Promise<ShellFsResponse> {
+		return this.#respond(request);
+	}
+
+	async #respond(request: ShellFsRequest, onError?: (error: unknown) => void): Promise<ShellFsResponse> {
 		// Cleanup of the shell's own temporaries must finish even after the run is cancelled.
 		// Every request of the cleanup view carries the flag (closes of its handles included),
 		// so its handles live and die in the cleanup instance.
@@ -286,11 +481,12 @@ export class InternalUrlFilesystem {
 				context: { ...this.#context, signal: undefined },
 				tier: this.#tier,
 			});
-			return this.#cleanupFs.handle(request);
+			return this.#cleanupFs.#respond(request, onError);
 		}
 		try {
 			return await this.#dispatch(request);
 		} catch (error) {
+			onError?.(error);
 			return { error: this.#errno(error) };
 		}
 	}
@@ -300,9 +496,11 @@ export class InternalUrlFilesystem {
 		try {
 			const node = await this.#node(input, true, false);
 			if (node.kind === "virtual") {
-				return node.directory
+				const stat: UrlFileStat = node.directory
 					? { type: "directory", size: 0, mtimeMs: 0 }
 					: { type: "file", size: node.bytes.length, mtimeMs: 0 };
+				if (node.absent === true) stat.absent = true;
+				return stat;
 			}
 			const stats = await fs.stat(node.path);
 			return {
@@ -334,7 +532,10 @@ export class InternalUrlFilesystem {
 		// Handles are released even after the run is cancelled.
 		if (op === ShellFsOp.Close) {
 			const handle = requireField(request.handle, "handle", op);
-			if (!this.#handles.delete(handle)) throw new UrlFsError("EBADF", `Bad file handle: ${handle}`);
+			const file = this.#handles.get(handle);
+			if (!file) throw new UrlFsError("EBADF", `Bad file handle: ${handle}`);
+			this.#handles.delete(handle);
+			if (file.kind === "sink") await this.#deliver(file);
 			return {};
 		}
 		this.#throwIfAborted();
@@ -369,26 +570,52 @@ export class InternalUrlFilesystem {
 				return this.#open(requireField(request.path, "path", op), requireField(request.open, "open", op));
 			case ShellFsOp.Read: {
 				const file = this.#handle(request.handle);
+				if (file.kind === "sink") throw new UrlFsError("EBADF", `File is not open for reading: ${file.url}`);
 				const start = Number(requireField(request.offset, "offset", op));
 				const end = Math.min(file.bytes.length, start + requireField(request.length, "length", op));
 				return { data: start >= end ? new Uint8Array() : file.bytes.subarray(start, end) };
 			}
-			case ShellFsOp.Write:
-				this.#handle(request.handle);
-				throw new UrlFsError("EBADF", "File is not open for writing");
+			case ShellFsOp.Write: {
+				const file = this.#handle(request.handle);
+				if (file.kind !== "sink") throw new UrlFsError("EBADF", "File is not open for writing");
+				const data = requireField(request.data, "data", op);
+				if (file.overflowed || file.size + data.length > file.maxBytes) {
+					const error = new UrlFsError(
+						"EFBIG",
+						`${schemeOf(file.url)}:// writes are capped at ${file.maxBytes} bytes`,
+					);
+					if (file.overflowed) throw error;
+					// A truncated payload would read as complete; none of it is delivered.
+					file.overflowed = true;
+					file.chunks = [];
+					throw this.#refuseSink(file, error);
+				}
+				// The native side may reuse its buffer once the write is acknowledged.
+				file.chunks.push(Uint8Array.from(data));
+				file.size += data.length;
+				return { written: data.length, offset: file.size };
+			}
 			case ShellFsOp.Flush:
 			case ShellFsOp.Sync:
 				this.#handle(request.handle);
 				return {};
-			case ShellFsOp.FileMetadata:
-				return { metadata: virtualMetadata(this.#handle(request.handle)) };
+			case ShellFsOp.FileMetadata: {
+				const file = this.#handle(request.handle);
+				if (file.kind === "sink") {
+					return { metadata: { fileType: ShellFsFileType.File, size: file.size, mode: SINK_FILE_MODE } };
+				}
+				return { metadata: virtualMetadata(file) };
+			}
 			case ShellFsOp.IsLocked:
 				this.#handle(request.handle);
 				throw new UrlFsError("ENOTSUP", "Rendered resources do not expose advisory locks");
 			case ShellFsOp.SetLen:
 			case ShellFsOp.FileSetTimes:
-			case ShellFsOp.FileSetPermissions:
-				throw this.#readOnly(this.#handle(request.handle));
+			case ShellFsOp.FileSetPermissions: {
+				const file = this.#handle(request.handle);
+				if (file.kind === "sink") throw new UrlFsError("EINVAL", `Write-only handles only append: ${file.url}`);
+				throw this.#readOnly(file);
+			}
 			case ShellFsOp.CreateDir: {
 				// mkdir never follows its final component; `-p` creates missing parents inside the root.
 				const node = await this.#node(requireField(request.path, "path", op), request.recursive === true, true);
@@ -446,15 +673,9 @@ export class InternalUrlFilesystem {
 		if (node.entries) return { entries: Array.from(node.entries, ([name, fileType]) => ({ name, fileType })) };
 		if (node.sourcePath) return { local: node.sourcePath };
 		const { handler } = this.#route(node.url);
-		if (handler?.readDir) {
+		if (handler?.readDirectory) {
 			try {
-				const entries = await handler.readDir(parseInternalUrl(node.url), this.#context);
-				return {
-					entries: entries.map(entry => ({
-						name: entry.name,
-						fileType: entry.isDirectory ? ShellFsFileType.Dir : ShellFsFileType.File,
-					})),
-				};
+				return { entries: await handler.readDirectory(parseInternalUrl(node.url), this.#context) };
 			} catch (error) {
 				const { code, message } = this.#errno(error, node.spec);
 				throw new UrlFsError(code, message);
@@ -473,11 +694,14 @@ export class InternalUrlFilesystem {
 
 	async #open(input: string, open: OpenRequest): Promise<ShellFsResponse> {
 		const create = open.create === true || open.createNew === true;
+		const writes = open.write === true || open.append === true || open.truncate === true || create;
+		if (writes && isUrlPath(input)) {
+			const { spec } = this.#route(input);
+			if (spec.write?.via === "handler") return this.#openSink(input, spec, open);
+		}
 		// O_EXCL never follows a final symlink; every other open does.
 		const node = await this.#node(input, open.createNew !== true, create);
-		if (open.write === true || open.append === true || open.truncate === true || create) {
-			return { local: this.#writablePath(node) };
-		}
+		if (writes) return { local: this.#writablePath(node) };
 		if (node.kind !== "virtual") {
 			// The native handle of a read-only scheme's backing file refuses fd-level mutation too.
 			return this.#writeRefusal(node) ? { local: node.path, readonly: true } : { local: node.path };
@@ -489,22 +713,118 @@ export class InternalUrlFilesystem {
 	}
 
 	/**
+	 * Write-only handle on a handler-written URL. Refused without a consumer for the write (a reply
+	 * sink for `out://`, {@link InternalUrlFilesystemOptions.onWrite} otherwise), for reads, where
+	 * the gate denies the write, and for appends to targets whose content a handler write replaces.
+	 */
+	#openSink(url: string, spec: SchemeSpec, open: OpenRequest): ShellFsResponse {
+		const scheme = schemeOf(url);
+		const sink: WriteSink = {
+			kind: "sink",
+			url,
+			reply: spec.write?.scope === "reply",
+			chunks: [],
+			size: 0,
+			maxBytes: spec.write?.maxBytes ?? Number.POSITIVE_INFINITY,
+			overflowed: false,
+		};
+		if (sink.reply && !this.#onReply) {
+			throw new UrlFsError("EROFS", `${scheme}:// replies reach the user only from a foreground command: ${url}`);
+		}
+		if (!sink.reply && !this.#onWrite) throw this.#readOnly({ url, spec });
+		if (open.read === true) {
+			throw this.#refuseSink(sink, new UrlFsError("EACCES", `${scheme}:// write handles are write-only: ${url}`));
+		}
+		// Reply, process and message channels hold no content, so appending to one is writing to it.
+		if (open.truncate !== true && spec.backing !== "device" && spec.write?.scope !== "coordination") {
+			throw this.#refuseSink(
+				sink,
+				new UrlFsError(
+					"EINVAL",
+					`${scheme}:// writes replace ${url} whole; truncate (>) instead of appending (>>)`,
+				),
+			);
+		}
+		const refusal = this.#tierRefusal(url);
+		if (refusal) throw this.#refuseSink(sink, refusal);
+		const handle = this.#nextHandle++;
+		this.#handles.set(handle, sink);
+		return { handle };
+	}
+
+	/**
+	 * Hand a closed sink's bytes to its scheme's handler as one write. A reply drops blank text and
+	 * then reaches the run's reply sink; any other write reports the handler's answer, and a
+	 * refusal fails the close. An overflowed sink or a cancelled run delivers nothing.
+	 */
+	async #deliver(sink: WriteSink): Promise<void> {
+		if (sink.overflowed || this.#context.signal?.aborted) return;
+		let text: string;
+		try {
+			text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(sink.chunks));
+		} catch {
+			throw this.#refuseSink(
+				sink,
+				new UrlFsError("EINVAL", `${schemeOf(sink.url)}:// writes take UTF-8 text: ${sink.url}`),
+			);
+		}
+		// A handler write's tier is resolved from its payload, which the sink holds only once it closes.
+		const refusal = this.#tierRefusal(sink.url, text);
+		if (refusal) throw this.#refuseSink(sink, refusal);
+		if (sink.reply) {
+			if (text.trim().length === 0) return;
+			await this.#router.write(sink.url, text, this.#writeContext());
+			this.#onReply?.(text);
+			return;
+		}
+		let result: InternalWriteResult | void;
+		try {
+			result = await this.#router.write(sink.url, text, this.#writeContext());
+		} catch (error) {
+			if (this.#context.signal?.aborted) throw error;
+			const { code, message } = this.#errno(error);
+			throw this.#refuseSink(sink, new UrlFsError(code, message));
+		}
+		const answer = result ? result.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n") : "";
+		if (result?.isError === true) {
+			throw this.#refuseSink(sink, new UrlFsError("EIO", answer || `${sink.url} refused the write`));
+		}
+		this.#onWrite?.({ url: sink.url, text: answer, failed: false });
+	}
+
+	/** `error`, after reporting it as the refusal of a non-reply sink's write. */
+	#refuseSink(sink: WriteSink, error: UrlFsError): UrlFsError {
+		if (!sink.reply) this.#onWrite?.({ url: sink.url, text: error.message, failed: true });
+		return error;
+	}
+
+	/** Handler write context: the session's, cancelled by the run's signal, under the command's tool call. */
+	#writeContext(): WriteContext {
+		const { cwd, signal, localProtocolOptions, session } = this.#context;
+		const toolCall = this.#toolCallId === undefined ? undefined : { id: this.#toolCallId };
+		return { cwd, signal, localProtocolOptions, session, toolCall };
+	}
+
+	/**
 	 * Host path backing `input` (URL symlinks followed), for `realpath`/`readlink -f`
-	 * to canonicalize natively; undefined for rendered resources. A missing entry
-	 * backs onto its parent's backing path plus its name, so missing-path modes
-	 * work without creating anything.
+	 * to canonicalize natively and for external programs to receive; undefined for
+	 * rendered resources and for URLs no file-backed handler serves (`https://`,
+	 * MCP resources), which alias nothing. A missing entry backs onto its parent's
+	 * backing path plus its name, so missing-path modes work without creating
+	 * anything; one with no backed parent (an unknown skill) is the caller's error.
 	 */
 	async #backingPath(input: string): Promise<string | undefined> {
+		if (isUrlPath(input) && this.#router.getHandler(schemeOf(input))?.spec.backing !== "file") return undefined;
 		let node: FsNode;
 		try {
 			node = await this.#node(input, true, false);
 		} catch (error) {
 			if (this.#errno(error).code !== "ENOENT") throw error;
-			const route = this.#route(input);
-			const target = parseUrlPath(input, route.spec);
-			if (route.spec.backing !== "file" || target.segments.length === 0) return undefined;
+			const target = parseUrlPath(input, this.#route(input).spec);
+			if (target.segments.length === 0) throw error;
 			const parent = await this.#backingPath(formatUrlPath({ ...target, segments: target.segments.slice(0, -1) }));
-			return parent && path.join(parent, decodeSegment(target.segments[target.segments.length - 1]));
+			if (parent === undefined) throw error;
+			return path.join(parent, decodeSegment(target.segments[target.segments.length - 1]));
 		}
 		return node.kind === "virtual" ? undefined : node.path;
 	}
@@ -569,6 +889,10 @@ export class InternalUrlFilesystem {
 		if (!isUrlPath(input)) return { kind: "native", path: input };
 		if (hops > MAX_SYMLINK_HOPS) throw new UrlFsError("ELOOP", `Too many levels of symbolic links: ${input}`);
 		const route = this.#route(input);
+		if (!create) {
+			const selected = await this.#selectedNode(route, input, follow, hops);
+			if (selected) return selected;
+		}
 		const { handler, spec } = route;
 		const target = parseUrlPath(input, spec);
 		const url = formatUrlPath(target);
@@ -604,16 +928,58 @@ export class InternalUrlFilesystem {
 		} catch (error) {
 			// A symlink holding a URL looks dangling to the host; follow it through this filesystem.
 			if (!(error instanceof UrlContainmentError)) throw error;
+			if (this.#context.containSkillPaths && schemeOf(url) === "skill") throw error;
 			const redirected = await this.#urlSymlinkTarget(route, target);
 			if (redirected === undefined) throw error;
 			return this.#node(redirected, follow, create, hops + 1);
 		}
 		if (located !== null) return { kind: "host", url, spec, path: located };
 		const redirected = await this.#urlSymlinkTarget(route, target);
-		if (redirected !== undefined) return this.#node(redirected, follow, create, hops + 1);
+		if (redirected !== undefined) {
+			if (this.#context.containSkillPaths && schemeOf(url) === "skill") {
+				throw new UrlContainmentError(`Skill link resolves outside its filesystem root: ${url}`);
+			}
+			return this.#node(redirected, follow, create, hops + 1);
+		}
 		if (create) throw this.#readOnly({ url, spec });
 		// No backing file (agent://<id>/<json-path>) or a missing entry: the handler renders it or reports why not.
 		return this.#virtualNode(route, target, url);
+	}
+
+	/**
+	 * The node a URL ending in a read selector names: the selector-free URL's own
+	 * node for `:raw`, a read-only file of the selected lines for a line selector.
+	 * Undefined when `input` ends in neither, or spells an existing entry.
+	 */
+	async #selectedNode(route: Route, input: string, follow: boolean, hops: number): Promise<FsNode | undefined> {
+		const { path: bare, sel } = this.#router.split(input);
+		if (sel === undefined) return undefined;
+		let selector: ParsedSelector;
+		try {
+			selector = parseSel(sel);
+		} catch (error) {
+			throw new UrlFsError("EINVAL", error instanceof Error ? error.message : String(error));
+		}
+		if (selector.kind !== "raw" && selector.kind !== "lines" && selector.kind !== "tail") return undefined;
+		if (await this.#entryExists(route, input)) return undefined;
+		if (selector.kind === "raw") return this.#node(bare, follow, false, hops);
+		const node = await this.#node(bare, true, false, hops);
+		if (node.kind === "virtual" && node.directory) throw new UrlFsError("EISDIR", `Is a directory: ${node.url}`);
+		const bytes = node.kind === "virtual" ? node.bytes : await Bun.file(node.path).bytes();
+		return { kind: "virtual", url: input, spec: route.spec, directory: false, bytes: selectLines(bytes, selector) };
+	}
+
+	/** Whether a file-backed scheme holds an entry spelled exactly `input`. */
+	async #entryExists(route: Route, input: string): Promise<boolean> {
+		if (!route.handler?.locate || route.spec.backing !== "file") return false;
+		try {
+			const located = await this.#locate(route, formatUrlPath(parseUrlPath(input, route.spec)), false);
+			if (located === null) return false;
+			await fs.lstat(located);
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	/**
@@ -659,17 +1025,13 @@ export class InternalUrlFilesystem {
 				return { kind: "virtual", url, spec, directory: true, bytes: new Uint8Array(), entries };
 			}
 		}
-		let resource: InternalResource;
+		let resource: InternalResource<string | Buffer>;
 		try {
 			resource = await this.#router.resolve(url, this.#context);
 		} catch (error) {
-			if (handler || this.#context.signal?.aborted) {
-				const { code, message } = this.#errno(error, spec);
-				throw new UrlFsError(code, message);
-			}
-			// Unregistered schemes only exist as MCP resources: no server offering one means no such file.
-			const message = error instanceof Error ? error.message : String(error);
-			throw new UrlFsError(message.startsWith("MCP resource read error") ? "EIO" : "ENOENT", message);
+			// MCP absence is explicitly ENOENT; discovery, transfer and server errors retain their failure code.
+			const { code, message } = this.#errno(error, spec);
+			throw new UrlFsError(code, message);
 		}
 		if (resource.isDirectory) {
 			return {
@@ -681,7 +1043,14 @@ export class InternalUrlFilesystem {
 				sourcePath: resource.sourcePath,
 			};
 		}
-		return { kind: "virtual", url, spec, directory: false, bytes: Buffer.from(resource.content, "utf-8") };
+		return {
+			kind: "virtual",
+			url,
+			spec,
+			directory: false,
+			bytes: typeof resource.content === "string" ? Buffer.from(resource.content, "utf-8") : resource.content,
+			...(resource.absent === true ? { absent: true } : {}),
+		};
 	}
 
 	#enumerated(scheme: string): Promise<Map<string, string>> {
@@ -738,10 +1107,19 @@ export class InternalUrlFilesystem {
 		if (node.kind === "native") return undefined;
 		if (node.kind === "virtual" || node.spec.write?.via !== "file" || node.spec.immutable)
 			return this.#readOnly(node);
-		const decision = this.#router.writeTier(node.url, undefined, this.#context.session);
-		const scheme = schemeOf(node.url);
+		return this.#tierRefusal(node.url);
+	}
+
+	/**
+	 * Why the write gate refuses writing `content` (unknown before a handle closes) to `url`: a
+	 * denying scheme, or a tier above this command's. Undefined when it allows the write.
+	 */
+	#tierRefusal(url: string, content?: string): UrlFsError | undefined {
+		const session = this.#context.session;
+		const decision = this.#router.writeTier(url, content, session);
+		const scheme = schemeOf(url);
 		if (typeof decision !== "string" && decision.policy === "deny") {
-			return new UrlFsError("EROFS", decision.reason ?? `${scheme}:// is read-only: ${node.url}`);
+			return new UrlFsError("EROFS", decision.reason ?? `${scheme}:// is read-only: ${url}`);
 		}
 		const tier = typeof decision === "string" ? decision : decision.tier;
 		if (TIER_RANK[tier] > TIER_RANK[this.#tier]) {
@@ -758,12 +1136,12 @@ export class InternalUrlFilesystem {
 		return new UrlFsError(
 			"EROFS",
 			node.spec.write?.via === "handler"
-				? `${scheme}:// is written through the write tool, not the shell: ${node.url}`
+				? `${scheme}:// takes only whole writes (a bash redirect or the write tool): ${node.url}`
 				: `${scheme}:// is read-only: ${node.url}`,
 		);
 	}
 
-	#handle(handle: number | undefined): VirtualNode {
+	#handle(handle: number | undefined): VirtualNode | WriteSink {
 		const file = handle === undefined ? undefined : this.#handles.get(handle);
 		if (!file) throw new UrlFsError("EBADF", `Bad file handle: ${handle}`);
 		return file;

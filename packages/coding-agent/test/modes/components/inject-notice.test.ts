@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
-import { InjectNoticeComponent } from "@oh-my-pi/pi-tui/chat/inject-notice";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
+import { afterEach, describe, expect, it } from "bun:test";
+import { signal } from "@oh-my-pi/pi-tui";
+import { createTestTerminal, type TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { setLocale } from "../../../src/i18n";
-import type { ContextInjectionItem } from "@oh-my-pi/pi-tui/chat/context-injection";
-
-const darkTheme = await getThemeByName("dark");
+import type { ContextInjectionItem } from "../../../src/session/transcript/context-injection";
+import { InjectNotice } from "../../../src/ui/transcript/messages/inject-notice";
+import "../../../src/ui/styles/messages";
 
 const AGENTS_MD: ContextInjectionItem = {
 	kind: "context-file",
@@ -13,102 +13,142 @@ const AGENTS_MD: ContextInjectionItem = {
 	detail: "1.2 KB · ~/project/AGENTS.md",
 	preview: "# Project rules\nRun bun check before yielding.\nThird line.",
 };
+const terminals: TestTerminal[] = [];
+afterEach(() => {
+	for (const term of terminals.splice(0)) term.dispose();
+});
 
-function plain(component: InjectNoticeComponent): string {
-	return stripVTControlCharacters(component.render(120).join("\n"));
+function mount(items: readonly ContextInjectionItem[], folded = false) {
+	const model = { items: signal(items), expanded: signal(false), rowsFolded: signal(folded), visible: signal(true) };
+	const term = createTestTerminal(() => ({ main: InjectNotice(model) }), {
+		columns: 120,
+		rows: 100,
+		theme: loadThemeSync("dark"),
+	});
+	terminals.push(term);
+	const rows = () => {
+		term.render();
+		return term.screen().filter(row => row.trim());
+	};
+	return { ...model, term, rows, text: () => rows().join("\n") };
 }
 
-beforeEach(() => {
-	setLocale("en");
-	if (!darkTheme) throw new Error("Failed to load dark theme");
-	setThemeInstance(darkTheme);
-});
-
-afterEach(() => {
-	setLocale(null);
-});
-
-describe("InjectNoticeComponent", () => {
-	it("lists the injected sources with their previews", () => {
-		const component = new InjectNoticeComponent([AGENTS_MD, { kind: "skill", label: "Skills", count: 12 }]);
-		const rendered = plain(component);
-
-		expect(rendered).toContain("Inject");
-		expect(rendered).toContain("2 sources");
-		expect(rendered).toContain("AGENTS.md");
-		expect(rendered).toContain("~/project/AGENTS.md");
-		expect(rendered).toContain("Skills");
-		expect(rendered).toContain("(12)");
-		// Collapsed previews stop at the line budget and advertise the expander.
-		expect(rendered).toContain("# Project rules");
-		expect(rendered).not.toContain("Third line.");
-		expect(rendered).toContain("(ctrl+o to expand)");
+describe("Inject notice nodes", () => {
+	it("discloses sources and their previews without changing the injected text", () => {
+		const notice = mount([AGENTS_MD, { kind: "skill", label: "Skills", count: 12 }]);
+		expect(notice.text()).toContain("AGENTS.md");
+		expect(notice.text()).not.toContain("Third line.");
+		notice.expanded.set(true);
+		const expanded = notice.text();
+		expect(expanded).toContain("~/project/AGENTS.md");
+		expect(expanded).toContain("Skills");
+		for (const line of ["Project rules", "Run bun check before yielding.", "Third line."])
+			expect(expanded).toContain(line);
+		notice.expanded.set(false);
+		expect(notice.text()).not.toContain("Third line.");
+		expect(notice.items.peek()[0]).toBe(AGENTS_MD);
 	});
 
-	it("shows the full preview once expanded", () => {
-		const component = new InjectNoticeComponent([AGENTS_MD]);
-		component.setExpanded(true);
-
-		const rendered = plain(component);
-		expect(rendered).toContain("Third line.");
-		expect(rendered).not.toContain("(ctrl+o to expand)");
+	it("folds source identity and counts distinct origins with a repeated file label", () => {
+		const single = mount([AGENTS_MD], true);
+		expect(single.rows()).toHaveLength(1);
+		expect(single.text()).toContain("AGENTS.md");
+		single.expanded.set(true);
+		expect(single.text()).toContain("~/project/AGENTS.md");
+		const repeated = mount(
+			[
+				{ kind: "context-file", label: "AGENTS.md" },
+				{ kind: "context-file", label: "AGENTS.md", detail: "packages/app" },
+				{ kind: "skill", label: "Skills", count: 2 },
+			],
+			true,
+		);
+		expect(repeated.rows()).toHaveLength(1);
+		expect(repeated.text()).toContain("Inject: AGENTS.md ×2 · Skills");
+		repeated.expanded.set(true);
+		expect(repeated.text()).toContain("packages/app");
+		expect(repeated.items.peek()).toHaveLength(3);
 	});
 
-	it("folds into one Inject row", () => {
-		const single = new InjectNoticeComponent([AGENTS_MD]);
-		single.setToolRowsFolded(true);
-		expect(plain(single).trim()).toBe("Inject: AGENTS.md — 1.2 KB · ~/project/AGENTS.md");
-
-		const several = new InjectNoticeComponent([
-			AGENTS_MD,
-			{ kind: "rulebook", label: "Rulebook", count: 3 },
-			{ kind: "skill", label: "Skills", count: 12 },
-			{ kind: "memory", label: "Memory", detail: "800 B" },
-		]);
-		several.setToolRowsFolded(true);
-		expect(plain(several).trim()).toBe("Inject: AGENTS.md · Rulebook · Skills 1 more");
-
-		// Same-named files from two levels collapse into a count instead of
-		// repeating the name; the remaining name list keeps its order.
-		const repeated = new InjectNoticeComponent([
-			{ kind: "context-file", label: "AGENTS.md" },
-			{ kind: "context-file", label: "AGENTS.md", detail: "packages/app" },
-			{ kind: "skill", label: "Skills", count: 2 },
-		]);
-		repeated.setToolRowsFolded(true);
-		expect(plain(repeated).trim()).toBe("Inject: AGENTS.md ×2 · Skills");
+	it("keeps a long inventory in one width-bounded row and reveals every origin", () => {
+		const notice = mount(
+			[
+				AGENTS_MD,
+				{ kind: "rulebook", label: "Rulebook", count: 3 },
+				{ kind: "skill", label: "Skills", count: 12 },
+				{ kind: "memory", label: "Memory", detail: "800 B" },
+			],
+			true,
+		);
+		notice.term.resize(32, 100);
+		expect(notice.rows()).toHaveLength(1);
+		expect(Bun.stringWidth(notice.rows()[0]!)).toBeLessThanOrEqual(32);
+		notice.term.resize(120, 100);
+		notice.expanded.set(true);
+		for (const label of ["AGENTS.md", "Rulebook", "Skills", "Memory"]) expect(notice.text()).toContain(label);
 	});
 
-	it("merges later sources into the same notice", () => {
-		const component = new InjectNoticeComponent([AGENTS_MD]);
-		component.addItems([{ kind: "skill", label: "Skills", count: 2 }]);
-
-		expect(plain(component)).toContain("2 sources");
-		expect(component.render(120).length).toBeGreaterThan(0);
+	it("merges later sources into the same mounted node without mutating the input", () => {
+		const original = [AGENTS_MD];
+		const notice = mount(original);
+		const node = notice.term.surface.main()[0];
+		notice.items.set([...original, { kind: "skill", label: "Skills", count: 2 }]);
+		expect(notice.text()).toContain("Skills");
+		expect(notice.term.surface.main()[0]).toBe(node);
+		expect(original).toEqual([AGENTS_MD]);
 	});
 
-	it("hides with tool activity and stays hidden for an empty set", () => {
-		const component = new InjectNoticeComponent([AGENTS_MD]);
-		component.setToolActivityVisible(false);
-		expect(component.render(120)).toEqual([]);
-
-		component.setToolActivityVisible(true);
-		expect(component.render(120).length).toBeGreaterThan(0);
-
-		expect(new InjectNoticeComponent([]).render(120)).toEqual([]);
+	it("hides with tool activity and stays hidden for an empty inventory", () => {
+		const notice = mount([AGENTS_MD], true);
+		notice.visible.set(false);
+		expect(notice.rows()).toEqual([]);
+		notice.visible.set(true);
+		expect(notice.rows()).toHaveLength(1);
+		notice.items.set([]);
+		expect(notice.rows()).toEqual([]);
+		expect(mount([], true).rows()).toEqual([]);
+		expect(mount([]).rows()).toEqual([]);
 	});
 
-	it("localizes the label for zh-CN", () => {
+	it("sanitizes model-controlled metadata into one width-bounded folded row", () => {
+		const notice = mount(
+			[{ kind: "context-file", label: "AGENTS.md\u0007\u001b[2J\nunsafe", detail: `path\t${"界".repeat(100)}` }],
+			true,
+		);
+		notice.term.resize(48, 100);
+		expect(notice.rows()).toHaveLength(1);
+		expect(Bun.stringWidth(notice.rows()[0]!)).toBeLessThanOrEqual(48);
+		expect(notice.term.rows().join("\n")).not.toMatch(/\u0007|\u001b\[2J|\t/);
+	});
+
+	it("localizes only UI metadata for Chinese, never the model's injected preview", () => {
 		setLocale("zh-CN");
-		const component = new InjectNoticeComponent([AGENTS_MD, { kind: "rulebook", label: "Rulebook", count: 3 }]);
+		try {
+			const rules: ContextInjectionItem = { kind: "rulebook", label: "Rulebook", count: 3 };
+			const notice = mount([AGENTS_MD, rules]);
+			expect(notice.text()).toContain("规则库");
+			notice.expanded.set(true);
+			expect(notice.text()).toContain("Run bun check before yielding.");
+			notice.expanded.set(false);
+			notice.rowsFolded.set(true);
+			expect(notice.text()).toContain("AGENTS.md");
+			expect(notice.text()).toContain("规则库");
+			expect(rules.label).toBe("Rulebook");
+			expect(AGENTS_MD.preview).toContain("# Project rules");
+		} finally {
+			setLocale(null);
+		}
+	});
 
-		const rendered = plain(component);
-		expect(rendered).toContain("注入");
-		expect(rendered).toContain("共 2 处");
-		expect(rendered).toContain("规则库");
-		expect(rendered).toContain("(3)");
-
-		component.setToolRowsFolded(true);
-		expect(plain(component).trim()).toBe("注入: AGENTS.md · 规则库");
+	it("does not translate a model-controlled label that happens to be a UI key", () => {
+		setLocale("zh-CN");
+		try {
+			const notice = mount([{ kind: "skill", label: "Warning", preview: "Warning: model text" }]);
+			expect(notice.text()).toContain("Warning");
+			notice.expanded.set(true);
+			expect(notice.text()).toContain("Warning: model text");
+		} finally {
+			setLocale(null);
+		}
 	});
 });

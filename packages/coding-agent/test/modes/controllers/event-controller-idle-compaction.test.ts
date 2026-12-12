@@ -1,266 +1,155 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
-import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import type { Component } from "@oh-my-pi/pi-tui";
-import { RecapNotice } from "@oh-my-pi/pi-tui/chat/recap-notice";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { setLocale } from "../../../src/i18n";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import type { Mock } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import { createAssistantMessage } from "../../helpers/agent-session-setup";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { createModeHarness, type ModeHarness } from "../../helpers/tcodingagen19";
+import { drive, driveTurn, elapse, flush, wait } from "../../helpers/fake-clock";
 
-import { cfgCompactionIdleEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { cfgRecapEnabled, cfgRecapIdleSeconds } from "@oh-my-pi/pi-coding-agent/modes/settings";
-
-async function flushMicrotasks(): Promise<void> {
-	for (let i = 0; i < 10; i++) {
-		await Promise.resolve();
-	}
-}
-
-/** `present` stand-in for spies: the controller only hands content over. */
-function recordPresented(_content: Component | readonly Component[]): void {}
-
-function createAssistantMessage(): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text: "done" }],
-		api: "anthropic-messages",
-		provider: "anthropic",
-		model: "claude-sonnet-4-5",
-		usage: {
-			input: 200,
-			output: 10,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 210,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+let h: ModeHarness;
+let controller: EventController;
+let ctx: InteractiveModeContext;
+let announced: Mock<(text: string) => void>;
+beforeEach(async () => {
+	h = await createModeHarness({
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		agent: { getApiKey: () => "test-key", streamFn: createMockModel({ responses: [{ content: ["done"] }] }).stream },
+		sessionManager: dir => {
+			const manager = SessionManager.inMemory(dir);
+			manager.setRecapJournalPath(`${dir}/history.db`);
+			return manager;
 		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
-
-function createContext(
-	options: {
-		goalObjective?: string;
-		isCompacting?: boolean;
-		isStreaming?: boolean;
-		runIdleCompaction?: AgentSession["runIdleCompaction"];
-		runEphemeralTurn?: AgentSession["runEphemeralTurn"];
-		present?: InteractiveModeContext["present"];
-		sessionName?: string;
-		todoPhases?: InteractiveModeContext["todoPhases"];
-	} = {},
-) {
-	const runIdleCompaction = options.runIdleCompaction ?? (async () => {});
-	const runEphemeralTurn =
-		options.runEphemeralTurn ?? (async () => ({ replyText: "", assistantMessage: createAssistantMessage() }));
-	const goalState: GoalModeState | undefined = options.goalObjective
-		? {
-				enabled: true,
-				mode: "active",
-				goal: {
-					id: "goal-test",
-					objective: options.goalObjective,
-					status: "active",
-					tokensUsed: 0,
-					timeUsedSeconds: 0,
-					createdAt: 0,
-					updatedAt: 0,
-				},
-			}
-		: undefined;
-	return createInteractiveModeContext({
-		sessionManager: { getSessionName: () => options.sessionName },
-		todoPhases: options.todoPhases ?? [],
-		...(options.present ? { present: options.present } : {}),
-		session: {
-			isCompacting: options.isCompacting ?? false,
-			isStreaming: options.isStreaming ?? false,
-			runIdleCompaction,
-			runEphemeralTurn,
-			model: { provider: "anthropic", id: "claude-sonnet-4-5" },
-			messages: [createAssistantMessage()],
-			getContextUsage: () => ({ tokens: 210, contextWindow: 1_000, percent: 21 }),
-			getGoalModeState: () => goalState,
-		},
-	});
-}
-
-describe("EventController idle compaction teardown", () => {
-	beforeEach(async () => {
-		setLocale("en");
-		await initTheme();
-		resetSettingsForTest();
-		await Settings.init({
-			inMemory: true,
-			overrides: {
+		session: () => ({
+			sideStreamFn: createMockModel({ handler: { content: ["local side reply"] } }).stream,
+			settings: Settings.isolated({
+				"completion.notify": "off",
+				"recap.enabled": false,
+				"compaction.enabled": false,
 				"compaction.idleEnabled": true,
 				"compaction.idleThresholdTokens": 100,
 				"compaction.idleTimeoutSeconds": 60,
-			},
-		});
-		vi.useFakeTimers();
+				"compaction.idleMethodOrder": ["remote"],
+				"compaction.remoteEndpoint": "https://example.test/compact",
+			}),
+		}),
+	});
+	await h.session.sessionManager.setSessionName("Idle maintenance fixture", "user");
+	ctx = createInteractiveModeContext({
+		session: h.session,
+		sessionManager: h.session.sessionManager,
+		settings: h.session.settings,
+	});
+	controller = new EventController(ctx);
+	announced = vi.fn((text: string) => controller.presentIdleRecap(text));
+	h.session.enableIdleMaintenance({ isBlocked: () => false, onRecap: announced });
+	vi.spyOn(h.session, "getContextUsage").mockReturnValue({ tokens: 210, contextWindow: 1000, percent: 21 });
+	vi.useFakeTimers();
+});
+afterEach(async () => {
+	controller.dispose();
+	ctx.shell.transcript.clear();
+	vi.useRealTimers();
+	closeSessionIndex();
+	await h.dispose();
+});
+
+async function finishRun(): Promise<void> {
+	await driveTurn(h.session, h.session.prompt("finish this run", { expandPromptTemplates: false }));
+	await wait(h.session.waitForRunEnd());
+	await flush();
+}
+
+describe("session-owned idle maintenance", () => {
+	it("cancels an armed idle compaction on session disposal", async () => {
+		const compact = vi.spyOn(h.session, "runIdleCompaction").mockResolvedValue();
+		await finishRun();
+		await drive(h.session.dispose());
+		await elapse(60_000);
+		expect(compact).not.toHaveBeenCalled();
 	});
 
-	afterEach(() => {
-		setLocale(null);
-		vi.useRealTimers();
-		vi.restoreAllMocks();
-		resetSettingsForTest();
+	it("arms idle compaction when enabled after the run has become quiet", async () => {
+		h.session.settings.override("compaction.idleEnabled", false);
+		const compact = vi.spyOn(h.session, "runIdleCompaction").mockResolvedValue();
+		await finishRun();
+		await elapse(60_000);
+		expect(compact).not.toHaveBeenCalled();
+		h.session.settings.override("compaction.idleEnabled", true);
+		h.session.refreshIdleMaintenance();
+		await flush();
+		await elapse(60_000);
+		expect(compact).toHaveBeenCalledTimes(1);
 	});
 
-	it("cancels scheduled idle compaction when disposed", async () => {
-		const runIdleCompaction = vi.fn(async () => {});
-		const context = createContext({ runIdleCompaction });
-
-		const controller = new EventController(context);
-		await controller.handleEvent({ type: "agent_end", messages: [createAssistantMessage()] });
-		controller.dispose();
-		vi.advanceTimersByTime(60_000);
-
-		expect(runIdleCompaction).not.toHaveBeenCalled();
+	it("arms a recap enabled mid-idle and never repeats it within the same quiet stretch", async () => {
+		h.session.settings.override("compaction.idleEnabled", false);
+		h.session.settings.override("recap.idleSeconds", 60);
+		const recap = vi
+			.spyOn(h.session, "runEphemeralTurn")
+			.mockResolvedValue({ replyText: "Recap body.", assistantMessage: createAssistantMessage("done") });
+		await finishRun();
+		h.session.settings.override("recap.enabled", true);
+		h.session.refreshIdleMaintenance();
+		await flush();
+		await elapse(60_000);
+		expect(recap).toHaveBeenCalledTimes(1);
+		expect(announced).toHaveBeenCalledWith("Recap body.");
+		h.session.settings.override("recap.idleSeconds", 90);
+		h.session.refreshIdleMaintenance();
+		await flush();
+		await elapse(90_000);
+		expect(recap).toHaveBeenCalledTimes(1);
 	});
 
-	it("arms idle compaction when it is enabled after the turn becomes idle", async () => {
-		resetSettingsForTest();
-		await Settings.init({
-			inMemory: true,
-			overrides: {
-				"compaction.idleThresholdTokens": 100,
-				"compaction.idleTimeoutSeconds": 60,
-			},
-		});
-		const runIdleCompaction = vi.fn();
-		const context = createContext({ runIdleCompaction });
-		const controller = new EventController(context);
-		await controller.handleEvent({ type: "agent_end", messages: [createAssistantMessage()] });
-
-		cfgCompactionIdleEnabled.set(settings, true);
-		controller.refreshIdleCompactionTimer();
-		vi.advanceTimersByTime(60_000);
-
-		expect(runIdleCompaction).toHaveBeenCalledTimes(1);
-		controller.dispose();
-	});
-
-	it("arms the idle recap when enabled mid-idle and never re-delivers a shown recap", async () => {
-		resetSettingsForTest();
-		await Settings.init({
-			inMemory: true,
-			overrides: {
-				"compaction.idleEnabled": false,
-				"completion.notify": "off",
-				"recap.enabled": false,
-				"recap.idleSeconds": 60,
-			},
-		});
-		const runEphemeralTurn = vi.fn(async () => ({
-			replyText: "Recap body.",
-			assistantMessage: createAssistantMessage(),
-		}));
-		const context = createContext({ runEphemeralTurn });
-		const controller = new EventController(context);
-		await controller.handleEvent({ type: "agent_end", messages: [createAssistantMessage()] });
-
-		cfgRecapEnabled.override(settings, true);
-		controller.refreshIdleRecapTimer();
-		vi.advanceTimersByTime(60_000);
-		await flushMicrotasks();
-		expect(runEphemeralTurn).toHaveBeenCalledTimes(1);
-
-		// Same idle window: a later setting change must not schedule a second recap.
-		cfgRecapIdleSeconds.override(settings, 90);
-		controller.refreshIdleRecapTimer();
-		vi.advanceTimersByTime(90_000);
-		await flushMicrotasks();
-		expect(runEphemeralTurn).toHaveBeenCalledTimes(1);
-		controller.dispose();
-	});
-
-	it("emits an LLM-generated recap after the default four-minute delay", async () => {
-		resetSettingsForTest();
-		await Settings.init({
-			inMemory: true,
-			overrides: {
-				"compaction.idleEnabled": false,
-				"completion.notify": "off",
-			},
-		});
-		const present = vi.fn(recordPresented);
-		let capturedPrompt = "";
-		const runEphemeralTurn = vi.fn(async (args: { promptText: string; signal?: AbortSignal }) => {
-			capturedPrompt = args.promptText;
-			return {
-				replyText: "Reworking the login flow; auth suite passes. Next: wire the focused token-refresh test.",
-				assistantMessage: createAssistantMessage(),
-			};
-		});
-		const context = createContext({
-			sessionName: "Fix login flow",
-			present,
-			runEphemeralTurn,
-			todoPhases: [{ name: "Work", tasks: [{ content: "Wire focused tests", status: "pending" }] }],
-		});
-
-		const controller = new EventController(context);
-		await controller.handleEvent({ type: "agent_end", messages: [createAssistantMessage()] });
-		vi.advanceTimersByTime(239_999);
-		expect(runEphemeralTurn).not.toHaveBeenCalled();
-
-		vi.advanceTimersByTime(1);
-		await flushMicrotasks();
-
-		expect(runEphemeralTurn).toHaveBeenCalledTimes(1);
-		// Live goal/title and the active todo task anchor the recap prompt the snapshot can't guarantee.
-		expect(capturedPrompt).toContain("Fix login flow");
-		expect(capturedPrompt).toContain("Wire focused tests");
-
-		const notice = present.mock.calls
-			.map(([content]) => content)
-			.find((content): content is RecapNotice => content instanceof RecapNotice);
-		expect(notice?.render(200).map(line => Bun.stripANSI(line).trim())).toEqual([
-			"",
-			"※ recap: Reworking the login flow; auth suite passes. Next: wire the focused token-refresh test.",
+	it("presents the generated recap after its configured idle delay with live title and todo context", async () => {
+		h.session.settings.override("compaction.idleEnabled", false);
+		h.session.settings.override("recap.enabled", true);
+		h.session.settings.override("recap.idleSeconds", 60);
+		await h.session.sessionManager.setSessionName("Fix login flow", "user");
+		vi.spyOn(h.session, "getTodoPhases").mockReturnValue([
+			{ name: "Work", tasks: [{ content: "Wire focused tests", status: "pending" }] },
 		]);
-		controller.dispose();
+		const recap = vi.spyOn(h.session, "runEphemeralTurn").mockResolvedValue({
+			replyText: "Reworking login; next wire the focused test.",
+			assistantMessage: createAssistantMessage("done"),
+		});
+		await finishRun();
+		await elapse(59_999);
+		expect(recap).not.toHaveBeenCalled();
+		await elapse(1);
+		expect(recap).toHaveBeenCalledTimes(1);
+		expect(recap.mock.calls[0]?.[0].promptText).toContain("Fix login flow");
+		expect(recap.mock.calls[0]?.[0].promptText).toContain("Wire focused tests");
+		expect(
+			renderTranscript(ctx, 200).filter(row => row.includes("Reworking login; next wire the focused test.")),
+		).toHaveLength(1);
 	});
 
-	it("aborts the in-flight recap and drops its late reply when disposed", async () => {
-		resetSettingsForTest();
-		await Settings.init({
-			inMemory: true,
-			overrides: {
-				"compaction.idleEnabled": false,
-				"completion.notify": "off",
-			},
+	it("aborts an in-flight recap on disposal and never announces or journals its late reply", async () => {
+		h.session.settings.override("compaction.idleEnabled", false);
+		h.session.settings.override("recap.enabled", true);
+		const reply = Promise.withResolvers<{ replyText: string; assistantMessage: AssistantMessage }>();
+		let signal: AbortSignal | undefined;
+		vi.spyOn(h.session, "runEphemeralTurn").mockImplementation(options => {
+			signal = options.signal;
+			return reply.promise;
 		});
-		const { promise, resolve } = Promise.withResolvers<{ replyText: string; assistantMessage: AssistantMessage }>();
-		let receivedSignal: AbortSignal | undefined;
-		const runEphemeralTurn = vi.fn((args: { promptText: string; signal?: AbortSignal }) => {
-			receivedSignal = args.signal;
-			return promise;
-		});
-		const present = vi.fn(recordPresented);
-		const context = createContext({ sessionName: "Fix login flow", present, runEphemeralTurn });
-
-		const controller = new EventController(context);
-		await controller.handleEvent({ type: "agent_end", messages: [createAssistantMessage()] });
-		vi.advanceTimersByTime(240_000);
-		await flushMicrotasks();
-
-		expect(runEphemeralTurn).toHaveBeenCalledTimes(1);
-		expect(receivedSignal?.aborted).toBe(false);
-
-		controller.dispose();
-		expect(receivedSignal?.aborted).toBe(true);
-
-		// A reply that lands after cancellation must not paint a stale recap.
-		resolve({ replyText: "stale recap", assistantMessage: createAssistantMessage() });
-		await flushMicrotasks();
-		expect(present.mock.calls.some(([content]) => content instanceof RecapNotice)).toBe(false);
+		const journal = vi.spyOn(h.session.sessionManager, "recordRecap");
+		await finishRun();
+		await elapse(240_000);
+		expect(signal?.aborted).toBe(false);
+		await drive(h.session.dispose());
+		expect(signal?.aborted).toBe(true);
+		reply.resolve({ replyText: "stale recap", assistantMessage: createAssistantMessage("done") });
+		await flush();
+		expect(announced).not.toHaveBeenCalled();
+		expect(journal).not.toHaveBeenCalled();
+		expect(renderTranscript(ctx).join("\n")).not.toContain("stale recap");
 	});
 });

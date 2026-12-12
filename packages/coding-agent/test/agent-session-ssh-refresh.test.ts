@@ -1,22 +1,28 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { parseInternalUrl, SshProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { addSSHHost } from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
 import * as connectionManager from "@oh-my-pi/pi-coding-agent/ssh/connection-manager";
 import * as fileTransfer from "@oh-my-pi/pi-coding-agent/ssh/file-transfer";
 import * as sshExecutor from "@oh-my-pi/pi-coding-agent/ssh/ssh-executor";
 import { loadSshTool, loadSshTransferTool, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { type XdevState, xdevEntries } from "@oh-my-pi/pi-coding-agent/tools/xdev";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { type ToolCommandState, toolCommandEntries } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { getAgentDir, getSSHConfigPath, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 function createModel(): Model<"openai-responses"> {
@@ -78,7 +84,7 @@ interface CreateSessionOptions {
 	initialTools?: AgentTool[];
 	registryTools?: AgentTool[];
 	requestedToolNames?: ReadonlySet<string>;
-	xdev?: XdevState;
+	toolCommands?: ToolCommandState;
 	reloadSshTool?: () => Promise<Tool | null>;
 	reloadSshTransferTool?: () => Promise<Tool | null>;
 	asyncJobManager?: AsyncJobManager;
@@ -86,11 +92,11 @@ interface CreateSessionOptions {
 	agentScopeId?: string;
 }
 
-function createTestXdevState(): XdevState {
+function createTestToolCommandState(): ToolCommandState {
 	return {
 		tools: new Map(),
 		mountedNames: new Set(),
-		builtInNames: new Set(),
+		builtInNames: new Set(["bash"]),
 		isActive: () => true,
 	};
 }
@@ -99,8 +105,9 @@ describe("AgentSession SSH transfer refresh", () => {
 	const tempDirs: TempDir[] = [];
 	const homeDirs: TempDir[] = [];
 	const sessions: AgentSession[] = [];
+	const authStores: AuthStorage[] = [];
 	const originalAgentDir = getAgentDir();
-	let homedirSpy: ReturnType<typeof spyOn>;
+	let homedirSpy: Mock<typeof os.homedir>;
 
 	beforeEach(() => {
 		const agentDir = TempDir.createSync("@pi-ssh-refresh-agent-");
@@ -113,10 +120,13 @@ describe("AgentSession SSH transfer refresh", () => {
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
+		for (const auth of authStores.splice(0)) auth.close();
 		homedirSpy.mockRestore();
+		closeModelCache(path.join(getAgentDir(), "models.db"));
+		AgentStorage.close(path.join(getAgentDir(), "agent.db"));
 		setAgentDir(originalAgentDir);
-		for (const tempDir of tempDirs.splice(0)) tempDir.removeSync();
-		for (const homeDir of homeDirs.splice(0)) homeDir.removeSync();
+		for (const tempDir of tempDirs.splice(0)) await tempDir.remove();
+		for (const homeDir of homeDirs.splice(0)) await homeDir.remove();
 		resetCapabilities();
 	});
 
@@ -130,10 +140,12 @@ describe("AgentSession SSH transfer refresh", () => {
 			getSessionFile: () => sessionManager.getSessionFile() ?? null,
 			getSessionSpawns: () => "*",
 		};
-		const initialTools = options.initialTools ?? [];
+		const nativeBash = options.toolCommands ? new BashTool(toolSession) : undefined;
+		const initialTools: AgentTool<any>[] = [...(nativeBash ? [nativeBash] : []), ...(options.initialTools ?? [])];
 		const registryTools = options.registryTools ?? initialTools;
-		const toolRegistry = options.xdev?.tools ?? new Map(registryTools.map(tool => [tool.name, tool]));
-		if (options.xdev) {
+		const toolRegistry =
+			options.toolCommands?.tools ?? new Map<string, AgentTool<any>>(registryTools.map(tool => [tool.name, tool]));
+		if (options.toolCommands) {
 			for (const tool of registryTools) toolRegistry.set(tool.name, tool);
 		}
 		const agent = new Agent({
@@ -156,19 +168,26 @@ describe("AgentSession SSH transfer refresh", () => {
 				if (options.requestedToolNames && !options.requestedToolNames.has("ssh_transfer")) return null;
 				return loadSshTransferTool(toolSession);
 			});
+		const commandState: ToolCommandState | undefined = options.toolCommands
+			? { ...options.toolCommands, isActive: name => agent.state.tools.some(tool => tool.name === name) }
+			: undefined;
+		const auth = createInMemoryAuthStorage();
+		authStores.push(auth);
+		const modelRegistry = new ModelRegistry(auth, path.join(getAgentDir(), "models.yml"));
 		const session = new AgentSession({
 			agent,
 			sessionManager,
 			settings,
-			modelRegistry: {} as never,
+			modelRegistry,
+			builtInToolNames: nativeBash ? ["bash"] : [],
 			asyncJobManager: options.asyncJobManager,
 			agentId: options.agentId,
 			agentScopeId: options.agentScopeId,
 			toolRegistry,
 			reloadSshTool,
 			reloadSshTransferTool,
-			getXdevToolEntries: () => (options.xdev ? xdevEntries(options.xdev) : []),
-			xdev: options.xdev,
+			getToolCommandEntries: () => (commandState ? toolCommandEntries(commandState) : []),
+			toolCommands: commandState,
 			rebuildSystemPrompt: async (toolNames, tools) => ({
 				systemPrompt: toolNames.map(name => `${name}:${tools.get(name)?.description ?? ""}`),
 			}),
@@ -180,11 +199,11 @@ describe("AgentSession SSH transfer refresh", () => {
 		return session;
 	}
 
-	it("refreshes mounted xd:// SSH devices after session SSH CRUD", async () => {
-		const tempDir = TempDir.createSync("@pi-ssh-xdev-refresh-");
+	it("refreshes mounted SSH tool commands after session SSH CRUD", async () => {
+		const tempDir = TempDir.createSync("pi-ssh-commands-refresh-");
 		tempDirs.push(tempDir);
-		const xdev = createTestXdevState();
-		const session = createSession(tempDir.path(), { xdev });
+		const commands = createTestToolCommandState();
+		const session = createSession(tempDir.path(), { toolCommands: commands });
 
 		await session.mutateSessionSshConfig({
 			operation: "upsert",
@@ -192,15 +211,15 @@ describe("AgentSession SSH transfer refresh", () => {
 			config: { host: "192.0.2.50", username: "session-user", password: "secret" },
 		});
 
-		expect(xdev.tools.get("ssh")?.description).toContain("ephemeral (192.0.2.50)");
-		expect(xdev.tools.get("ssh_transfer")?.description).toContain("ephemeral (192.0.2.50)");
-		expect(session.getMountedXdevToolNames()).toEqual(expect.arrayContaining(["ssh", "ssh_transfer"]));
+		expect(commands.tools.get("ssh")?.description).toContain("ephemeral (192.0.2.50)");
+		expect(commands.tools.get("ssh_transfer")?.description).toContain("ephemeral (192.0.2.50)");
+		expect(session.getMountedToolCommandNames()).toEqual(expect.arrayContaining(["ssh", "ssh_transfer"]));
 		expect(session.getActiveToolNames()).not.toContain("ssh");
 		expect(session.getActiveToolNames()).not.toContain("ssh_transfer");
 
 		await session.mutateSessionSshConfig({ operation: "delete", name: "ephemeral" });
-		expect(xdev.tools.get("ssh_transfer")?.description ?? "").not.toContain("ephemeral");
-		expect(xdev.tools.get("ssh")?.description ?? "").not.toContain("ephemeral");
+		expect(commands.tools.get("ssh_transfer")?.description ?? "").not.toContain("ephemeral");
+		expect(commands.tools.get("ssh")?.description ?? "").not.toContain("ephemeral");
 	});
 
 	it("refreshes loaded SSH command and transfer targets after OpenSSH config changes", async () => {
@@ -225,7 +244,7 @@ describe("AgentSession SSH transfer refresh", () => {
 		const toolSession: ToolSession = {
 			cwd: home,
 			hasUI: false,
-			settings: Settings.isolated({ "async.enabled": false }),
+			settings: Settings.isolated(),
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 		};
@@ -342,10 +361,10 @@ describe("AgentSession SSH transfer refresh", () => {
 	});
 
 	it("preserves configured passwords in mounted session aliases without exposing them in descriptions", async () => {
-		const tempDir = TempDir.createSync("@pi-ssh-xdev-password-");
+		const tempDir = TempDir.createSync("pi-ssh-commands-password-");
 		tempDirs.push(tempDir);
-		const xdev = createTestXdevState();
-		const session = createSession(tempDir.path(), { xdev });
+		const commands = createTestToolCommandState();
+		const session = createSession(tempDir.path(), { toolCommands: commands });
 		const password = "session-ssh-password-sentinel";
 		await session.mutateSessionSshConfig({
 			operation: "upsert",
@@ -355,39 +374,33 @@ describe("AgentSession SSH transfer refresh", () => {
 
 		const hosts = await session.getSessionSshHosts();
 		expect(hosts).toContainEqual(expect.objectContaining({ name: "prod", password }));
-		expect(xdev.tools.get("ssh")?.description).toContain("prod (192.0.2.60)");
-		expect(xdev.tools.get("ssh")?.description).not.toContain(password);
+		expect(commands.tools.get("ssh")?.description).toContain("prod (192.0.2.60)");
+		expect(commands.tools.get("ssh")?.description).not.toContain(password);
 	});
 
-	it("keeps mounted SSH devices tracked across tool repartitioning", async () => {
-		const tempDir = TempDir.createSync("@pi-ssh-xdev-repartition-");
+	it("keeps mounted SSH tool commands tracked across tool repartitioning", async () => {
+		const tempDir = TempDir.createSync("pi-ssh-commands-repartition-");
 		tempDirs.push(tempDir);
-		const xdev = createTestXdevState();
-		const session = createSession(tempDir.path(), { xdev });
+		const commands = createTestToolCommandState();
+		const session = createSession(tempDir.path(), { toolCommands: commands });
 
 		await session.mutateSessionSshConfig({
 			operation: "upsert",
 			name: "ephemeral",
 			config: { host: "192.0.2.51" },
 		});
-		expect(session.getMountedXdevToolNames()).toContain("ssh");
-		expect(session.getMountedXdevToolNames()).toContain("ssh_transfer");
+		expect(session.getMountedToolCommandNames()).toContain("ssh");
+		expect(session.getMountedToolCommandNames()).toContain("ssh_transfer");
 
-		const notices: string[] = [];
-		session.subscribe(event => {
-			if (event.type === "notice" && event.source === "xdev") notices.push(event.message);
-		});
 		await session.setActiveToolsByName(session.getEnabledToolNames());
 
-		expect(xdev.tools.get("ssh")).toBeDefined();
-		expect(xdev.tools.get("ssh_transfer")).toBeDefined();
-		expect(session.getMountedXdevToolNames()).toContain("ssh");
-		expect(session.getMountedXdevToolNames()).toContain("ssh_transfer");
-		expect(notices).not.toContain("xd://: unmounted ssh");
-		expect(notices).not.toContain("xd://: unmounted ssh_transfer");
+		expect(commands.tools.get("ssh")).toBeDefined();
+		expect(commands.tools.get("ssh_transfer")).toBeDefined();
+		expect(session.getMountedToolCommandNames()).toContain("ssh");
+		expect(session.getMountedToolCommandNames()).toContain("ssh_transfer");
 	});
 
-	it("refreshes top-level SSH tools when xd:// is disabled", async () => {
+	it("refreshes top-level SSH tools without the native command host", async () => {
 		const tempDir = TempDir.createSync("@pi-ssh-top-level-refresh-");
 		tempDirs.push(tempDir);
 		const session = createSession(tempDir.path());
@@ -650,7 +663,12 @@ describe("AgentSession SSH transfer refresh", () => {
 		const manager = new AsyncJobManager({ onJobComplete: async () => {} });
 		const agentScopeId = "ssh-transfer-progress-scope";
 		const agentId = "Main";
-		const session = createSession(tempDir.path(), { asyncJobManager: manager, agentId, agentScopeId });
+		const session = createSession(tempDir.path(), {
+			toolCommands: createTestToolCommandState(),
+			asyncJobManager: manager,
+			agentId,
+			agentScopeId,
+		});
 		const release = Promise.withResolvers<void>();
 		const publishProgress = Promise.withResolvers<void>();
 		const toolCallId = "mounted-ssh-transfer";
@@ -678,57 +696,71 @@ describe("AgentSession SSH transfer refresh", () => {
 			},
 			{ toolCallId, ownerId: agentId, scopeId: agentScopeId },
 		);
+		manager.watchJobs([jobId]);
 		const events: AgentSessionEvent[] = [];
 		const unsubscribe = session.subscribe(event => events.push(event));
 		const published = waitForSessionEvent(
 			session,
 			event => event.type === "tool_execution_end" && event.toolCallId === toolCallId,
 		);
+		const started = waitForSessionEvent(
+			session,
+			event => event.type === "async_job_update" && event.job.id === jobId && event.job.status === "running",
+		);
 
-		session.agent.emitExternalEvent({
-			type: "tool_execution_end",
-			toolCallId,
-			toolName: "write",
-			result: {
-				content: [{ type: "text", text: "Background upload started." }],
-				details: {
-					xdev: {
-						tool: "ssh_transfer",
-						mode: "execute",
-						args: {
-							op: "upload",
-							host: "fixture",
-							local_path: "/tmp/blob.bin",
-							remote_path: "/srv/blob.bin",
-							async: true,
-						},
-						inner: { async: { state: "running", jobId, type: "ssh_transfer" } },
+		try {
+			session.agent.emitExternalEvent({
+				type: "tool_execution_end",
+				toolCallId,
+				toolName: "bash",
+				result: {
+					content: [{ type: "text", text: "Background upload started." }],
+					details: {
+						toolCommands: [
+							{
+								tool: "ssh_transfer",
+								mode: "execute",
+								exitCode: 0,
+								args: {
+									op: "upload",
+									host: "fixture",
+									local_path: "/tmp/blob.bin",
+									remote_path: "/srv/blob.bin",
+									async: true,
+								},
+								inner: { async: { state: "running", jobId, type: "ssh_transfer" } },
+							},
+						],
 					},
 				},
-			},
-		});
+			});
 
-		await published;
-		await Promise.resolve();
-		expect(events.find(event => event.type === "async_job_update")).toMatchObject({
-			type: "async_job_update",
-			job: { id: jobId, toolCallId, type: "ssh_transfer", status: "running" },
-		});
-		const progressed = waitForSessionEvent(
-			session,
-			event => event.type === "async_job_update" && event.job.progress?.details?.transferredBytes === 50,
-		);
-		publishProgress.resolve();
-		expect(await progressed).toMatchObject({
-			type: "async_job_update",
-			job: {
-				id: jobId,
-				progress: { details: { transferredBytes: 50, percent: 50 } },
-			},
-		});
-		unsubscribe();
-
-		release.resolve();
-		await manager.getJob(jobId)?.promise;
+			await published;
+			expect(await started).toMatchObject({
+				type: "async_job_update",
+				job: { id: jobId, toolCallId, type: "ssh_transfer", status: "running" },
+			});
+			expect(events.findIndex(event => event.type === "tool_execution_end")).toBeLessThan(
+				events.findIndex(event => event.type === "async_job_update"),
+			);
+			const progressed = waitForSessionEvent(
+				session,
+				event => event.type === "async_job_update" && event.job.progress?.details?.transferredBytes === 50,
+			);
+			publishProgress.resolve();
+			expect(await progressed).toMatchObject({
+				type: "async_job_update",
+				job: {
+					id: jobId,
+					progress: { details: { transferredBytes: 50, percent: 50 } },
+				},
+			});
+		} finally {
+			unsubscribe();
+			publishProgress.resolve();
+			release.resolve();
+			await manager.getJob(jobId)?.promise;
+			await manager.dispose();
+		}
 	});
 });

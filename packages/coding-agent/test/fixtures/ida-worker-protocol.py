@@ -7,16 +7,45 @@ import signal
 import sys
 import tempfile
 import types
+import socket
 
 # Only the SDK import surface is replaced; dispatch, exec, framing and signals
 # use the production worker and the subprocess's real file descriptors.
 for name in (
     "idapro", "ida_domain", "ida_domain.database", "ida_domain.strings", "ida_domain.xrefs",
     "ida_auto", "ida_bytes", "ida_funcs", "ida_hexrays", "ida_idaapi",
-    "ida_idp", "ida_lines", "ida_loader", "ida_nalt", "ida_name",
+    "ida_idp", "ida_lines", "ida_loader", "ida_nalt", "ida_name", "ida_pro",
     "ida_segment", "ida_typeinf", "ida_ua", "ida_xref", "idautils",
 ):
     sys.modules[name] = types.ModuleType(name)
+sys.modules["ida_pro"].IDA_SDK_VERSION = 940
+
+
+class Function:
+    def __init__(self, start_ea, end_ea):
+        self.start_ea = start_ea
+        self.end_ea = end_ea
+
+    def size(self):
+        return self.end_ea - self.start_ea
+
+
+sdk_functions = []
+
+
+def get_func(ea):
+    return next((func for func in sdk_functions if func.start_ea <= ea < func.end_ea), None)
+
+
+def getn_func(index):
+    return sdk_functions[index] if 0 <= index < len(sdk_functions) else None
+
+
+# The worker captures these SDK bindings at import; later requests share their types and table.
+sys.modules["ida_funcs"].func_t = Function
+sys.modules["ida_funcs"].get_func = get_func
+sys.modules["ida_funcs"].getn_func = getn_func
+sys.modules["ida_funcs"].get_func_qty = lambda: len(sdk_functions)
 sys.modules["ida_domain"].Database = object
 sys.modules["ida_domain.database"].IdaCommandOptions = object
 sys.modules["ida_domain.strings"].StringListConfig = types.SimpleNamespace
@@ -29,36 +58,73 @@ mode = sys.argv[2]
 if mode != "posix" and hasattr(signal, "pthread_sigmask"):
     del signal.pthread_sigmask
 
-spec = importlib.util.spec_from_file_location("ida_worker", sys.argv[1])
+worker_path = sys.argv[1]
+endpoint_dir = tempfile.TemporaryDirectory(prefix="ida-protocol-")
+sys.argv = [worker_path, "--port-file", endpoint_dir.name + "/port"]
+spec = importlib.util.spec_from_file_location("ida_worker", worker_path)
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
-protocol = worker._proto
+protocol = sys.stdout
+worker._listener.close()
+endpoint_dir.cleanup()
 
 
-class InterruptedOutput:
-    def __init__(self, target, fail_flush=False):
-        self.target = target
-        self.fail_flush = fail_flush
+class InterruptedSocket:
+    def __init__(self, fail=False, replacement=None):
+        self.socket, self.peer = socket.socketpair()
+        self.fail = fail
+        self.replacement = replacement
         self.flushed = False
+        self.closed = False
+        self.attempts = 0
+        if fail:
+            self.peer.close()
 
-    def write(self, data):
-        middle = len(data) // 2
-        self.target.write(data[:middle])
+    def sendall(self, data):
+        self.attempts += 1
+        if self.replacement is not None:
+            worker._conn = self.replacement
         signal.raise_signal(signal.SIGINT)
-        self.target.write(data[middle:])
-        return len(data)
-
-    def flush(self):
-        signal.raise_signal(signal.SIGINT)
-        if self.fail_flush:
+        if self.fail:
             raise BrokenPipeError("protocol pipe closed")
-        self.target.flush()
+        self.socket.sendall(data)
         self.flushed = True
+
+    @property
+    def data(self):
+        chunks = []
+        self.peer.setblocking(False)
+        try:
+            while True:
+                try:
+                    chunk = self.peer.recv(65536)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        finally:
+            self.peer.setblocking(True)
+        return b"".join(chunks)
+
+    def shutdown(self, how):
+        self.socket.shutdown(how)
+
+    def close(self):
+        self.closed = True
+        self.socket.close()
 
 
 if mode == "requests":
-    worker._proto = InterruptedOutput(protocol)
-    worker.main()
+    worker._conn = InterruptedSocket()
+    for request in sys.stdin:
+        try:
+            worker._handle(request)
+        except SystemExit:
+            break
+    protocol.write(worker._conn.data.decode("utf-8"))
+    protocol.flush()
+    sys.exit(0)
 elif mode.startswith("strings-"):
     # File bytes are real; the SDK model exposes only the analyzer's saved list,
     # which omits CLR metadata even after a rebuild.
@@ -133,10 +199,6 @@ elif mode.startswith("strings-"):
             "constraints": worker.strings("constraint"),
         }
 elif mode.startswith("pseudocode-"):
-    class Function:
-        start_ea = 0x1000
-        end_ea = 0x1003
-
     class Failure:
         code = 0
         errea = 0xFFFFFFFFFFFFFFFF
@@ -144,9 +206,9 @@ elif mode.startswith("pseudocode-"):
         def desc(self):
             return "cannot convert to microcode"
 
-    function = Function()
+    function = Function(0x1000, 0x1003)
+    sdk_functions.append(function)
     managed = mode in ("pseudocode-managed", "pseudocode-managed-supported", "pseudocode-badarch")
-    worker.ida_funcs.func_t = Function
     worker.ida_funcs.get_func_name = lambda _: "Example::Read" if managed else "read_value"
     worker.ida_idaapi.BADADDR = 0xFFFFFFFFFFFFFFFF
     worker.ida_hexrays.hexrays_failure_t = Failure
@@ -188,60 +250,66 @@ elif mode.startswith("pseudocode-"):
     worker.ida_hexrays.decompile_func = decompile_function
     worker.DB = types.SimpleNamespace(
         architecture="cli" if managed else "metapc",
+        minimum_ea=function.start_ea,
+        maximum_ea=function.end_ea,
         # Reproduce the legacy Domain wrapper's positional-argument mismatch.
         pseudocode=types.SimpleNamespace(decompile=lambda func: decompile_function(func, 0)),
     )
     try:
-        result = worker._rpc_view({"kind": "pseudocode", "target": function})
+        result = worker._rpc_view({"kind": "pseudocode", "target": function.start_ea + 1})
     except KeyboardInterrupt:
         result = {"interrupted": True}
     result["sigint_restored"] = signal.getsignal(signal.SIGINT) is signal.default_int_handler
 elif mode == "restore":
     received = []
     signal.signal(signal.SIGINT, lambda *_: received.append("SIGINT"))
-    worker._proto = InterruptedOutput(io.StringIO())
+    worker._conn = InterruptedSocket()
     worker._send({"id": 1})
     signal.raise_signal(signal.SIGINT)
     after_success = len(received)
-    worker._proto = InterruptedOutput(io.StringIO(), fail_flush=True)
+    failed = InterruptedSocket(fail=True)
+    worker._conn = failed
     try:
         worker._send({"id": 2})
     except BrokenPipeError as error:
         failure = str(error)
     else:
-        raise AssertionError("flush failure did not propagate")
+        raise AssertionError("socket write failure did not propagate")
     signal.raise_signal(signal.SIGINT)
-    result = {
-        "after_success": after_success,
-        "after_failure": len(received),
-        "failure": failure,
-    }
+    after_failure = len(received)
+    assert worker._conn is None and failed.closed and failed.attempts == 1
+    replacement = InterruptedSocket()
+    failed = InterruptedSocket(fail=True, replacement=replacement)
+    worker._conn = failed
+    try:
+        worker._send({"id": 3})
+    except BrokenPipeError:
+        pass
+    else:
+        raise AssertionError("replacement race swallowed the send failure")
+    assert worker._conn is replacement and failed.closed and not replacement.closed
+    worker._handle(json.dumps({"id": 4, "method": "exec", "params": {"code": "6 * 7"}}))
+    assert json.loads(replacement.data)["result"]["value"] == "42"
+    result = {"after_success": after_success, "after_failure": after_failure, "failure": failure}
 elif mode == "posix":
     delivered = []
-
     def on_interrupt(*_):
-        delivered.append({
-            "frame": json.loads(worker._proto.target.getvalue()),
-            "flushed": worker._proto.flushed,
-        })
-
+        delivered.append({"frame": json.loads(worker._conn.data), "flushed": worker._conn.flushed})
     signal.signal(signal.SIGINT, on_interrupt)
     original = signal.pthread_sigmask(signal.SIG_SETMASK, {signal.SIGTERM})
     try:
-        worker._proto = InterruptedOutput(io.StringIO())
+        worker._conn = InterruptedSocket()
         worker._send({"id": 1})
         after_first = signal.pthread_sigmask(signal.SIG_BLOCK, set())
         signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
-        worker._proto = InterruptedOutput(io.StringIO())
+        worker._conn = InterruptedSocket()
         worker._send({"id": 2})
         after_second = signal.pthread_sigmask(signal.SIG_BLOCK, set())
         deferred = len(delivered) == 1
         signal.pthread_sigmask(signal.SIG_SETMASK, {signal.SIGTERM})
         result = {
-            "delivered": delivered,
-            "preserved_unrelated": after_first == {signal.SIGTERM},
-            "preserved_blocked": after_second == {signal.SIGTERM, signal.SIGINT},
-            "deferred_preblocked": deferred,
+            "delivered": delivered, "preserved_unrelated": after_first == {signal.SIGTERM},
+            "preserved_blocked": after_second == {signal.SIGTERM, signal.SIGINT}, "deferred_preblocked": deferred,
         }
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, original)

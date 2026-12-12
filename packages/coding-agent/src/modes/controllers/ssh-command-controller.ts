@@ -4,22 +4,17 @@
  * Handles /ssh subcommands for managing SSH host configurations.
  */
 import { getProjectDir, getSSHConfigPath } from "@oh-my-pi/pi-utils";
-import { Text } from "@oh-my-pi/pi-tui";
-import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { type SSHHost, type SSHHostConfig, sshCapability } from "../../capability/ssh";
+import { reportTextView } from "./command-views";
+import { shortenPath } from "../../utils/render-utils";
+import { type SSHHost, sshCapability } from "../../capability/ssh";
 import { loadCapability } from "../../discovery";
 import { t } from "../../i18n";
-import { addSSHHost, readSSHConfigFile, removeSSHHost } from "../../ssh/config-writer";
+import { addSSHHost, readSSHConfigFile, removeSSHHost, type SSHHostConfig } from "../../ssh/config-writer";
+import { parseNamedScopeArgs } from "../../slash-commands/helpers/parse";
 import { parseCommandArgs } from "../../utils/command-args";
-import { theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../types";
-import {
-	groupBySource,
-	parseRemoveArgs,
-	readScopeFlag,
-	type ScopeValue,
-	showCommandMessage,
-} from "./command-controller-shared";
+import { groupBySource, readScopeFlag, type ScopeValue, showCommandMessage } from "./command-controller-shared";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 export class SSHCommandController {
 	constructor(private ctx: InteractiveModeContext) {}
@@ -59,7 +54,7 @@ export class SSHCommandController {
 		const helpText = [
 			t("Manage SSH host configurations for remote command execution."),
 			"",
-			theme.fg("accent", t("Commands:")),
+			currentTheme().fg("accent", t("Commands:")),
 			"  /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--proxy-jump <spec>] [--password <password>] [--desc <description>] [--compat] [--scope project|user]",
 			t("  /ssh list             List all configured SSH hosts"),
 			t("  /ssh remove <name> [--scope project|user]    Remove an SSH host (default: project)"),
@@ -78,9 +73,7 @@ export class SSHCommandController {
 		const rest = prefixMatch?.[1]?.trim() ?? "";
 		if (!rest) {
 			this.ctx.showError(
-				t(
-					"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--proxy-jump <spec>] [--password <password>] [--desc <description>] [--compat] [--scope project|user]",
-				),
+				"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--proxy-jump <spec>] [--password <password>] [--desc <description>] [--compat] [--scope project|user]",
 			);
 			return;
 		}
@@ -88,9 +81,7 @@ export class SSHCommandController {
 		const tokens = parseCommandArgs(rest);
 		if (tokens.length === 0) {
 			this.ctx.showError(
-				t(
-					"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--proxy-jump <spec>] [--password <password>] [--desc <description>] [--compat] [--scope project|user]",
-				),
+				"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--proxy-jump <spec>] [--password <password>] [--desc <description>] [--compat] [--scope project|user]",
 			);
 			return;
 		}
@@ -220,9 +211,7 @@ export class SSHCommandController {
 			return;
 		}
 
-		if (password && !scopeWasExplicit) {
-			scope = "user";
-		}
+		if (password && !scopeWasExplicit) scope = "user";
 
 		try {
 			const cwd = getProjectDir();
@@ -243,7 +232,7 @@ export class SSHCommandController {
 			const scopeLabel = scope === "user" ? "user" : "project";
 			const lines = [
 				"",
-				theme.fg("success", t('+ Added SSH host "{name}" to {scope} config', { name, scope: scopeLabel })),
+				currentTheme().fg("success", t('+ Added SSH host "{name}" to {scope} config', { name, scope: scopeLabel })),
 				"",
 				t("  Host: {value}", { value: host }),
 			];
@@ -256,7 +245,7 @@ export class SSHCommandController {
 			if (compat) lines.push(t("  Compat: true"));
 			lines.push("");
 			lines.push(
-				theme.fg("muted", t("Run {cmd} to see all configured hosts.", { cmd: theme.fg("accent", "/ssh list") })),
+				currentTheme().fg("muted", `Run ${currentTheme().fg("accent", "/ssh list")} to see all configured hosts.`),
 			);
 			lines.push("");
 
@@ -266,7 +255,7 @@ export class SSHCommandController {
 
 			let helpText = "";
 			if (errorMsg.includes("already exists")) {
-				helpText = `\n\n${t("Tip: Use {cmd} first, or choose a different name.", { cmd: theme.fg("accent", "/ssh remove") })}`;
+				helpText = `\n\n${t("Tip: Use {cmd} first, or choose a different name.", { cmd: currentTheme().fg("accent", "/ssh remove") })}`;
 			}
 
 			this.ctx.showError(t("Failed to add host: {error}{tip}", { error: errorMsg, tip: helpText }));
@@ -306,9 +295,9 @@ export class SSHCommandController {
 				this.#showReport(
 					"SSH Hosts",
 					[
-						theme.fg("muted", t("No SSH hosts configured.")),
+						currentTheme().fg("muted", t("No SSH hosts configured.")),
 						"",
-						t("Use {cmd} to add a host.", { cmd: theme.fg("accent", "/ssh add") }),
+						t("Use {cmd} to add a host.", { cmd: currentTheme().fg("accent", "/ssh add") }),
 					].join("\n"),
 				);
 				return;
@@ -318,33 +307,38 @@ export class SSHCommandController {
 
 			// Show user-level hosts
 			if (userHosts.length > 0) {
-				lines.push(theme.fg("accent", t("User level")) + theme.fg("muted", ` (${shortenPath(userPath)}):`));
+				lines.push(
+					currentTheme().fg("accent", "User level") + currentTheme().fg("muted", ` (${shortenPath(userPath)}):`),
+				);
 				for (const name of userHosts) {
 					const config = userConfig.hosts![name];
 					const details = this.#formatHostDetails(config);
-					lines.push(`  ${theme.fg("accent", name)} ${details}`);
+					lines.push(`  ${currentTheme().fg("accent", name)} ${details}`);
 				}
 				lines.push("");
 			}
 
 			// Show project-level hosts
 			if (projectHosts.length > 0) {
-				lines.push(theme.fg("accent", t("Project level")) + theme.fg("muted", ` (${shortenPath(projectPath)}):`));
+				lines.push(
+					currentTheme().fg("accent", "Project level") +
+						currentTheme().fg("muted", ` (${shortenPath(projectPath)}):`),
+				);
 				for (const name of projectHosts) {
 					const config = projectConfig.hosts![name];
 					const details = this.#formatHostDetails(config);
-					lines.push(`  ${theme.fg("accent", name)} ${details}`);
+					lines.push(`  ${currentTheme().fg("accent", name)} ${details}`);
 				}
 				lines.push("");
 			}
 
-			// Show discovered hosts (from ssh.json, .ssh.json in project root, etc.)
+			// Show discovered hosts (ssh.json/.ssh.json in project root, ~/.ssh/config aliases, etc.)
 			if (discoveredHosts.length > 0) {
 				for (const { providerName, shortPath, items: hosts } of groupBySource(discoveredHosts, h => h._source)) {
 					lines.push(
-						theme.fg("accent", t("Discovered")) +
-							theme.fg("muted", ` (${providerName}: ${shortPath}):`) +
-							theme.fg("dim", ` ${t("read-only")}`),
+						currentTheme().fg("accent", t("Discovered")) +
+							currentTheme().fg("muted", ` (${providerName}: ${shortPath}):`) +
+							currentTheme().fg("dim", ` ${t("read-only")}`),
 					);
 					for (const host of hosts) {
 						const details = this.#formatHostDetails({
@@ -354,7 +348,7 @@ export class SSHCommandController {
 							proxyJump: host.proxyJump,
 							password: host.password,
 						});
-						lines.push(`  ${theme.fg("accent", host.name)} ${details}`);
+						lines.push(`  ${currentTheme().fg("accent", host.name)} ${details}`);
 					}
 					lines.push("");
 				}
@@ -384,7 +378,7 @@ export class SSHCommandController {
 		if (config.port && config.port !== 22) parts.push(`port=${config.port}`);
 		if (config.proxyJump) parts.push(`proxy-jump=${config.proxyJump}`);
 		if (config.password) parts.push("password=********");
-		return theme.fg("dim", parts.length > 0 ? `[${parts.join(", ")}]` : "");
+		return currentTheme().fg("dim", parts.length > 0 ? `[${parts.join(", ")}]` : "");
 	}
 
 	/**
@@ -393,12 +387,11 @@ export class SSHCommandController {
 	async #handleRemove(text: string): Promise<void> {
 		const match = text.match(/^\/ssh\s+(?:remove|rm)\b\s*(.*)$/i);
 		const rest = match?.[1]?.trim() ?? "";
-		const parsed = parseRemoveArgs(rest);
-		if (!parsed.ok) {
-			this.ctx.showError(parsed.error);
+		const { name, scope, error } = parseNamedScopeArgs(parseCommandArgs(rest));
+		if (error) {
+			this.ctx.showError(error);
 			return;
 		}
-		const { name, scope } = parsed.value;
 		if (!name) {
 			this.ctx.showError(t("Host name required. Usage: /ssh remove <name> [--scope project|user]"));
 			return;
@@ -417,9 +410,11 @@ export class SSHCommandController {
 			await this.ctx.session.refreshSshTools();
 
 			this.#showMessage(
-				["", theme.fg("success", t('- Removed SSH host "{name}" from {scope} config', { name, scope })), ""].join(
-					"\n",
-				),
+				[
+					"",
+					currentTheme().fg("success", t('- Removed SSH host "{name}" from {scope} config', { name, scope })),
+					"",
+				].join("\n"),
 			);
 		} catch (error) {
 			this.ctx.showError(
@@ -437,6 +432,6 @@ export class SSHCommandController {
 
 	/** A read-only listing shown outside the transcript (see `InteractiveModeContext.showCommandReport`). */
 	#showReport(title: string, text: string): void {
-		this.ctx.showCommandReport({ title: t(title), body: new Text(text.trim(), 0, 0) });
+		this.ctx.showCommandReport({ title: t(title), body: () => reportTextView(text.trim()) });
 	}
 }

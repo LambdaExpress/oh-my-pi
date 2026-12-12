@@ -1,20 +1,14 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { Agent, type AgentMessage, AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type AgentMessage, type AgentTool, AgentBusyError } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { untilAborted } from "@oh-my-pi/pi-utils";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { setLocale } from "../../src/i18n";
+import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { createModeHarness, type ModeHarness } from "../helpers/tcodingagen19";
 
 function createToolSession(cwd: string, settings: Settings, overrides: Partial<ToolSession> = {}): ToolSession {
 	return {
@@ -27,73 +21,43 @@ function createToolSession(cwd: string, settings: Settings, overrides: Partial<T
 	};
 }
 
-type GuidedGoalHarness = {
-	mode: InteractiveMode;
-	session: AgentSession;
+interface GuidedGoalHarness extends ModeHarness {
 	settings: Settings;
 	goalTool: GoalTool;
-	tempDir: TempDir;
-	cleanup: () => Promise<void>;
-};
+}
 
 async function createHarness(options?: { goalEnabled?: boolean }): Promise<GuidedGoalHarness> {
-	resetSettingsForTest();
-	const tempDir = TempDir.createSync("@pi-guided-goal-");
-	await Settings.init({ inMemory: true, cwd: tempDir.path() });
 	const settings = Settings.isolated({
 		"compaction.enabled": false,
+		"memory.backend": "off",
 		"goal.enabled": options?.goalEnabled ?? true,
 		"plan.enabled": true,
 	});
-	const authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-	if (!model) {
-		throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-	}
-	const initialTools = await createTools(createToolSession(tempDir.path(), settings), ["read"]);
-	const toolRegistry = new Map<string, Tool>(initialTools.map(tool => [tool.name, tool] as const));
-	const session = new AgentSession({
-		agent: new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: initialTools,
-				messages: [],
-			},
-		}),
-		sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-		settings,
-		modelRegistry,
-		toolRegistry,
-		rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
-	});
-	// Mirror sdk.ts assembly: the goal tool is pre-registered (hidden) whenever
-	// goal.enabled, so /guided-goal can activate it by name for the interview.
-	const goalToolSession = createToolSession(tempDir.path(), settings, {
-		getGoalModeState: () => session.getGoalModeState(),
-		getGoalRuntime: () => session.goalRuntime,
-	});
-	const goalTool = new GoalTool(goalToolSession);
-	toolRegistry.set("goal", goalTool as unknown as Tool);
-	const mode = new InteractiveMode(session, "test");
-	vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
-	vi.spyOn(mode, "ensureLoadingAnimation").mockImplementation(() => {});
-	mode.ui.requestRender = vi.fn();
-	return {
-		mode,
-		session,
-		settings,
-		goalTool,
-		tempDir,
-		cleanup: async () => {
-			mode.stop();
-			await session.dispose();
-			authStorage.close();
-			await tempDir.remove();
-			resetSettingsForTest();
+	const toolRegistry = new Map<string, AgentTool<any>>();
+	const base = await createModeHarness({
+		startTerminal: true,
+		setup: async ({ dir, authStorage }) => {
+			authStorage.keys.setRuntime("anthropic", "test-key");
+			for (const tool of await createTools(createToolSession(dir, settings), ["read"]))
+				toolRegistry.set(tool.name, tool);
 		},
-	};
+		session: () => ({
+			settings,
+			toolRegistry,
+			builtInToolNames: ["read", "goal"],
+			rebuildSystemPrompt: async () => ({ systemPrompt: ["Test"] }),
+		}),
+	});
+	base.session.agent.setTools([...toolRegistry.values()]);
+	// As in SDK assembly, the registered goal command is hidden until the interview enables it.
+	const goalTool = new GoalTool(
+		createToolSession(base.dir, settings, {
+			getGoalModeState: () => base.session.getGoalModeState(),
+			getGoalRuntime: () => base.session.goalRuntime,
+		}),
+	);
+	toolRegistry.set("goal", goalTool);
+	return { ...base, settings, goalTool };
 }
 
 function assistantTurn(content: AssistantMessage["content"]): AgentMessage {
@@ -140,20 +104,7 @@ async function endTurn(harness: GuidedGoalHarness, messages: AgentMessage[]): Pr
 }
 
 describe("guided goal setup", () => {
-	beforeAll(() => {
-		initTheme();
-	});
-
-	beforeEach(() => {
-		// Warning/status strings assert English; pin English so they are stable
-		// on zh-CN auto-detecting developer machines.
-		setLocale("en");
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-		setLocale(null);
-	});
+	afterEach(() => vi.restoreAllMocks());
 
 	it("kicks off the interview as a hidden developer prompt and exposes the goal tool", async () => {
 		const harness = await createHarness();
@@ -175,9 +126,9 @@ describe("guided goal setup", () => {
 			expect(text).toContain('op: "create"');
 			// The goal tool is activated up front so the agent can create the goal
 			// once the interview concludes.
-			expect(harness.session.getEnabledToolNames()).toContain("goal");
+			expect(harness.session.getActiveToolNames()).toContain("goal");
 		} finally {
-			await harness.cleanup();
+			await harness.dispose();
 		}
 	});
 
@@ -192,14 +143,26 @@ describe("guided goal setup", () => {
 			const [text] = promptSpy.mock.calls[0]!;
 			expect(text).not.toContain("<rough-goal>");
 		} finally {
-			await harness.cleanup();
+			await harness.dispose();
 		}
 	});
 
 	it("queues the kickoff as a synthetic follow-up while the agent is streaming", async () => {
 		const harness = await createHarness();
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let running: Promise<boolean> | undefined;
 		try {
-			Object.defineProperty(harness.session, "isStreaming", { configurable: true, get: () => true });
+			const mock = createMockModel({
+				handler: async (_context, options) => {
+					started.resolve();
+					await untilAborted(options?.signal, release.promise);
+					return { content: ["working"] };
+				},
+			});
+			harness.session.agent.streamFn = mock.stream;
+			running = harness.session.prompt("Keep working");
+			await started.promise;
 			const promptSpy = vi.spyOn(harness.session, "prompt").mockResolvedValue(true);
 			const followUp = vi.spyOn(harness.session, "followUp").mockResolvedValue();
 
@@ -209,7 +172,10 @@ describe("guided goal setup", () => {
 			expect(followUp).toHaveBeenCalledTimes(1);
 			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true });
 		} finally {
-			await harness.cleanup();
+			release.resolve();
+			await harness.session.abort();
+			await running;
+			await harness.dispose();
 		}
 	});
 
@@ -224,7 +190,7 @@ describe("guided goal setup", () => {
 			expect(followUp).toHaveBeenCalledTimes(1);
 			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true });
 		} finally {
-			await harness.cleanup();
+			await harness.dispose();
 		}
 	});
 
@@ -238,9 +204,9 @@ describe("guided goal setup", () => {
 
 			expect(promptSpy).not.toHaveBeenCalled();
 			expect(warning).toHaveBeenCalledWith("Goal mode is disabled. Enable it in settings (goal.enabled).");
-			expect(disabled.session.getEnabledToolNames()).not.toContain("goal");
+			expect(disabled.session.getActiveToolNames()).not.toContain("goal");
 		} finally {
-			await disabled.cleanup();
+			await disabled.dispose();
 		}
 
 		const harness = await createHarness();
@@ -277,7 +243,7 @@ describe("guided goal setup", () => {
 				"Resume the current goal first, or drop it before setting a new objective.",
 			);
 		} finally {
-			await harness.cleanup();
+			await harness.dispose();
 		}
 	});
 
@@ -304,7 +270,7 @@ describe("guided goal setup", () => {
 			expect(lastEvent.state?.enabled).toBe(true);
 			unsubscribe();
 		} finally {
-			await harness.cleanup();
+			await harness.dispose();
 		}
 	});
 
@@ -320,7 +286,7 @@ describe("guided goal setup", () => {
 			const defaults = await createTools(createToolSession(harness.tempDir.path(), harness.settings));
 			expect(defaults.map(tool => tool.name)).not.toContain("goal");
 		} finally {
-			await harness.cleanup();
+			await harness.dispose();
 		}
 
 		const disabled = await createHarness({ goalEnabled: false });
@@ -331,7 +297,7 @@ describe("guided goal setup", () => {
 			]);
 			expect(explicit.map(tool => tool.name)).not.toContain("goal");
 		} finally {
-			await disabled.cleanup();
+			await disabled.dispose();
 		}
 	});
 
@@ -350,7 +316,7 @@ describe("guided goal setup", () => {
 			]);
 			expect(harness.mode.isGuidedGoalInterviewActive()).toBe(false);
 		} finally {
-			await harness.cleanup();
+			await harness.dispose();
 		}
 	});
 
@@ -359,10 +325,10 @@ describe("guided goal setup", () => {
 		try {
 			await startInterview(harness);
 			await harness.goalTool.execute("call-1", { op: "create", objective: "## Objective\nShip it." });
-			for (let i = 0; i < 10; i++) await Promise.resolve();
+			await harness.term.waitFor(() => !harness.mode.isGuidedGoalInterviewActive());
 			expect(harness.mode.isGuidedGoalInterviewActive()).toBe(false);
 		} finally {
-			await harness.cleanup();
+			await harness.dispose();
 		}
 	});
 
@@ -376,7 +342,7 @@ describe("guided goal setup", () => {
 
 			expect(harness.mode.isGuidedGoalInterviewActive()).toBe(false);
 		} finally {
-			await harness.cleanup();
+			await harness.dispose();
 		}
 	});
 });

@@ -2,7 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Process } from "@oh-my-pi/pi-natives";
 import { buildNonInteractiveEnv } from "../exec/non-interactive-env";
-import { OutputSink, type OutputSummary, truncateTailBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { OutputSink, type OutputSummary, truncateTailBytes } from "../tools/streaming-output";
+import type { OutputSinkOptions } from "../tools/streaming-output";
 
 const STREAM_DRAIN_MS = 250;
 const TERMINATE_WAIT_MS = 500;
@@ -52,18 +53,10 @@ export interface AdbExecutorDependencies {
 	readonly platform: NodeJS.Platform;
 }
 
-export interface AdbCommandOptions {
+export interface AdbCommandOptions extends OutputSinkOptions {
 	timeoutMs?: number;
 	signal?: AbortSignal;
-	onChunk?: (chunk: string) => void;
-	artifactPath?: string;
-	artifactId?: string;
 	cwd?: string;
-	spillThreshold?: number;
-	tailBytes?: number;
-	headBytes?: number;
-	maxColumns?: number;
-	chunkThrottleMs?: number;
 	maxBinaryBytes?: number;
 	dependencies?: Partial<AdbExecutorDependencies>;
 }
@@ -283,7 +276,7 @@ function createSpawnOptions(options: AdbCommandOptions, deps: AdbExecutorDepende
 	const parentEnv = parentEnvironment(deps.env);
 	return {
 		cwd: options.cwd,
-		env: buildNonInteractiveEnv(parentEnv, parentEnv, deps.platform),
+		env: buildNonInteractiveEnv(parentEnv, { baseEnv: parentEnv, platform: deps.platform }),
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",
@@ -350,14 +343,16 @@ export async function executeAdb(args: readonly string[], options: AdbCommandOpt
 	if (!executable) throw new AndroidExecutableNotFoundError("adb");
 
 	const sink = new OutputSink({
-		artifactPath: options.artifactPath,
-		artifactId: options.artifactId,
+		allocateArtifact: options.allocateArtifact,
+		sanitizeOutput: options.sanitizeOutput,
 		spillThreshold: options.spillThreshold,
 		tailBytes: options.tailBytes,
 		headBytes: options.headBytes,
 		maxColumns: options.maxColumns,
 		onChunk: options.onChunk,
 		chunkThrottleMs: options.chunkThrottleMs,
+		artifactMaxBytes: options.artifactMaxBytes,
+		artifactHeadBytes: options.artifactHeadBytes,
 	});
 	let process: AdbSubprocess | undefined;
 	let completed = false;

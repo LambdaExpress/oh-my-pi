@@ -2,6 +2,7 @@ const trailingEvents = new WeakSet<ServerSentEvent>();
 
 import { abortableSource } from "./abortable";
 import { parseStreamingJson } from "./json-parse";
+import { isWhitespace } from "./json-lexer";
 
 const LF = 0x0a;
 const CR = 0x0d;
@@ -14,9 +15,14 @@ const CONCAT_SINK_RETAIN_BYTES = 1024 * 1024;
  * Split a byte stream on LF boundaries.
  *
  * Every yielded line owns its bytes and remains unchanged after the generator
- * advances or drains. Line terminators are excluded.
+ * advances or drains. Line terminators are excluded. Set `requireTerminator`
+ * for protocols that must not dispatch an incomplete final line.
  */
-export async function* readLines(stream: ReadableStream<Uint8Array>, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+export async function* readLines(
+	stream: ReadableStream<Uint8Array>,
+	signal?: AbortSignal,
+	options?: { requireTerminator?: boolean },
+): AsyncGenerator<Uint8Array> {
 	const buffer = new ConcatSink();
 	const source = abortableSource(stream, signal);
 	try {
@@ -25,7 +31,7 @@ export async function* readLines(stream: ReadableStream<Uint8Array>, signal?: Ab
 				yield line;
 			}
 		}
-		if (!buffer.isEmpty) {
+		if (!options?.requireTerminator && !buffer.isEmpty) {
 			const tail = buffer.flush();
 			if (tail) {
 				buffer.clear();
@@ -324,7 +330,10 @@ async function* readSseFrames<T>(
 ): AsyncGenerator<SseFrame<T>> {
 	// The diagnostic observer is the only reader of `raw`; capture it exactly
 	// when one is attached so the hot path stays allocation-free.
-	for await (const sse of readSseEvents(stream, signal, onEvent ? { captureRaw: true } : undefined)) {
+	const options: ReadSseEventsOptions | undefined = onEvent
+		? { captureRaw: true, onComment: comment => notifySseEventObserver(onEvent, comment) }
+		: undefined;
+	for await (const sse of readSseEvents(stream, signal, options)) {
 		const isTrailing = trailingEvents.has(sse);
 		notifySseEventObserver(onEvent, sse);
 		const data = sse.data;
@@ -425,6 +434,12 @@ export interface ServerSentEvent {
 	raw: readonly string[];
 	id?: string;
 	retry?: number;
+	/**
+	 * Set only on a comment line reported through {@link ReadSseEventsOptions.onComment}
+	 * (a keep-alive such as `: keep-alive`): its text after the colon. `event` is
+	 * null and `data` empty; such a line is never yielded as an event.
+	 */
+	comment?: string;
 }
 
 interface SseEventState {
@@ -440,6 +455,7 @@ interface SseEventState {
 	raw: string[] | null;
 	id?: string;
 	retry?: number;
+	onComment?: (comment: ServerSentEvent) => void;
 }
 
 // Complete lines are decoded in one batch per source chunk. Each batch ends on
@@ -479,6 +495,10 @@ function pushSseLine(line: string, state: SseEventState): ServerSentEvent | null
 	// Comment line: keep in `raw` for diagnostic context, skip parsing.
 	if (line.charCodeAt(0) === 0x3a /* ':' */) {
 		state.raw?.push(line);
+		if (state.onComment) {
+			const comment = line.charCodeAt(1) === 0x20 /* ' ' */ ? line.slice(2) : line.slice(1);
+			state.onComment({ event: null, data: "", raw: [line], comment });
+		}
 		return null;
 	}
 
@@ -544,6 +564,12 @@ export interface ReadSseEventsOptions {
 	 * per line on the token path.
 	 */
 	captureRaw?: boolean;
+	/**
+	 * Called with each comment line (`: keep-alive`), which dispatches no event:
+	 * servers send them to hold an idle stream open, so a diagnostic observer can
+	 * tell a quiet stream from a dead one. The comment is never yielded.
+	 */
+	onComment?: (comment: ServerSentEvent) => void;
 }
 
 export async function* readSseEvents(
@@ -553,7 +579,12 @@ export async function* readSseEvents(
 ): AsyncGenerator<ServerSentEvent> {
 	const lineBuffer = new ConcatSink();
 	const captureRaw = options?.captureRaw === true;
-	const state: SseEventState = { event: null, data: null, raw: captureRaw ? [] : null };
+	const state: SseEventState = {
+		event: null,
+		data: null,
+		raw: captureRaw ? [] : null,
+		onComment: options?.onComment,
+	};
 	const source = abortableSource(stream, signal);
 	try {
 		for await (const chunk of source) {
@@ -613,30 +644,37 @@ export async function* readSseEvents(
  */
 export function parseJsonlLenient<T>(buffer: string, options: { onMalformedRecord?: () => void } = {}): T[] {
 	let entries: T[] | undefined;
+	let cursor = 0;
+	const len = buffer.length;
 
-	while (buffer.length > 0) {
-		const { values, error, read, done } = Bun.JSONL.parseChunk(buffer);
+	while (cursor < len) {
+		const { values, error, read, done } = Bun.JSONL.parseChunk(buffer, cursor);
 		if (values.length > 0) {
 			const ext = values as T[];
 			if (!entries) {
 				entries = ext;
 			} else {
-				entries.push(...ext);
+				// A batch after a malformed line may exceed the argument limit of push(...values).
+				for (const entry of ext) entries.push(entry);
 			}
 		}
 		if (error) {
-			const nextNewline = buffer.indexOf("\n", read);
-			const malformedEnd = nextNewline === -1 ? buffer.length : nextNewline;
-			if (buffer.substring(read, malformedEnd).trim().length > 0) options.onMalformedRecord?.();
+			let malformedStart = read;
+			while (malformedStart < len && isWhitespace(buffer.charCodeAt(malformedStart))) {
+				malformedStart++;
+			}
+			const nextNewline = buffer.indexOf("\n", malformedStart);
+			const malformedEnd = nextNewline === -1 ? len : nextNewline;
+			if (buffer.substring(malformedStart, malformedEnd).trim().length > 0) options.onMalformedRecord?.();
 			if (nextNewline === -1) break;
-			buffer = buffer.substring(nextNewline + 1);
+			cursor = nextNewline + 1;
 			continue;
 		}
-		if (read === 0) {
-			if (buffer.trim().length > 0) options.onMalformedRecord?.();
+		if (read === cursor) {
+			if (buffer.substring(cursor).trim().length > 0) options.onMalformedRecord?.();
 			break;
 		}
-		buffer = buffer.substring(read);
+		cursor = read;
 		if (done) break;
 	}
 	return entries ?? [];

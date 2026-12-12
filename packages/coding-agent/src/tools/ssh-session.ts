@@ -1,19 +1,12 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { Component } from "@oh-my-pi/pi-tui";
-import { Ellipsis, Text, truncateToWidth } from "@oh-my-pi/pi-tui";
 import { prompt } from "@oh-my-pi/pi-utils";
-import type { SSHHostConfig } from "../capability/ssh";
-import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import { t } from "../i18n";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
+import type { SSHHostConfig } from "../ssh/config-writer";
 import sshSessionDescription from "../prompts/tools/ssh-session.md" with { type: "text" };
 import { validateHostName } from "../ssh/config-writer";
 import { assertProxyJumpPasswordCompatible, normalizeProxyJump } from "../ssh/utils";
-import { renderStatusLine } from "@oh-my-pi/pi-tui/render/status-line";
 import type { ToolSession } from ".";
-import { formatCountLabel, replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 const sshSessionSchema = type({
 	op: "'create' | 'update' | 'delete' | 'list'",
@@ -252,63 +245,3 @@ export class SshSessionTool implements AgentTool<typeof sshSessionSchema, SshSes
 		}
 	}
 }
-
-export const sshSessionToolRenderer = {
-	mergeCallAndResult: true,
-
-	renderCall(args: Partial<SshSessionParams>, _options: RenderResultOptions, uiTheme: Theme): Component {
-		const op = typeof args.op === "string" ? args.op : "…";
-		const name = typeof args.name === "string" ? replaceTabs(args.name) : undefined;
-		const fields = formatSafeArgumentLines(args)
-			.slice(name ? 2 : 1)
-			.map(line => uiTheme.fg("muted", truncateToWidth(replaceTabs(line), 72, Ellipsis.Omit)));
-		const text = renderStatusLine(
-			{
-				icon: "pending",
-				title: t("SSH Session"),
-				description: name ? `${op} ${name}` : op,
-				meta: fields.length > 0 ? fields : undefined,
-			},
-			uiTheme,
-		);
-		return new Text(text, 0, 0);
-	},
-
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: SshSessionToolDetails; isError?: boolean },
-		_options: RenderResultOptions,
-		uiTheme: Theme,
-		args?: Partial<SshSessionParams>,
-	): Component {
-		const details = result.details;
-		const op = details?.op ?? args?.op ?? "operation";
-		const name = typeof args?.name === "string" ? replaceTabs(args.name) : undefined;
-		const description = result.isError
-			? name
-				? `${op} ${name}`
-				: op
-			: details?.hosts
-				? formatCountLabel("host", details.hosts.length)
-				: details?.host
-					? formatHost(details.host)
-					: op;
-		const meta = result.isError
-			? formatSafeArgumentLines(args ?? {})
-					.slice(name ? 2 : 1)
-					.map(line => uiTheme.fg("muted", truncateToWidth(replaceTabs(line), 72, Ellipsis.Omit)))
-			: details?.changedFields?.map(field =>
-					uiTheme.fg("muted", field === "password" ? `hasPassword: ${details.host?.hasPassword === true}` : field),
-				);
-		const text = renderStatusLine(
-			{
-				icon: result.isError ? "error" : "success",
-				title: t("SSH Session"),
-				description: truncateToWidth(replaceTabs(description), 80, Ellipsis.Omit),
-				meta: meta && meta.length > 0 ? meta : undefined,
-			},
-			uiTheme,
-		);
-		const output = result.content.find(content => content.type === "text")?.text;
-		return new Text(result.isError && output ? `${text}\n${uiTheme.fg("error", replaceTabs(output))}` : text, 0, 0);
-	},
-};

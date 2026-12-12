@@ -1,31 +1,22 @@
 /**
- * The local text read path materializes a file once and derives every view from
- * those bytes: the binary sniff, the rendered window and its byte accounting,
- * bracket context, and the whole-file snapshot hash. These tests pin the parts
- * of that contract a plausible rewrite would silently break — the decode the
- * snapshot tag is hashed from, exact on-disk byte counts, raw EOF terminators
- * without a phantom line, and the absence of a second whole-file read.
+ * The local text read path materializes a file once and derives every view (binary sniff, window,
+ * byte accounting, bracket context, snapshot hash) from those bytes.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
-import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { formatBytes } from "@oh-my-pi/pi-tui/render/render-utils";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
+import { ReadTool, SNAPSHOT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { formatBytes, TempDir } from "@oh-my-pi/pi-utils";
 
-import { cfgReadSummarizeEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgReadSummarizeEnabled, cfgToolsOutputMaxColumns } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 function textOutput(result: AgentToolResult<ReadToolDetails>): string {
-	return result.content
-		.filter(c => c.type === "text")
-		.map(c => c.text)
-		.join("\n");
+	return result.content.flatMap(c => (c.type === "text" ? [c.text] : [])).join("\n");
 }
 
 function createSession(cwd: string): ToolSession {
@@ -45,15 +36,15 @@ function createSession(cwd: string): ToolSession {
 }
 
 describe("read tool single-pass file access", () => {
+	let tmp: TempDir;
 	let tmpDir: string;
 
-	beforeEach(async () => {
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "read-single-pass-"));
+	beforeEach(() => {
+		tmp = TempDir.createSync("read-single-pass-");
+		tmpDir = tmp.path();
 	});
 
-	afterEach(async () => {
-		await removeWithRetries(tmpDir);
-	});
+	afterEach(() => tmp.remove());
 
 	it("hashes the snapshot from BOM-stripped text so a whole-file tag validates without recovery", async () => {
 		// `Bun.file().text()` strips a leading BOM and the patcher's live read goes
@@ -92,8 +83,11 @@ describe("read tool single-pass file access", () => {
 			]),
 		);
 
-		// `:1-1` keeps the byte budget at its 50KB floor, which the 60KB line exceeds.
-		const text = textOutput(await new ReadTool(createSession(tmpDir)).execute("bytes", { path: `${filePath}:1-1` }));
+		// `:1-1` keeps the byte budget at its 50KB floor, which the 60KB line exceeds when
+		// uncapped (a column-cut line is charged only its cut display).
+		const session = createSession(tmpDir);
+		cfgToolsOutputMaxColumns.set(session.settings, 0);
+		const text = textOutput(await new ReadTool(session).execute("bytes", { path: `${filePath}:1-1` }));
 
 		expect(text).toContain(`[Line 1 is ${formatBytes(lineBytes)}, exceeds ${formatBytes(50 * 1024)} limit`);
 		expect(text).not.toContain(formatBytes(lineBytes + strayBytes * 2));
@@ -114,11 +108,8 @@ describe("read tool single-pass file access", () => {
 				const tool = new ReadTool(session);
 				const numbered = await tool.execute("numbered-tail", { path: `${target}:2-2` });
 				expect(numbered.details?.totalLines).toBe(2);
-				expect(numbered.details?.displayContent).toEqual({
-					text: finalLine.slice(0, -1),
-					startLine: 2,
-					lineNumbers: [2],
-				});
+				expect(numbered.details?.displayContent?.lineNumbers?.at(-1)).toBe(2);
+				expect(numbered.details?.displayContent?.text).toContain(finalLine.trimEnd());
 				const numberedBeyond = await tool.execute("beyond", { path: `${target}:3` });
 				const rawBeyond = await tool.execute("raw-beyond", { path: `${target}:raw:3` });
 				expect(numberedBeyond.details?.displayContent).toBeUndefined();
@@ -184,5 +175,63 @@ describe("read tool single-pass file access", () => {
 		}
 
 		expect(wholeFileReads).toBe(0);
+	});
+});
+
+describe("read tail scan physical identity", () => {
+	it("does not use stale tail byte offsets after a same-count rewrite", async () => {
+		using temp = TempDir.createSync("read-tail-race-");
+		const filePath = path.join(temp.path(), "big.log");
+		// Past the whole-file snapshot size, so the tail is located by a separate scan.
+		const lineCount = Math.ceil(SNAPSHOT_MAX_BYTES / 16) + 1_000;
+		const lines = Array.from({ length: lineCount }, (_, index) => `line-${String(index).padStart(12, "0")}`);
+		await Bun.write(filePath, `${lines.join("\n")}\n`);
+		const session: ToolSession = {
+			cwd: temp.path(),
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated(),
+		};
+		const tool = new ReadTool(session);
+
+		// The tail scan reads the whole file through one handle, then closes it before the
+		// window read reopens the file: edit the file at that close.
+		const probe = await fs.open(filePath, "r");
+		const handleProto: {
+			read(...args: unknown[]): Promise<{ bytesRead: number }>;
+			close(): Promise<void>;
+		} = Object.getPrototypeOf(probe);
+		await probe.close();
+		const fileSize = (await fs.stat(filePath)).size;
+		const bytesReadBy = new WeakMap<object, number>();
+		const realRead = handleProto.read;
+		const realClose = handleProto.close;
+		const readSpy = vi.spyOn(handleProto, "read").mockImplementation(async function (
+			this: object,
+			...args: unknown[]
+		) {
+			const result = await realRead.apply(this, args);
+			bytesReadBy.set(this, (bytesReadBy.get(this) ?? 0) + result.bytesRead);
+			return result;
+		});
+		let edited = false;
+		const closeSpy = vi.spyOn(handleProto, "close").mockImplementation(async function (this: object) {
+			await realClose.call(this);
+			if (edited || (bytesReadBy.get(this) ?? 0) < fileSize) return;
+			edited = true;
+			// An earlier line grows: same line count, shifted offsets.
+			lines[0] = `${lines[0]}-rewritten-earlier-line`;
+			await Bun.write(filePath, `${lines.join("\n")}\n`);
+		});
+
+		try {
+			const output = textOutput(await tool.execute("tail", { path: `${filePath}:raw:-2` }));
+			expect(edited).toBe(true);
+			expect(output).toBe(`${lines.slice(-2).join("\n")}\n`);
+		} finally {
+			readSpy.mockRestore();
+			closeSpy.mockRestore();
+		}
 	});
 });

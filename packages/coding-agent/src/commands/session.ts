@@ -1,17 +1,23 @@
 /**
- * Hand a session to another machine.
+ * Hand a session to another machine, or check who owns it.
  *
  * `omp session pack <session> <out.tar>` writes a self-contained archive,
  * `omp session unpack <archive.tar> --cwd <dir>` lands it in `<dir>`'s session
- * directory (printing the session file path as the only stdout line), and
+ * directory (printing the session file path as the only stdout line),
+ * `omp session import-claude <transcript.jsonl> --cwd <dir>` copies the
+ * conversation into `<dir>`'s session directory and prints its new path,
  * `omp session moved <session> --to <label>` marks the copy left behind stale
- * so resuming it forks instead of continuing it.
+ * so resuming it forks instead of continuing it, and
+ * `omp session lease --json -- <id>...` reports which sessions a running omp owns
+ * without taking their ownership leases.
  */
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sessionHelp as commandHelp } from "../cli/command-help";
 import { resolveSessionFileArg } from "../cli/session-arg";
+import { ClaudeSessionStore } from "../session/claude-session-store";
 import { SessionMoveRefusedError } from "../session/session-manager";
+import { probeSessionLeases } from "../session/session-storage";
 import {
 	markSessionMoved,
 	packSession,
@@ -20,13 +26,15 @@ import {
 	type UnpackMode,
 } from "../session/session-transfer";
 
-const ACTIONS = ["pack", "unpack", "moved"] as const;
+const ACTIONS = ["pack", "unpack", "moved", "lease", "import-claude"] as const;
 type SessionAction = (typeof ACTIONS)[number];
 
 const USAGE: Record<SessionAction, string> = {
 	pack: "omp session pack <session> <out.tar>",
 	unpack: "omp session unpack <archive.tar> --cwd <dir>",
 	moved: "omp session moved <session> --to <label>",
+	lease: "omp session lease [--json] -- <session-id>...",
+	"import-claude": "omp session import-claude <transcript.jsonl> --cwd <dir>",
 };
 
 const UNPACK_NOTE: Record<UnpackMode, string> = {
@@ -39,17 +47,32 @@ function isSessionAction(value: string): value is SessionAction {
 	return ACTIONS.some(action => action === value);
 }
 
+/**
+ * Probe each id's ownership lease without taking it. JSON consumers (omp-web)
+ * get `{held, unknown}`; ids in neither list are free, including ids that name
+ * no session.
+ */
+function printSessionLeases(sessionIds: string[], json: boolean): void {
+	const report = probeSessionLeases(sessionIds);
+	if (json) {
+		process.stdout.write(`${JSON.stringify(report)}\n`);
+		return;
+	}
+	for (const id of report.held) process.stdout.write(`held\t${id}\n`);
+	for (const id of report.unknown) process.stdout.write(`unknown\t${id}\n`);
+}
+
 export default class Session extends Command {
 	static description = commandHelp.description;
 
 	static args = {
 		action: Args.string({
-			description: "pack, unpack, or moved",
+			description: "pack, unpack, moved, lease, or import-claude",
 			required: true,
 			options: ACTIONS,
 		}),
 		source: Args.string({
-			description: "Session .jsonl path or id (pack, moved); archive path (unpack)",
+			description: "Session path or id (pack, moved); archive (unpack); ids (lease); Claude JSONL (import-claude)",
 			required: false,
 		}),
 		output: Args.string({
@@ -59,14 +82,17 @@ export default class Session extends Command {
 	};
 
 	static flags = {
-		cwd: Flags.string({ description: "Directory the session continues in on this machine (unpack)" }),
+		cwd: Flags.string({ description: "Directory to continue in (unpack, import-claude)" }),
 		to: Flags.string({ description: "Where the session went, e.g. a machine name (moved)" }),
+		json: Flags.boolean({ description: "Print {held, unknown} session id lists as JSON (lease)" }),
 	};
 
 	static examples = [
 		"# Pack a session with its artifacts and image blobs\n  omp session pack ~/.omp/agent/sessions/<project>/<file>.jsonl /tmp/session.tar",
 		"# Unpack it on another machine; prints the session file path\n  omp session unpack /tmp/session.tar --cwd ~/src/project",
 		"# Mark the local copy stale; resuming it later forks it\n  omp session moved <file>.jsonl --to cloud",
+		"# List which of these sessions a running omp owns, without taking ownership (`--` keeps ids starting with `-` from parsing as options)\n  omp session lease --json -- <id> <id>",
+		"# Import a local Claude transcript into a specific checkout without starting a turn\n  omp session import-claude /path/to/claude-session.jsonl --cwd ~/src/project",
 	];
 
 	async run(): Promise<void> {
@@ -74,13 +100,26 @@ export default class Session extends Command {
 		const action = args.action ?? "";
 		if (!isSessionAction(action)) throw new CliUsageError(`Unknown action: ${action}`);
 		const usage = USAGE[action];
+		if (action === "lease") {
+			if (flags.cwd !== undefined || flags.to !== undefined) {
+				throw new CliUsageError(`--cwd and --to do not apply to lease. Usage: ${usage}`);
+			}
+			const sessionIds = argv.slice(1);
+			if (sessionIds.length === 0) throw new CliUsageError(`Missing session id. Usage: ${usage}`);
+			printSessionLeases(sessionIds, flags.json === true);
+			return;
+		}
+		if (flags.json) throw new CliUsageError(`--json only applies to lease. Usage: ${usage}`);
 		if (argv.length > (action === "pack" ? 3 : 2)) {
 			throw new CliUsageError(`Unexpected argument "${argv.at(-1)}". Usage: ${usage}`);
 		}
 		const source = args.source;
-		if (!source) throw new CliUsageError(`Missing ${action === "unpack" ? "archive" : "session"}. Usage: ${usage}`);
-		if (action !== "unpack" && flags.cwd !== undefined) {
-			throw new CliUsageError(`--cwd only applies to unpack. Usage: ${usage}`);
+		if (!source) {
+			const noun = action === "unpack" ? "archive" : action === "import-claude" ? "transcript" : "session";
+			throw new CliUsageError(`Missing ${noun}. Usage: ${usage}`);
+		}
+		if (action !== "unpack" && action !== "import-claude" && flags.cwd !== undefined) {
+			throw new CliUsageError(`--cwd only applies to unpack and import-claude. Usage: ${usage}`);
 		}
 		if (action !== "moved" && flags.to !== undefined) {
 			throw new CliUsageError(`--to only applies to moved. Usage: ${usage}`);
@@ -109,6 +148,21 @@ export default class Session extends Command {
 				case "moved": {
 					if (flags.to === undefined) throw new CliUsageError(`Missing --to <label>. Usage: ${usage}`);
 					await markSessionMoved(await this.#resolveSession(source), flags.to);
+					return;
+				}
+				case "import-claude": {
+					if (!flags.cwd) throw new CliUsageError(`Missing --cwd <dir>. Usage: ${usage}`);
+					try {
+						const manager = await new ClaudeSessionStore().importTranscript(source, flags.cwd, {
+							suppressBreadcrumb: true,
+						});
+						const file = manager.getSessionFile();
+						await manager.close();
+						if (!file) throw new Error("Imported session was not saved");
+						process.stdout.write(`${file}\n`);
+					} catch (error) {
+						throw new SessionTransferError(error instanceof Error ? error.message : String(error));
+					}
 					return;
 				}
 			}

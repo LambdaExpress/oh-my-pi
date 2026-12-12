@@ -16,13 +16,22 @@
  */
 
 import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
-import { applyCodexResponsesLiteShape } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
-import { createOpenAICodexCompatibilityMetadata } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
-import { applySessionHeader } from "@oh-my-pi/pi-ai/providers/inference-headers";
+import {
+	applyCodexResponsesLiteShape,
+	moveCodexInstructionsToInput,
+	withCodexRoutingFieldsFirst,
+} from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
+import {
+	applyInferenceHeaders,
+	applySessionHeader,
+	resolveOpenCodeGoCacheAffinity,
+} from "@oh-my-pi/pi-ai/providers/inference-headers";
 import {
 	encodeResponsesToolResultOutput,
+	getOpenAIPromptCacheKey,
 	hoistInterleavedResponsesToolBatchMessages,
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
@@ -35,16 +44,19 @@ import type {
 	Message,
 	Model,
 	ProviderSessionState,
+	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
 import {
 	dropMalformedOpenAIResponsesToolCalls,
 	getOpenAIResponsesHistoryItems,
 	getOpenAIResponsesHistoryPayload,
 	normalizeResponsesToolCallId,
+	stripOpenAIResponsesInternalMetadataForReplay,
 	stripOpenAIResponsesOutputOnlyStatusesForReplay,
 	truncateResponseItemId,
 } from "@oh-my-pi/pi-ai/utils";
 import { captureOpenAIHttpError } from "@oh-my-pi/pi-ai/utils/openai-http";
+import { withResolvedHeaders } from "@oh-my-pi/pi-ai/utils/model-headers";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import {
 	applyCodexResidencyHeader,
@@ -59,7 +71,13 @@ import { dataUrlImageSize } from "../image-tokens";
 import { Tokenizer } from "../tokenizer";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
-import { isOfficialOpenAiCompactionEndpoint } from "./compaction-v2-streaming";
+import {
+	compactionUsesResponsesLite,
+	parseResponsesCompactionUsage,
+	type ResponsesCompactionUsage,
+	remoteCompactionPolicyModel,
+	supportsOpenAiRemoteCompactionRoute,
+} from "./compaction-v2-streaming";
 import contextWindowTruncatedOutputPrompt from "./prompts/context-window-truncated-output.md" with { type: "text" };
 
 export * from "./compaction-v2-streaming";
@@ -100,18 +118,13 @@ interface RemoteEstimateParts {
 	imageTokens: number;
 }
 
-function collectRemoteCompactionEstimate(
-	value: unknown,
-	tokenizer: Tokenizer,
-	dropEncrypted: boolean,
-	parts: RemoteEstimateParts,
-): void {
+function collectRemoteCompactionEstimate(value: unknown, tokenizer: Tokenizer, parts: RemoteEstimateParts): void {
 	if (typeof value === "string") {
 		if (value) parts.fragments.push(value);
 		return;
 	}
 	if (Array.isArray(value)) {
-		for (const item of value) collectRemoteCompactionEstimate(item, tokenizer, dropEncrypted, parts);
+		for (const item of value) collectRemoteCompactionEstimate(item, tokenizer, parts);
 		return;
 	}
 	if (value === null || typeof value !== "object") {
@@ -141,9 +154,9 @@ function collectRemoteCompactionEstimate(
 		// Opaque encrypted reasoning/compaction state: its local base64 size far
 		// exceeds what the provider bills, so it stays out of the fit estimate
 		// (same policy as `MessageCountOptions.excludeEncryptedReasoning`).
-		if (item === undefined || (dropEncrypted && key === "encrypted_content" && typeof item === "string")) continue;
+		if (item === undefined || (key === "encrypted_content" && typeof item === "string")) continue;
 		parts.framing.push(key);
-		collectRemoteCompactionEstimate(item, tokenizer, dropEncrypted, parts);
+		collectRemoteCompactionEstimate(item, tokenizer, parts);
 	}
 }
 
@@ -155,26 +168,25 @@ function collectRemoteCompactionEstimate(
 function remoteCompactionEstimateParts(
 	value: unknown,
 	tokenizer: Tokenizer,
-	dropEncrypted: boolean,
 ): { fragments: string[]; imageTokens: number } {
 	const parts: RemoteEstimateParts = { fragments: [], framing: [], imageTokens: 0 };
-	collectRemoteCompactionEstimate(value, tokenizer, dropEncrypted, parts);
+	collectRemoteCompactionEstimate(value, tokenizer, parts);
 	if (parts.framing.length > 0) parts.fragments.push(parts.framing.join(" "));
 	return { fragments: parts.fragments, imageTokens: parts.imageTokens };
 }
 
 /**
  * Tokens of stored Responses replacement history. Retained `input_image` parts
- * count at their image estimate rather than as base64 text; everything else,
- * opaque compaction state included, counts as decoded text.
+ * count at their image estimate, not their base64 size. Opaque encrypted state
+ * stays excluded, matching ordinary message estimates and remote fit checks.
  */
 export function countResponsesHistoryTokens(items: unknown[], tokenizer: Tokenizer): number {
-	const { fragments, imageTokens } = remoteCompactionEstimateParts(items, tokenizer, false);
+	const { fragments, imageTokens } = remoteCompactionEstimateParts(items, tokenizer);
 	return (fragments.length === 0 ? 0 : tokenizer.countTokens(fragments)) + imageTokens;
 }
 
-export interface TrimRemoteCompactionInputResult {
-	input: Array<Record<string, unknown>>;
+export interface TrimRemoteCompactionInputResult<T = Record<string, unknown>> {
+	input: T[];
 	rewrittenOutputs: number;
 	estimatedTokensBefore: number;
 	estimatedTokensAfter: number;
@@ -205,16 +217,15 @@ interface RemoteCompactionBudgetProbe {
  * request fits.
  */
 function probeRemoteCompactionInputBudget(
-	input: Array<Record<string, unknown>>,
+	input: unknown[],
 	tokenizer: Tokenizer,
-	instructions: string,
+	instructions: string | undefined,
 	tools: unknown[] | undefined,
 	contextWindow: number | null | undefined,
 ): RemoteCompactionBudgetProbe {
 	const { fragments, imageTokens } = remoteCompactionEstimateParts(
 		{ instructions, input, ...(tools ? { tools } : {}) },
 		tokenizer,
-		true,
 	);
 	const flatTokens = imageTokens + REMOTE_COMPACTION_REQUEST_OVERHEAD_TOKENS;
 	if (!contextWindow || contextWindow <= 0) {
@@ -270,14 +281,14 @@ export interface TrimRemoteCompactionOptions {
  * fits but whose image estimate does not is still sendable: refusing it on an
  * image guess would skip native compaction the provider would have accepted.
  */
-export function trimRemoteCompactionInputToContextWindow(
-	input: Array<Record<string, unknown>>,
+export function trimRemoteCompactionInputToContextWindow<T>(
+	input: T[],
 	tokenizer: Tokenizer,
 	contextWindow: number | null | undefined,
-	instructions: string,
+	instructions: string | undefined,
 	tools?: unknown[],
 	options?: TrimRemoteCompactionOptions,
-): TrimRemoteCompactionInputResult {
+): TrimRemoteCompactionInputResult<T | Record<string, unknown>> {
 	const before = probeRemoteCompactionInputBudget(input, tokenizer, instructions, tools, contextWindow);
 	if (before.fits || options?.rewriteOutputs === false) {
 		return {
@@ -289,11 +300,12 @@ export function trimRemoteCompactionInputToContextWindow(
 		};
 	}
 
-	let rewrittenInput: Array<Record<string, unknown>> | undefined;
+	let rewrittenInput: Array<T | Record<string, unknown>> | undefined;
 	let after = before;
 	let rewrittenOutputs = 0;
 	for (let index = input.length - 1; index >= 0 && !after.fits; index--) {
 		const item = input[index];
+		if (!isRecord(item)) break;
 		if (isToolResultImageAttachment(item)) continue;
 		const rewritten = rewriteToolOutputForContextWindow(item);
 		if (!rewritten) break;
@@ -333,7 +345,7 @@ export function trimRemoteCompactionInputToContextWindow(
  * @throws Error flagged `ContextOverflow` when `trimmed.fits` is false, so
  *   compaction callers skip retries and advance to the next method.
  */
-export function assertRemoteCompactionInputFits(trimmed: TrimRemoteCompactionInputResult, model: Model): void {
+export function assertRemoteCompactionInputFits(trimmed: TrimRemoteCompactionInputResult<unknown>, model: Model): void {
 	if (trimmed.fits) return;
 	throw attach(
 		new Error(
@@ -360,6 +372,13 @@ export interface OpenAiRemoteCompactionRequest {
 	model: string;
 	input: Array<Record<string, unknown>>;
 	instructions: string;
+	/**
+	 * Responses body cache identity. Mirrors the V2 body: the explicit
+	 * prompt-cache key when supplied (normalized to the 64-char wire limit),
+	 * else the session-derived cache id — retention-gated through
+	 * `getOpenAIPromptCacheKey`; absent when it resolves to nothing.
+	 */
+	prompt_cache_key?: string;
 	reasoning?: {
 		context?: string;
 		[key: string]: unknown;
@@ -367,7 +386,10 @@ export interface OpenAiRemoteCompactionRequest {
 	include?: string[];
 }
 
-export interface OpenAiRemoteCompactionResponse extends OpenAiRemoteCompactionPreserveData {}
+/** A `/responses/compact` result: the history to preserve, plus the usage the body reported. */
+export interface OpenAiRemoteCompactionResponse extends OpenAiRemoteCompactionPreserveData {
+	usage?: ResponsesCompactionUsage;
+}
 
 export interface RemoteCompactionRequest {
 	systemPrompt: string;
@@ -385,19 +407,18 @@ export interface RemoteCompactionResponse {
 // ============================================================================
 
 export function shouldUseOpenAiRemoteCompaction(model: Model): boolean {
-	if (model.remoteCompaction?.enabled === false) return false;
+	if (!supportsOpenAiRemoteCompactionRoute(model, model.remoteCompaction?.endpoint)) return false;
 	// ChatGPT's Codex backend exposes V2 compaction on /codex/responses, but
 	// does not expose the OpenAI V1 /responses/compact endpoint. Only use the
 	// V1 path for Codex when an explicit compatible endpoint was configured.
-	if (model.provider === "openai-codex" && (model.remoteCompaction?.endpoint?.trim().length ?? 0) === 0) {
-		return false;
+	if (model.provider === "openai-codex") {
+		return (model.remoteCompaction?.endpoint?.trim().length ?? 0) > 0;
 	}
-	// Local gate: the model route and any compact endpoint override must both be first-party.
-	return isOfficialOpenAiCompactionEndpoint(model, model.remoteCompaction?.endpoint);
+	return true;
 }
 
 function resolveOpenAiCompactEndpoint(model: Model): string {
-	const configuredEndpoint = model.remoteCompaction?.endpoint;
+	const configuredEndpoint = model.remoteCompaction?.endpoint?.trim() || undefined;
 	const compactionApi = model.remoteCompaction?.api ?? model.api;
 	if (compactionApi === "azure-openai-responses") {
 		return resolveAzureOpenAiCompactEndpoint(model, configuredEndpoint);
@@ -408,7 +429,7 @@ function resolveOpenAiCompactEndpoint(model: Model): string {
 	}
 
 	const defaultBase = "https://api.openai.com/v1";
-	const rawBase = model.baseUrl && model.baseUrl.length > 0 ? model.baseUrl : defaultBase;
+	const rawBase = model.baseUrl?.trim() || defaultBase;
 	const normalizedBase = rawBase.endsWith("/") ? rawBase.slice(0, -1) : rawBase;
 	if (normalizedBase.endsWith("/v1")) return `${normalizedBase}/responses/compact`;
 	return `${normalizedBase}/v1/responses/compact`;
@@ -542,6 +563,44 @@ function computerHistoryNote(item: Record<string, unknown>): Record<string, unkn
 	};
 }
 
+function degradeUnresolvedBlobImagePart(part: Record<string, unknown>): Record<string, unknown> | undefined {
+	if (part.type !== "input_image") return undefined;
+	if (typeof part.image_url === "string" && isUnresolvedBlobRef(part.image_url)) {
+		return { type: "input_text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER };
+	}
+	return undefined;
+}
+
+function degradeUnresolvedBlobHistoryItem(item: Record<string, unknown>): Record<string, unknown> | undefined {
+	const asPart = degradeUnresolvedBlobImagePart(item);
+	if (asPart) return asPart;
+	if (!Array.isArray(item.content)) return undefined;
+	let content: unknown[] | undefined;
+	for (let i = 0; i < item.content.length; i++) {
+		const part = item.content[i];
+		if (!part || typeof part !== "object") continue;
+		const rewritten = degradeUnresolvedBlobImagePart(part as Record<string, unknown>);
+		if (!rewritten) continue;
+		content ??= [...item.content];
+		content[i] = rewritten;
+	}
+	return content ? { ...item, content } : undefined;
+}
+
+/** Rewrite bare `blob:sha256:` `image_url`s in replayed native history so they never reach the provider. */
+export function degradeUnresolvedBlobHistoryItems(
+	items: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+	let copied: Array<Record<string, unknown>> | undefined;
+	for (let i = 0; i < items.length; i++) {
+		const rewritten = degradeUnresolvedBlobHistoryItem(items[i]!);
+		if (!rewritten) continue;
+		copied ??= [...items];
+		copied[i] = rewritten;
+	}
+	return copied ?? items;
+}
+
 function adaptComputerHistoryForCompaction(
 	items: Array<Record<string, unknown>>,
 	supportsComputerUse: boolean,
@@ -592,7 +651,10 @@ export function buildOpenAiNativeHistory(
 	supportsImageDetailOriginal = false,
 ): Array<Record<string, unknown>> {
 	const input: Array<Record<string, unknown>> = previousReplacementHistory
-		? adaptComputerHistoryForCompaction([...previousReplacementHistory], model.supportsComputerUse === true)
+		? adaptComputerHistoryForCompaction(
+				[...degradeUnresolvedBlobHistoryItems(previousReplacementHistory)],
+				model.supportsComputerUse === true,
+			)
 		: [];
 	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id));
 
@@ -615,7 +677,7 @@ export function buildOpenAiNativeHistory(
 					}
 				}
 				const historyItems = adaptComputerHistoryForCompaction(
-					dropMalformedOpenAIResponsesToolCalls(rawHistoryItems),
+					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(rawHistoryItems)),
 					model.supportsComputerUse === true,
 				);
 				input.push(...historyItems);
@@ -637,10 +699,19 @@ export function buildOpenAiNativeHistory(
 						continue;
 					}
 					if (block.type === "image") {
+						// Unresolved `blob:sha256:` refs must not become poisoned data
+						// URLs (HTTP 400 on every later turn); degrade to a placeholder.
+						if (isUnresolvedBlobRef(block.data) && !block.url) {
+							contentBlocks.push({
+								type: "input_text",
+								text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER,
+							});
+							continue;
+						}
 						contentBlocks.push({
 							type: "input_image",
 							detail: "auto",
-							image_url: `data:${block.mimeType};base64,${block.data}`,
+							image_url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
 						});
 					}
 				}
@@ -669,7 +740,7 @@ export function buildOpenAiNativeHistory(
 					}
 				}
 				const historyItems = adaptComputerHistoryForCompaction(
-					dropMalformedOpenAIResponsesToolCalls(providerPayload.items),
+					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(providerPayload.items)),
 					model.supportsComputerUse === true,
 				);
 				if (providerPayload.dt) {
@@ -692,7 +763,7 @@ export function buildOpenAiNativeHistory(
 				if (block.type === "thinking" && assistant.stopReason !== "error" && block.thinkingSignature) {
 					try {
 						const reasoningItem = JSON.parse(block.thinkingSignature) as Record<string, unknown>;
-						if (reasoningItem && typeof reasoningItem === "object") {
+						if (reasoningItem && typeof reasoningItem === "object" && reasoningItem.type === "reasoning") {
 							input.push(reasoningItem);
 						}
 					} catch {
@@ -838,6 +909,9 @@ export function buildOpenAiNativeHistory(
 		msgIndex++;
 	}
 
+	for (let index = 0; index < input.length; index++) {
+		input[index] = stripOpenAIResponsesInternalMetadataForReplay(input[index]!);
+	}
 	return stripOpenAIResponsesOutputOnlyStatusesForReplay(hoistInterleavedResponsesToolBatchMessages(input));
 }
 
@@ -854,12 +928,23 @@ export async function requestOpenAiRemoteCompaction(
 		fetch?: FetchImpl;
 		timeoutMs?: number;
 		sessionId?: string;
+		/**
+		 * Explicit prompt-cache identity. Feeds the Go family affinity header
+		 * (`x-opencode-session`) and the Responses body `prompt_cache_key`
+		 * under the same KDL gate as the V2 request; an absent/empty key keeps
+		 * the child conversation id.
+		 */
+		promptCacheKey?: string;
 		providerSessionState?: Map<string, ProviderSessionState>;
 		codexCompaction?: CodexCompactionContext;
 		/** Forwarded to {@link trimRemoteCompactionInputToContextWindow}. */
 		rewriteOutputs?: boolean;
 	},
 ): Promise<OpenAiRemoteCompactionResponse> {
+	if (!shouldUseOpenAiRemoteCompaction(model)) {
+		throw new Error("Model does not declare a supported native compaction route");
+	}
+	model = await withResolvedHeaders(model, signal);
 	let fetchImpl: FetchImpl = opts?.fetch ?? fetch;
 	if (isBedrockOpenAIUrl(model.baseUrl)) {
 		({ model, apiKey, fetch: fetchImpl } = await prepareBedrockCompactionRequest(model, apiKey, opts?.fetch, signal));
@@ -885,6 +970,12 @@ export async function requestOpenAiRemoteCompaction(
 		});
 	}
 	assertRemoteCompactionInputFits(trimmed, model);
+	// Same cache identity as the V2 request: the resolved id prefers the
+	// explicit prompt-cache key and falls back to the session id, all
+	// retention-gated by getOpenAIPromptCacheKey (PI_CACHE_RETENTION=none
+	// resolves to nothing here, which then also drops the affinity below).
+	const cacheOptions = { sessionId: opts?.sessionId, promptCacheKey: opts?.promptCacheKey };
+	const promptCacheSessionId = getOpenAIPromptCacheKey(cacheOptions);
 	const request: OpenAiRemoteCompactionRequest = {
 		model: requestModel,
 		// Preserve the native transcript. Only oversized trailing tool outputs are
@@ -892,6 +983,7 @@ export async function requestOpenAiRemoteCompaction(
 		// reasoning, or call/result pairing.
 		input: trimmed.input,
 		instructions,
+		...(promptCacheSessionId ? { prompt_cache_key: promptCacheSessionId } : {}),
 	};
 	const isAzureOpenAiResponses = (model.remoteCompaction?.api ?? model.api) === "azure-openai-responses";
 	const isCodexResponses =
@@ -907,10 +999,30 @@ export async function requestOpenAiRemoteCompaction(
 				Authorization: `Bearer ${apiKey}`,
 				...model.headers,
 			};
+	// Same gate as the V2 request, against the request this compaction actually
+	// sends. Azure keeps its plain header shape (V2 skips the cascade there too).
+	// Only an EXPLICIT prompt-cache key feeds the affinity; the sessionId-derived
+	// cache id never does. `promptCacheSessionId` is already retention-gated.
+	if (!isAzureOpenAiResponses) {
+		applyInferenceHeaders(headers, {
+			provider: model.provider,
+			providerType: model.providerType,
+			protocol: "openai",
+			sessionId: opts?.sessionId,
+			compat: model.compat,
+			cacheAffinity: resolveOpenCodeGoCacheAffinity(
+				remoteCompactionPolicyModel(model),
+				opts?.promptCacheKey ? promptCacheSessionId : undefined,
+			),
+		});
+	}
 	applySessionHeader(headers, model.compat, opts?.sessionId);
 
 	// Codex endpoints require additional auth headers
 	if (isCodexResponses) {
+		// Keep transport loading on the actual Codex request path, not compaction policy inspection.
+		const { createOpenAICodexCompatibilityMetadata } =
+			await import("@oh-my-pi/pi-ai/providers/openai-codex-responses");
 		const accountId = getCodexAccountId(apiKey);
 		if (accountId) {
 			headers[OPENAI_HEADERS.ACCOUNT_ID] = accountId;
@@ -920,7 +1032,6 @@ export async function requestOpenAiRemoteCompaction(
 		if (attestation) {
 			headers[OPENAI_HEADERS.ATTESTATION] = attestation;
 		}
-		headers[OPENAI_HEADERS.BETA] = OPENAI_HEADER_VALUES.BETA_RESPONSES;
 		headers[OPENAI_HEADERS.ORIGINATOR] = OPENAI_HEADER_VALUES.ORIGINATOR_CODEX;
 		// This compaction request sends no `service_tier`, so the hint is model-only.
 		headers[OPENAI_HEADERS.ROUTING_HINT] = codexRoutingHint(request.model, undefined);
@@ -937,10 +1048,11 @@ export async function requestOpenAiRemoteCompaction(
 				includeInstallationHeader: true,
 			}).headers,
 		);
-		// Responses Lite models take the same rewrite on `/responses/compact`:
-		// instructions ride as an input item and the lite marker header is set
-		// (codex-rs routes compaction through `build_responses_request`).
-		if (model.useResponsesLite) {
+		// codex-rs routes `/responses/compact` through `build_responses_request`:
+		// instructions always ride as a leading input item, and a Responses Lite
+		// session additionally takes the Lite rewrite and marker header.
+		moveCodexInstructionsToInput(request);
+		if (compactionUsesResponsesLite(model)) {
 			applyCodexResponsesLiteShape(request);
 			headers[OPENAI_HEADERS.RESPONSES_LITE] = "true";
 			request.reasoning = {
@@ -954,7 +1066,7 @@ export async function requestOpenAiRemoteCompaction(
 	const response = await fetchImpl(endpoint, {
 		method: "POST",
 		headers,
-		body: stringifyJson(request),
+		body: stringifyJson(isCodexResponses ? withCodexRoutingFieldsFirst(request) : request),
 		signal: ptree.combineSignals(signal, opts?.timeoutMs ?? REMOTE_COMPACTION_TIMEOUT_MS),
 	});
 
@@ -976,7 +1088,7 @@ export async function requestOpenAiRemoteCompaction(
 		);
 	}
 
-	const data = (await response.json()) as { output?: unknown[] } | undefined;
+	const data = (await response.json()) as { output?: unknown[]; usage?: unknown } | undefined;
 	const rawOutput = data?.output ?? [];
 	const replacementHistory = rawOutput.filter(
 		(item): item is Record<string, unknown> =>
@@ -1001,7 +1113,8 @@ export async function requestOpenAiRemoteCompaction(
 		});
 		throw new Error("Remote compaction response missing compaction item");
 	}
-	return { provider: model.provider, replacementHistory, compactionItem };
+	const usage = parseResponsesCompactionUsage(data?.usage);
+	return { provider: model.provider, replacementHistory, compactionItem, ...(usage ? { usage } : {}) };
 }
 
 /**
@@ -1014,16 +1127,24 @@ export async function requestOpenAiRemoteCompaction(
  * HTTP 400 `"'messages' is required"`, compaction silently fell back to
  * local summarization, and context grew unbounded.
  *
- * When `context.model` is provided the chat-completions body is tagged with
- * that model's wire id (llama.cpp requires the field) and `context.apiKey` is
- * forwarded as `Authorization: Bearer`. Callers wrap this in `withAuth` so
- * 401s force-refresh through the standard credential rotation policy.
+ * On chat-completions endpoints the model's request headers are resolved for
+ * each call, its wire id is sent (llama.cpp requires it), and `opts.apiKey` is
+ * forwarded as `Authorization: Bearer`. Custom summarizers receive no model
+ * credentials. `opts.onPayload` can inspect or replace either request body.
+ * Callers wrap this in `withAuth` so 401s force-refresh through the standard
+ * credential rotation policy.
  */
 export async function requestRemoteCompaction(
 	endpoint: string,
 	request: RemoteCompactionRequest,
 	signal?: AbortSignal,
-	opts?: { fetch?: FetchImpl; timeoutMs?: number; model?: Model; apiKey?: string },
+	opts?: {
+		fetch?: FetchImpl;
+		timeoutMs?: number;
+		model?: Model;
+		apiKey?: string;
+		onPayload?: SimpleStreamOptions["onPayload"];
+	},
 ): Promise<RemoteCompactionResponse> {
 	let endpointPath = endpoint;
 	try {
@@ -1032,13 +1153,18 @@ export async function requestRemoteCompaction(
 		// Keep the raw endpoint for relative/custom fetch implementations.
 	}
 	const isChatCompletions = /\/chat\/completions\/?$/.test(endpointPath);
-	const headers: Record<string, string> = { "content-type": "application/json" };
+	const headers = new Headers({ "content-type": "application/json" });
 	if (isChatCompletions) {
-		if (opts?.apiKey) headers.Authorization = `Bearer ${opts.apiKey}`;
-		if (opts?.model?.headers) Object.assign(headers, opts.model.headers);
+		if (opts?.apiKey) headers.set("Authorization", `Bearer ${opts.apiKey}`);
+		const model = opts?.model;
+		const configuredHeaders = model ? (await withResolvedHeaders(model, signal)).headers : undefined;
+		// `set` replaces case-insensitively, so a configured `authorization` overrides the default bearer.
+		if (configuredHeaders) {
+			for (const name in configuredHeaders) headers.set(name, configuredHeaders[name]!);
+		}
 	}
 
-	const body: Record<string, unknown> = isChatCompletions
+	let body: unknown = isChatCompletions
 		? {
 				model: opts?.model ? resolveOpenAiCompactModel(opts.model) : undefined,
 				messages: [
@@ -1049,6 +1175,8 @@ export async function requestRemoteCompaction(
 				max_tokens: request.maxTokens,
 			}
 		: { systemPrompt: request.systemPrompt, prompt: request.prompt, maxTokens: request.maxTokens };
+	const replacement = await opts?.onPayload?.(body, opts.model, signal);
+	if (replacement !== undefined) body = replacement;
 
 	const response = await (opts?.fetch ?? fetch)(endpoint, {
 		method: "POST",

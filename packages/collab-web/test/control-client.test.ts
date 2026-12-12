@@ -50,6 +50,7 @@ afterEach(() => {
 	for (const client of clients) client.close();
 	clients.length = 0;
 	vi.restoreAllMocks();
+	vi.useRealTimers();
 });
 
 /**
@@ -119,6 +120,7 @@ describe("ControlClient frame apply", () => {
 
 	it("ctrl-error surfaces onError and leaves the snapshot untouched", () => {
 		const { client, socket } = makeClient(CTRL_VIEW_LINK);
+		socket.onFrame?.(welcomeFrame(true), 0);
 		const onError = vi.fn();
 		client.onError = onError;
 		const before = client.getSnapshot();
@@ -128,6 +130,12 @@ describe("ControlClient frame apply", () => {
 		expect(onError).toHaveBeenCalledTimes(1);
 		expect(onError).toHaveBeenCalledWith("read-only");
 		expect(client.getSnapshot()).toBe(before);
+	});
+
+	it("ends a rejected control handshake immediately with the host's reason", () => {
+		const { client, socket } = makeClient(CTRL_WRITE_LINK);
+		socket.onFrame?.({ t: "ctrl-error", message: "protocol mismatch" }, 0);
+		expect(client.getSnapshot()).toMatchObject({ phase: "ended", endedReason: "protocol mismatch" });
 	});
 });
 
@@ -167,6 +175,19 @@ describe("ControlClient phase transitions", () => {
 		socket.onClose?.("connection lost (code 1006)", true);
 
 		expect(client.getSnapshot().phase).toBe("reconnecting");
+	});
+
+	it("starts a bounded welcome wait after a reconnect", () => {
+		vi.useFakeTimers();
+		const { client, socket } = makeClient(CTRL_WRITE_LINK);
+		socket.onFrame?.(welcomeFrame(), 0);
+		socket.onClose?.("connection lost", true);
+		socket.onOpen?.();
+		vi.advanceTimersByTime(30_000);
+		expect(client.getSnapshot()).toMatchObject({
+			phase: "ended",
+			endedReason: "timed out waiting for the host's welcome",
+		});
 	});
 
 	it("sends ctrl-hello with the write token on open and ctrl-list after welcome", () => {

@@ -1,22 +1,15 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import type { AsyncJob } from "@oh-my-pi/pi-coding-agent/async";
-import { SshTransferHud } from "@oh-my-pi/pi-coding-agent/modes/components/ssh-transfer-hud";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { buildAsyncResultBlock } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
-import type { AsyncJobSnapshot, AsyncJobSnapshotItem } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { buildAsyncResultBatchMessage } from "@oh-my-pi/pi-coding-agent/session/async-job-delivery";
-import type { SshTransferToolDetails } from "@oh-my-pi/pi-tui/tools/ssh-transfer-summary";
-import { setLocale } from "../../../src/i18n";
+import { describe, expect, it } from "bun:test";
+import { JobLines, JobLinesModel, jobLines } from "../../../src/ui/dock/jobs";
+import { printRows } from "../../../src/ui/print-rows";
+import type { AsyncJobSnapshotItem } from "../../../src/session/agent-session-types";
+import type { SshTransferToolDetails } from "../../../src/tools/ssh-transfer-summary";
 
-beforeAll(() => {
-	setLocale("en");
-});
+const SCOPE = "transfer-scope";
 
-afterAll(() => {
-	setLocale(null);
-});
-
-function details(status: SshTransferToolDetails["status"]): SshTransferToolDetails {
+function details(
+	status: SshTransferToolDetails["status"],
+	percent = status === "completed" ? 100 : 25,
+): SshTransferToolDetails {
 	return {
 		operation: "download",
 		host: "fixture",
@@ -24,14 +17,13 @@ function details(status: SshTransferToolDetails["status"]): SshTransferToolDetai
 		remotePath: "/srv/blob.bin",
 		status,
 		totalBytes: 1024 * 1024,
-		transferredBytes: status === "completed" ? 1024 * 1024 : 256 * 1024,
-		percent: status === "completed" ? 100 : 25,
+		transferredBytes: (1024 * 1024 * percent) / 100,
+		percent,
 		bytesPerSecond: 128 * 1024,
 		averageBytesPerSecond: 128 * 1024,
-		elapsedMs: 2_000,
-		...(status === "failed" || status === "cancelled" ? { error: "cleanup completed" } : {}),
+		elapsedMs: 2000,
 		async: {
-			state: status === "completed" ? "completed" : status === "running" ? "running" : "failed",
+			state: status === "running" ? "running" : status === "completed" ? "completed" : "failed",
 			jobId: "job-1",
 			type: "ssh_transfer",
 		},
@@ -40,7 +32,7 @@ function details(status: SshTransferToolDetails["status"]): SshTransferToolDetai
 
 function job(
 	status: AsyncJobSnapshotItem["status"],
-	options: { settled?: boolean; transferStatus?: SshTransferToolDetails["status"] } = {},
+	options: { percent?: number; settled?: boolean; transferStatus?: SshTransferToolDetails["status"] } = {},
 ): AsyncJobSnapshotItem {
 	return {
 		id: "job-1",
@@ -51,121 +43,86 @@ function job(
 		toolCallId: "tool-1",
 		progress: {
 			text: "transfer progress",
-			details: { ...details(options.transferStatus ?? status) },
+			details: { ...details(options.transferStatus ?? status, options.percent) },
 			updatedAt: 200,
 		},
 		...(options.settled ? { settledAt: 300 } : {}),
 	};
 }
 
-function render(hud: SshTransferHud): string {
-	return hud
-		.render(100)
-		.map(line => Bun.stripANSI(line))
-		.join("\n");
+function text(model: JobLinesModel): string {
+	return Bun.stripANSI(printRows(() => JobLines({ model, now: () => 3000 }), 120).join("\n"));
 }
 
-describe("SshTransferHud", () => {
-	beforeAll(async () => {
-		await initTheme();
+describe("SSH transfer job lines", () => {
+	it("updates one row through progress and removes its consumed terminal result", () => {
+		const model = new JobLinesModel();
+		model.updateTransfer(job("running"), SCOPE);
+		expect(text(model)).toContain("25.0%");
+		model.updateTransfer(job("running", { percent: 75 }), SCOPE);
+		expect(text(model)).toContain("75.0%");
+		expect(text(model)).not.toContain("25.0%");
+		model.updateTransfer(job("completed", { settled: true }), SCOPE);
+		expect(text(model)).toContain("100.0%");
+		expect(model.lines().map(line => line.id)).toEqual(["job-1"]);
+		expect(model.lines()[0]?.status).toBe("success");
+		model.markTransfersPersisted(["job-1"]);
+		expect(model.lines()).toEqual([]);
 	});
 
-	it("updates one stable row from running progress to the terminal result", () => {
-		const hud = new SshTransferHud();
-		hud.update(job("running"));
-		expect(render(hud)).toContain("25.0%");
-
-		hud.update(job("completed", { settled: true }));
-		const terminal = render(hud);
-		expect(terminal).toContain("100.0%");
-		expect(terminal).not.toContain("25.0%");
-		expect(hud.size).toBe(1);
-
-		hud.markPersisted(["job-1"]);
-		expect(hud.size).toBe(0);
-	});
-
-	it("keeps cancel-only results visible until cleanup settles and is persisted", () => {
-		const hud = new SshTransferHud();
-		hud.update(job("cancelled", { transferStatus: "running" }));
-		expect(render(hud)).toContain("Cancelling · cleanup in progress");
-		hud.markPersisted(["job-1"]);
-		expect(hud.size).toBe(1);
-
-		hud.update(job("cancelled", { settled: true, transferStatus: "cancelled" }));
-		expect(render(hud)).toContain("Error:");
-		hud.markPersisted(["job-1"]);
-		expect(hud.size).toBe(0);
-	});
-
-	it("restores active transfers and only terminal transfers still awaiting delivery", () => {
-		const hud = new SshTransferHud();
-		const terminal = job("completed", { settled: true });
-		const snapshot: AsyncJobSnapshot = {
-			running: [job("running")],
-			recent: [terminal, { ...terminal, id: "job-2", toolCallId: "tool-2" }],
-			delivery: {
-				queued: 1,
-				delivering: false,
-				pendingJobIds: ["job-2"],
-			},
-		};
-		hud.restore(snapshot);
-		expect(hud.size).toBe(2);
-		const rendered = render(hud);
-		expect(rendered).toContain("2 SSH transfers");
-	});
-	it("ignores non-SSH jobs when restoring a mixed async-job snapshot", () => {
-		const hud = new SshTransferHud();
-		const task: AsyncJobSnapshotItem = {
-			id: "task-1",
-			type: "task",
-			status: "running",
-			label: "Running agent Worker...",
-			startTime: 50,
-			toolCallId: "task-tool-1",
-		};
-		const snapshot: AsyncJobSnapshot = {
-			running: [task, job("running")],
-			recent: [{ ...task, id: "task-2", status: "completed", settledAt: 300 }],
-			delivery: {
-				queued: 1,
-				delivering: false,
-				pendingJobIds: ["task-2"],
-			},
-		};
-		hud.restore(snapshot);
-		expect(hud.size).toBe(1);
-		const rendered = render(hud);
-		expect(rendered).toContain("1 SSH transfer");
-		expect(rendered).not.toContain("Running agent");
-	});
-	it("rebuilds the delivered transfer result from the async job", () => {
-		const transfer = details("cancelled");
-		const asyncJob: AsyncJob = {
-			id: "job-1",
-			type: "ssh_transfer",
-			status: "cancelled",
-			label: "download blob",
-			startTime: 100,
-			abortController: new AbortController(),
-			promise: Promise.resolve(),
-			toolCallId: "tool-1",
-			progress: { text: "cancelled", details: { ...transfer }, updatedAt: 300 },
-			settledAt: 300,
-		};
-		const message = buildAsyncResultBatchMessage([
-			{ jobId: asyncJob.id, result: "cancelled", job: asyncJob, durationMs: 2_000, epoch: 0 },
+	it("keeps cancellation visible until physical cleanup settles", () => {
+		const model = new JobLinesModel();
+		model.updateTransfer(job("cancelled", { transferStatus: "running" }), SCOPE);
+		model.markTransfersPersisted(["job-1"]);
+		expect(model.lines().map(line => [line.id, line.status, line.stoppedMs])).toEqual([
+			["job-1", undefined, undefined],
 		]);
-		expect(message).not.toBeNull();
+		model.updateTransfer(job("cancelled", { settled: true, transferStatus: "cancelled" }), SCOPE);
+		expect(model.lines()[0]?.status).toBe("aborted");
+		model.markTransfersPersisted(["job-1"]);
+		expect(model.lines()).toEqual([]);
+	});
 
-		const output = buildAsyncResultBlock(message!)
-			.render(120)
-			.map(line => Bun.stripANSI(line))
-			.join("\n");
-		expect(output).toContain("Background SSH transfer cancelled");
-		expect(output).toContain("Download [fixture]");
-		expect(output).toContain("128.0KB/s");
-		expect(output).toContain("Error: cleanup completed");
+	it("does not reintroduce a delivered transfer from a later manager snapshot", () => {
+		const model = new JobLinesModel();
+		const terminal = job("completed", { settled: true });
+		model.updateTransfer(terminal, SCOPE);
+		model.markTransfersPersisted([terminal.id]);
+		const running = { ...job("running"), id: "running-job", toolCallId: "running-call" };
+		const pending = { ...terminal, id: "pending-job", toolCallId: "pending-call" };
+		model.setLines(
+			jobLines([terminal, running, pending], () => undefined),
+			SCOPE,
+		);
+		expect(model.lines().map(line => line.id)).toEqual(["running-job", "pending-job"]);
+		model.markTransfersPersisted([running.id, pending.id]);
+		expect(model.lines().map(line => line.id)).toEqual(["running-job"]);
+	});
+
+	it("fences persisted IDs when the viewed runtime scope changes", () => {
+		const model = new JobLinesModel();
+		model.updateTransfer(job("completed", { settled: true }), SCOPE);
+		model.markTransfersPersisted(["job-1"]);
+		model.updateTransfer(job("running"), "new-scope");
+		expect(model.lines().map(line => [line.id, line.status])).toEqual([["job-1", undefined]]);
+		expect(text(model)).toContain("25.0%");
+	});
+
+	it("ignores agent jobs while retaining transfer progress", () => {
+		const model = new JobLinesModel();
+		model.updateTransfer(
+			{
+				id: "agent-job",
+				type: "task",
+				status: "running",
+				label: "Running agent",
+				startTime: 50,
+				toolCallId: "agent-call",
+			},
+			SCOPE,
+		);
+		model.updateTransfer(job("running"), SCOPE);
+		expect(model.lines().map(line => line.id)).toEqual(["job-1"]);
+		expect(text(model)).not.toContain("Running agent");
 	});
 });

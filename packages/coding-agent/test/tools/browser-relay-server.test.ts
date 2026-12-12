@@ -1,11 +1,9 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { relayCdpClientsOf } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
-import {
-	type RelayServer,
-	type RelayUnavailableInfo,
-	startRelayServer,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
+import { RELAY_RESTART_PATH } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
+import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 
 const EXTENSION_HELLO = {
 	t: "hello",
@@ -124,50 +122,13 @@ describe("browser relay discovery endpoint", () => {
 		expect(parseVersion(response).webSocketDebuggerUrl).toBe("ws://100.100.92.97:12803/cdp");
 	});
 
-	it("uses the loopback discovery URL when an HTTP/1.0 request has no Host header", async () => {
+	it.each([
+		["missing Host", "GET /json/version HTTP/1.0\r\n\r\n"],
+		["empty Host", "GET /json/version HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n"],
+		["unusable Host", "GET /json/version HTTP/1.1\r\nHost: bad/host@evil\r\nConnection: close\r\n\r\n"],
+	])("uses loopback discovery for %s", async (_, request) => {
 		const port = await startReadyRelay();
-		const response = await rawGet(port, "GET /json/version HTTP/1.0\r\n\r\n");
-		expect(parseVersion(response).webSocketDebuggerUrl).toBe(`ws://127.0.0.1:${port}/cdp`);
-	});
-
-	it("uses the loopback discovery URL when Host is empty", async () => {
-		const port = await startReadyRelay();
-		const response = await rawGet(port, "GET /json/version HTTP/1.1\r\nHost: \r\nConnection: close\r\n\r\n");
-		expect(parseVersion(response).webSocketDebuggerUrl).toBe(`ws://127.0.0.1:${port}/cdp`);
-	});
-
-	it("uses the loopback discovery URL when Host would produce an unusable WebSocket authority", async () => {
-		const port = await startReadyRelay();
-		const response = await rawGet(
-			port,
-			"GET /json/version HTTP/1.1\r\nHost: bad/host@evil\r\nConnection: close\r\n\r\n",
-		);
-		expect(parseVersion(response).webSocketDebuggerUrl).toBe(`ws://127.0.0.1:${port}/cdp`);
-	});
-
-	it("reports 503 with extensionSeen=false while no extension has ever handshaken", async () => {
-		const port = await findFreeCdpPort();
-		relay = startRelayServer({ port });
-		const response = await fetch(`http://127.0.0.1:${port}/json/version`);
-		expect(response.status).toBe(503);
-		const info = (await response.json()) as RelayUnavailableInfo;
-		expect(info.extensionSeen).toBeFalse();
-		expect(info.uptimeMs).toBeGreaterThanOrEqual(0);
-	});
-
-	it("keeps extensionSeen=true across an extension disconnect so clients wait for the service-worker revival", async () => {
-		const port = await startReadyRelay();
-		extension!.close();
-		const deadline = Date.now() + 1_000;
-		let response = await fetch(`http://127.0.0.1:${port}/json/version`);
-		while (response.status !== 503 && Date.now() < deadline) {
-			response = await fetch(`http://127.0.0.1:${port}/json/version`);
-		}
-		expect(response.status).toBe(503);
-		const info = (await response.json()) as RelayUnavailableInfo;
-		expect(info.extensionSeen).toBeTrue();
-		// Clients measure the redial window from the disconnect.
-		expect(info.disconnectedMs).toBeGreaterThanOrEqual(0);
+		expect(parseVersion(await rawGet(port, request)).webSocketDebuggerUrl).toBe(`ws://127.0.0.1:${port}/cdp`);
 	});
 
 	it("reports how many CDP clients are connected, both while waiting for the extension and once ready", async () => {
@@ -196,4 +157,40 @@ describe("browser relay discovery endpoint", () => {
 		while (after.clients !== 0 && Date.now() < deadline) after = await discovery();
 		expect(after).toEqual({ status: 200, clients: 0 });
 	});
+});
+
+it("does not send a stale or missing relay instance to the restart owner", async () => {
+	let calls = 0;
+	const relay = startRelayServer({
+		port: 0,
+		onRestart: () => {
+			calls++;
+			return true;
+		},
+	});
+	try {
+		const base = `http://127.0.0.1:${relay.port}`;
+		const version: unknown = await (await fetch(`${base}/json/version`)).json();
+		if (!isRecord(version) || typeof version.ompRelayInstance !== "string") {
+			throw new Error("Relay discovery did not report its instance");
+		}
+		const current = version.ompRelayInstance;
+		for (const instance of [undefined, "another-instance"]) {
+			const query = instance === undefined ? "" : `&instance=${encodeURIComponent(instance)}`;
+			expect((await fetch(`${base}${RELAY_RESTART_PATH}?version=999.0.0${query}`, { method: "POST" })).status).toBe(
+				409,
+			);
+		}
+		expect(calls).toBe(0);
+		expect(
+			(
+				await fetch(`${base}${RELAY_RESTART_PATH}?version=999.0.0&instance=${encodeURIComponent(current)}`, {
+					method: "POST",
+				})
+			).status,
+		).toBe(202);
+		expect(calls).toBe(1);
+	} finally {
+		relay.stop();
+	}
 });

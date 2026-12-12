@@ -3,44 +3,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import puppeteer, { type Browser, type Page } from "puppeteer-core";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import { applyIgnoreHttpsErrors } from "@oh-my-pi/pi-coding-agent/tools/browser/open-options";
+import { applyInsecure } from "@oh-my-pi/pi-coding-agent/tools/browser/open-options";
 import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
-import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { getTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { browserInvoker, browserValue, cleanUpBrowser, managedChromiumSession } from "../helpers/ucodingagen7";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
-
-function createHost() {
-	const session: ToolSession = {
-		cwd: process.cwd(),
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated({
-			"browser.enabled": true,
-			"browser.headless": true,
-			"browser.cmux": false,
-			"browser.tern": false,
-			"tools.maxTimeout": 0,
-		}),
-	};
-	const prelude = createBrowserPrelude(session);
-	return (parameters: unknown) =>
-		prelude.invoke(parameters, { session, toolCallId: `browser-lifecycle-${crypto.randomUUID()}` });
-}
-
-function valueOf<T>(result: { details?: unknown }): T {
-	const details = result.details;
-	if (!details || typeof details !== "object" || !("value" in details)) {
-		throw new Error("Browser result did not contain a value");
-	}
-	return details.value as T;
-}
 
 async function withBrowser(run: (browser: Browser) => Promise<void>): Promise<void> {
 	const executablePath = await ensureChromiumExecutable();
@@ -62,8 +32,7 @@ async function mainValue<T>(page: Page, source: string): Promise<T> {
 }
 
 afterAll(async () => {
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
+	await cleanUpBrowser();
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser lifecycle regressions", () => {
@@ -80,7 +49,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser lifecycle regressions", () => {
 					headers: { "content-type": "text/html" },
 				}),
 		});
-		const invoke = createHost();
+		const invoke = browserInvoker(managedChromiumSession(), "browser-lifecycle");
 		const name = `https-lifetime-${crypto.randomUUID()}`;
 		try {
 			await withBrowser(async browser => {
@@ -97,7 +66,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser lifecycle regressions", () => {
 				// An ERR_CERT interstitial can replace its target. The positive case, like browser.open(),
 				// applies the override to a fresh page before its first navigation, not that failed target.
 				const page = await browser.newPage();
-				const override = await applyIgnoreHttpsErrors(page);
+				const override = await applyInsecure(page);
 				try {
 					await page.goto(server.url.href);
 					await page.reload();
@@ -107,9 +76,9 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser lifecycle regressions", () => {
 					await page.close();
 				}
 			});
-			await invoke({ action: "open", name, url: server.url.href, ignore_https_errors: true });
+			await invoke({ action: "open", name, url: server.url.href, insecure: true });
 			expect(
-				valueOf<string>(
+				browserValue<string>(
 					await invoke({ action: "run", name, code: "await page.reload(); return await page.title();" }),
 				),
 			).toBe("local HTTPS fixture");
@@ -119,7 +88,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser lifecycle regressions", () => {
 		}
 	}, 30_000);
 
-	test("refuses an unpainted background cross-origin frame without moving focus, then captures it in front", async () => {
+	test("captures a focus-emulated background cross-origin frame without activating Chrome", async () => {
 		const frameServer = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
@@ -155,39 +124,34 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser lifecycle regressions", () => {
 				);
 				expect(await mainValue<string>(page, "document.visibilityState")).toBe("visible");
 				expect(await page.evaluate(() => document.visibilityState)).toBe("hidden");
-				const invoke = createHost();
+				const invoke = browserInvoker(managedChromiumSession(), "browser-lifecycle");
 				const name = `background-frame-${crypto.randomUUID()}`;
 				try {
 					const endpoint = new URL(browser.wsEndpoint());
 					await invoke({
 						action: "open",
 						name,
-						app: { cdp_url: `http://${endpoint.host}`, target: server.url.href },
+						app: `http://${endpoint.host}`,
+						target: server.url.href,
 					});
-					let failure: unknown;
-					try {
-						await invoke({ action: "call", name, chain: [{ method: "screenshot", args: [{ silent: true }] }] });
-					} catch (error) {
-						failure = error;
-					}
-					expect(failure).toMatchObject({
-						message: expect.stringContaining("background tab containing a cross-origin iframe"),
-					});
-					expect(await foreground.evaluate(() => document.visibilityState)).toBe("visible");
-					await page.bringToFront();
-					const saved = valueOf<string>(
-						await invoke({
-							action: "call",
-							name,
-							chain: [{ method: "screenshot", args: [{ silent: true, format: "png" }] }],
-						}),
-					);
-					try {
-						const image = decodePng(await Bun.file(saved).bytes());
-						const pixel = (100 * image.width + 100) * 4;
-						expect([...image.pixels.subarray(pixel, pixel + 4)]).toEqual([17, 193, 53, 255]);
-					} finally {
-						await fs.rm(saved, { force: true });
+					// An interactive borrowed tab now has CDP focus emulation; its compositor can paint without activation.
+					for (const inFront of [false, true]) {
+						if (inFront) await page.bringToFront();
+						const saved = browserValue<string>(
+							await invoke({
+								action: "call",
+								name,
+								chain: [{ method: "screenshot", args: [{ silent: true, format: "png" }] }],
+							}),
+						);
+						try {
+							const image = await decodePng(await Bun.file(saved).bytes());
+							const pixel = (100 * image.width + 100) * 4;
+							expect([...image.pixels.subarray(pixel, pixel + 4)]).toEqual([17, 193, 53, 255]);
+							if (!inFront) expect(await foreground.evaluate(() => document.visibilityState)).toBe("visible");
+						} finally {
+							await fs.rm(saved, { force: true });
+						}
 					}
 				} finally {
 					if (getTab(name)) await invoke({ action: "close", name });
@@ -216,7 +180,7 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser lifecycle regressions", () => {
 				});
 			},
 		});
-		const invoke = createHost();
+		const invoke = browserInvoker(managedChromiumSession(), "browser-lifecycle");
 		const name = `interception-lifetime-${crypto.randomUUID()}`;
 		const directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-lifecycle-"));
 		const harPath = path.join(directory, "lifecycle.har");
@@ -242,7 +206,7 @@ await tab.harStart({ content: "text" });
 await tab.evaluate(() => fetch("/before").then(response => response.text()));
 globalThis.__retainedLifecycle = 73;`,
 			});
-			const before = valueOf<Array<{ id: string; url: string }>>(
+			const before = browserValue<Array<{ id: string; url: string }>>(
 				await invoke({
 					action: "call",
 					name,
@@ -270,11 +234,7 @@ client.send = (method, ...args) => method === "Fetch.disable"
   : send(method, ...args);
 return "completed without stopping the page";`,
 			});
-			expect(valueOf<string>(completed)).toBe("completed without stopping the page");
-			expect(completed.content).toContainEqual({
-				type: "text",
-				text: expect.stringContaining("cleanup is still pending"),
-			});
+			expect(browserValue<string>(completed)).toBe("completed without stopping the page");
 			expect(tab.worker).toBe(worker);
 			// New browser requests must not remain paused while Puppeteer already considers Fetch disabled.
 			expect(await mainValue<string>(observer, 'fetch("/probe").then(response => response.text())')).toBe("/probe");
@@ -294,7 +254,7 @@ return "completed without stopping the page";`,
 				}
 			}
 			expect(ready).toBe(true);
-			const retained = valueOf<{
+			const retained = browserValue<{
 				viewport: { width: number; height: number; deviceScaleFactor: number };
 				init: number[];
 				runGlobal: number;

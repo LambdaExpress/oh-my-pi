@@ -6,6 +6,7 @@ import type { ConnectionPhase, GuestClient } from "../../lib/client";
 import { desktopBridge } from "../../lib/desktop-bridge";
 import { shortenPath } from "../../lib/format";
 import { ModelPicker, ThinkingPicker } from "./ModelPicker";
+import { AskOptions } from "./AskOptions";
 
 export interface ComposerProps {
 	client: GuestClient;
@@ -77,6 +78,7 @@ function useCompositionGuard(): {
 interface AskEditorProps {
 	prefill: string | undefined;
 	onSubmit(value: string): void;
+	onActivity?(): void;
 }
 
 /**
@@ -84,7 +86,7 @@ interface AskEditorProps {
  * draft seeded from `prefill`, while re-sends of the same request never clobber a half-typed
  * draft. Submits verbatim — whitespace-only responses are intentional.
  */
-function AskEditor({ prefill, onSubmit }: AskEditorProps): ReactNode {
+function AskEditor({ prefill, onSubmit, onActivity }: AskEditorProps): ReactNode {
 	const [draft, setDraft] = useState(prefill ?? "");
 	const taRef = useRef<HTMLTextAreaElement | null>(null);
 	const { composingRef, onCompositionStart, onCompositionEnd } = useCompositionGuard();
@@ -94,6 +96,7 @@ function AskEditor({ prefill, onSubmit }: AskEditorProps): ReactNode {
 	}, [draft]);
 
 	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
+		onActivity?.();
 		if (shouldSubmitOnEnter(e, composingRef.current)) {
 			e.preventDefault();
 			onSubmit(draft);
@@ -106,7 +109,10 @@ function AskEditor({ prefill, onSubmit }: AskEditorProps): ReactNode {
 				ref={taRef}
 				className="sh-composer-input"
 				value={draft}
-				onChange={e => setDraft(e.target.value)}
+				onChange={e => {
+					setDraft(e.target.value);
+					onActivity?.();
+				}}
 				onKeyDown={onKeyDown}
 				onCompositionStart={onCompositionStart}
 				onCompositionEnd={onCompositionEnd}
@@ -288,10 +294,15 @@ export const Composer = memo(function Composer({
 
 	const send = useCallback((): void => {
 		const trimmed = text.trim();
-		if (!trimmed || !live || readOnly) return;
-		client.sendPrompt(trimmed);
+		if (!live || readOnly) return;
+		if (!trimmed) {
+			if (busy && queued > 0) client.sendDeliverQueue();
+			return;
+		}
+		if ((state?.continueShortcuts ?? [".", "c"]).includes(trimmed)) client.sendResume();
+		else client.sendPrompt(trimmed);
 		setText("");
-	}, [client, live, readOnly, text]);
+	}, [busy, client, live, queued, readOnly, state?.continueShortcuts, text]);
 
 	const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>): void => {
 		if (shouldSubmitOnEnter(e, composingRef.current)) {
@@ -306,41 +317,17 @@ export const Composer = memo(function Composer({
 				<div className="sh-composer-card">
 					<div className="sh-ask-title">{uiRequest.title}</div>
 					{uiRequest.kind === "select" ? (
-						<div className="sh-ask-options">
-							{uiRequest.options.map((option, index) => {
-								const label = typeof option === "string" ? option : option.label;
-								const checked = uiRequest.checkedIndices?.includes(index) ?? false;
-								return (
-									<button
-										key={`${uiRequest.reqId}-${index}-${label}`}
-										type="button"
-										className={`sh-ask-option${checked ? " sh-ask-option-checked" : ""}`}
-										onClick={() => client.sendUiResponse(uiRequest.reqId, label)}
-									>
-										<span className="sh-ask-option-marker">
-											{uiRequest.selectionMarker === "checkbox"
-												? checked
-													? "☑"
-													: "☐"
-												: checked
-													? "◉"
-													: "○"}
-										</span>
-										<span className="sh-ask-option-copy">
-											<span className="sh-ask-option-label">{label}</span>
-											{typeof option !== "string" && option.description && (
-												<span className="sh-ask-option-description">{option.description}</span>
-											)}
-										</span>
-									</button>
-								);
-							})}
-						</div>
+						<AskOptions
+							request={uiRequest}
+							onPick={label => client.sendUiResponse(uiRequest.reqId, label)}
+							onActivity={() => client.sendUiActivity(uiRequest.reqId)}
+						/>
 					) : (
 						<AskEditor
 							key={uiRequest.reqId}
 							prefill={uiRequest.prefill}
 							onSubmit={value => client.sendUiResponse(uiRequest.reqId, value)}
+							onActivity={() => client.sendUiActivity(uiRequest.reqId)}
 						/>
 					)}
 					<div className="sh-composer-controls sh-ask-actions">

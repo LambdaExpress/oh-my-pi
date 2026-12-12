@@ -1,110 +1,49 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getThemeByName, setThemeInstance, type Theme } from "@oh-my-pi/pi-tui/theme";
-import { type EvalToolDetails, evalToolRenderer } from "@oh-my-pi/pi-tui/tools/eval";
-import { renderCodeCell } from "@oh-my-pi/pi-tui/render";
+import { describe, expect, it } from "bun:test";
+import { toolCall, toolCallText } from "../helpers/tool-text";
 
-function renderCellOutputRows(output: string, uiTheme: Theme): string[] {
-	const details: EvalToolDetails = {
-		language: "python",
-		cells: [
-			{
-				index: 0,
-				code: "print('value')",
-				language: "python",
-				output,
-				status: "running",
-			},
-		],
-	};
-	const component = evalToolRenderer.renderResult(
-		{ content: [], details },
-		{ expanded: true, isPartial: true, spinnerFrame: 0 },
-		uiTheme,
-	);
-	return component.render(80).map(line => Bun.stripANSI(line));
-}
-
-function renderStrippedCodeCellRows(code: string, uiTheme: Theme): string[] {
-	const lines = renderCodeCell(
-		{
-			code,
-			language: "javascript",
-			width: 48,
-			codeTail: true,
-			codeMaxLines: 3,
-			expanded: false,
-		},
-		uiTheme,
-	).map(line => Bun.stripANSI(line));
-
-	return lines
-		.filter(line => line.startsWith(uiTheme.boxRound.vertical))
-		.map(line => {
-			const leftBorder = line.indexOf(uiTheme.boxRound.vertical);
-			const rightBorder = line.lastIndexOf(uiTheme.boxRound.vertical);
-			expect(rightBorder).toBeGreaterThan(leftBorder);
-			return line.slice(leftBorder + uiTheme.boxRound.vertical.length, rightBorder).trim();
-		});
-}
-
-describe("eval cell result rendering", () => {
-	let uiTheme: Theme;
-
-	beforeAll(async () => {
-		await Settings.init({ inMemory: true });
-		const loaded = await getThemeByName("dark");
-		if (!loaded) throw new Error("theme unavailable");
-		uiTheme = loaded;
-		setThemeInstance(loaded);
-	});
-
-	it("omits the terminal blank output row when a running cell ends with a newline", () => {
-		expect(renderCellOutputRows("running 10\n", uiTheme)).toEqual(renderCellOutputRows("running 10", uiTheme));
-	});
-
-	it("preserves interior blank output rows while omitting the terminal trailing newline", () => {
-		const rows = renderCellOutputRows("a\n\nb\n", uiTheme);
-		expect(rows).toEqual(renderCellOutputRows("a\n\nb", uiTheme));
-		expect(rows).not.toEqual(renderCellOutputRows("a\nb", uiTheme));
-	});
-
-	it("keeps a wrapped code tail within the preview budget without dropping its content", () => {
-		const code = 'const previewValue = "abcdefghijklmnopqrstuvwxyz0123456789";';
-		const rows = renderStrippedCodeCellRows(code, uiTheme);
-		const stripped = rows.join("\n");
-
-		expect(rows).toHaveLength(2);
-		expect(stripped).toContain("const previewValue");
-		expect(stripped).toContain("abcdefghijklmnopqrstuvwxyz0123456789");
-	});
-
-	it("renders aborted eval details as an errored cell with aborted output", () => {
-		const details: EvalToolDetails = {
-			language: "js",
-			isError: true,
-			cells: [
-				{
-					index: 0,
-					title: "abort case",
-					code: "await forever()",
-					language: "js",
-					output: "aborted",
-					status: "error",
+function rendered(output: string): string {
+	return toolCallText(
+		toolCall({
+			name: "eval",
+			args: { language: "python", code: "print('value')" },
+			partial: true,
+			expanded: true,
+			result: {
+				content: [],
+				details: {
+					language: "python",
+					cells: [{ index: 0, code: "print('value')", language: "python", output, status: "running" }],
 				},
-			],
-		};
-		const component = evalToolRenderer.renderResult(
-			{ content: [{ type: "text", text: "aborted" }], details },
-			{ expanded: true, isPartial: false, spinnerFrame: 0 },
-			uiTheme,
-		);
-		const lines = component.render(80).map(line => Bun.stripANSI(line));
-		const rendered = lines.join("\n");
-		const errorIcon = Bun.stripANSI(uiTheme.styledSymbol("status.error", "error"));
-
-		expect(rendered).toContain("await forever()");
-		expect(lines.some(line => line.includes(errorIcon))).toBe(true);
-		expect(rendered).toContain("aborted");
+			},
+		}),
+		80,
+	);
+}
+describe("eval output nodes", () => {
+	it("omits terminal blank output rows and retains interior blanks", () => {
+		expect(rendered("running 10\n")).toBe(rendered("running 10"));
+		expect(rendered("a\n\nb\n")).toBe(rendered("a\n\nb"));
+		expect(rendered("a\n\nb")).not.toBe(rendered("a\nb"));
+	});
+	it("retains a wrapped code preview and its abort output", () => {
+		const code = 'const previewValue = "abcdefghijklmnopqrstuvwxyz0123456789";';
+		const call = toolCall({
+			name: "eval",
+			args: { language: "js", code },
+			expanded: true,
+			result: {
+				content: [{ type: "text", text: "aborted" }],
+				isError: true,
+				details: {
+					language: "js",
+					isError: true,
+					cells: [{ index: 0, code, language: "js", output: "aborted", status: "error" }],
+				},
+			},
+		});
+		const text = toolCallText(call, 48);
+		expect(text.replace(/\s+/g, "")).toContain("abcdefghijklmnopqrstuvwxyz0123456789");
+		expect(text).toContain("aborted");
+		expect(text.split("\n").every(line => Bun.stringWidth(line) <= 48)).toBe(true);
 	});
 });

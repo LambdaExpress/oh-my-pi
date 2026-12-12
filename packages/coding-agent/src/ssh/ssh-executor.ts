@@ -1,60 +1,38 @@
-import { logger, ptree } from "@oh-my-pi/pi-utils";
+import { ShellDeadline } from "@oh-my-pi/pi-natives";
+import { ptree, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
-import { OutputSink } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { resolveOutputMaxColumns, resolveOutputSinkHeadBytes } from "../tools/output-meta";
+import { ShellRunDeadline, ShellRunStoppedError } from "../exec/shell-deadline";
+import { type ArtifactAllocator, OutputSink, type OutputSummary } from "../tools/streaming-output";
+import {
+	resolveOutputMaxColumns,
+	resolveOutputSinkArtifactMaxBytes,
+	resolveOutputSinkHeadBytes,
+	resolveOutputSinkTailBytes,
+	resolveOutputSinkSpillThreshold,
+} from "../tools/output-meta";
 import {
 	buildRemoteCommandInvocation,
 	ensureConnection,
 	ensureHostInfo,
-	isLocalWslTarget,
+	type SSHCommandInvocation,
 	type SSHConnectionTarget,
 } from "./connection-manager";
-import { hasSshfs, mountRemote } from "./sshfs-mount";
 import { wrapInPosixShell } from "./utils";
 
 export interface SSHExecutorOptions {
 	timeout?: number;
+	deadline?: ShellDeadline;
 	onChunk?: (chunk: string) => void;
 	signal?: AbortSignal;
-	remotePath?: string;
 	compatEnabled?: boolean;
-	artifactPath?: string;
-	artifactId?: string;
+	allocateArtifact?: ArtifactAllocator;
+	sanitizeOutput?: (text: string) => string;
 }
 
-export interface SSHResult {
-	output: string;
+export interface SSHResult extends OutputSummary {
 	exitCode: number | undefined;
 	cancelled: boolean;
 	timedOut?: boolean;
-	truncated: boolean;
-	totalLines: number;
-	totalBytes: number;
-	outputLines: number;
-	outputBytes: number;
-	artifactId?: string;
-}
-
-type SSHExitEvent = { kind: "exit"; exitCode: number } | { kind: "error"; error: unknown };
-
-function createAbortWaiter(
-	signal: AbortSignal | undefined,
-	streamAbort: AbortController,
-): { promise: Promise<ptree.AbortError> | undefined; cleanup: () => void } {
-	if (!signal) return { promise: undefined, cleanup: () => {} };
-
-	const { promise, resolve } = Promise.withResolvers<ptree.AbortError>();
-	const onAbort = () => {
-		const error = new ptree.AbortError(signal.reason, "<cancelled>");
-		if (!streamAbort.signal.aborted) streamAbort.abort(error);
-		resolve(error);
-	};
-	if (signal.aborted) {
-		onAbort();
-		return { promise, cleanup: () => {} };
-	}
-	signal.addEventListener("abort", onAbort, { once: true });
-	return { promise, cleanup: () => signal.removeEventListener("abort", onAbort) };
 }
 
 export async function executeSSH(
@@ -62,92 +40,93 @@ export async function executeSSH(
 	command: string,
 	options?: SSHExecutorOptions,
 ): Promise<SSHResult> {
-	await ensureConnection(host);
-	if (!isLocalWslTarget(host) && hasSshfs()) {
-		try {
-			await mountRemote(host, options?.remotePath ?? "/");
-		} catch (error) {
-			logger.warn("SSHFS mount failed", { host: host.name, error: String(error) });
-		}
-	}
-
-	let resolvedCommand = command;
-	if (options?.compatEnabled) {
-		const info = await ensureHostInfo(host);
-		if (info.compatShell) {
-			resolvedCommand = wrapInPosixShell(info.compatShell, command);
-		} else {
-			logger.warn("SSH compat enabled without detected compat shell", { host: host.name });
-		}
-	}
-
-	const invocation = await buildRemoteCommandInvocation(host, resolvedCommand);
+	const timeoutMs = options?.timeout === 0 ? undefined : Math.max(1, options?.timeout ?? 60_000);
+	const budget = new ShellRunDeadline(
+		timeoutMs === undefined ? undefined : (options?.deadline ?? new ShellDeadline(timeoutMs)),
+		options?.signal,
+	);
+	let invocation: SSHCommandInvocation | undefined;
+	let sink: OutputSink | undefined;
 	try {
-		using child = ptree.spawn([invocation.executable ?? "ssh", ...invocation.args], {
-			signal: options?.signal,
-			timeout: options?.timeout,
-			stdin: "pipe",
-			stderr: "full",
-			env: invocation.env,
-		});
-
-		const settings = await Settings.init();
-		const sink = new OutputSink({
+		const settings = await budget.wait(() => Settings.init());
+		sink = new OutputSink({
 			onChunk: options?.onChunk,
-			artifactPath: options?.artifactPath,
-			artifactId: options?.artifactId,
+			allocateArtifact: options?.allocateArtifact,
+			sanitizeOutput: options?.sanitizeOutput,
+			spillThreshold: resolveOutputSinkSpillThreshold(settings),
 			headBytes: resolveOutputSinkHeadBytes(settings),
+			tailBytes: resolveOutputSinkTailBytes(settings),
+			artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 			maxColumns: resolveOutputMaxColumns(settings),
 		});
+		await budget.wait(() => ensureConnection(host));
+		let remoteCommand = command;
+		if (options?.compatEnabled) {
+			const info = await budget.wait(() => ensureHostInfo(host));
+			if (!info.compatShell)
+				throw new Error(`SSH compat requested without a verified compatible shell: ${host.name}`);
+			remoteCommand = wrapInPosixShell(info.compatShell, command);
+		}
+		await budget.wait(async () => {
+			const acquired = await buildRemoteCommandInvocation(host, remoteCommand);
+			if (budget.signal.aborted) {
+				await acquired.cleanup?.();
+				budget.throwIfStopped();
+			}
+			invocation = acquired;
+		});
+		budget.throwIfStopped();
+		using child = ptree.spawn([invocation!.executable ?? "ssh", ...invocation!.args], {
+			signal: budget.signal,
+			stdin: "ignore",
+			stderr: "full",
+			env: invocation!.env,
+		});
 		const streamAbort = new AbortController();
-		const abortWaiter = createAbortWaiter(options?.signal, streamAbort);
 		const streamOptions = { signal: streamAbort.signal };
 		const streams = [child.stdout.pipeTo(sink.createInput(), streamOptions)];
 		if (child.stderr) streams.push(child.stderr.pipeTo(sink.createInput(), streamOptions));
-		const streamsSettled = Promise.allSettled(streams).then(() => {});
-
+		const drained = Promise.all(streams);
 		try {
-			const exitEvent = child.exited.then(
-				(exitCode): SSHExitEvent => ({ kind: "exit", exitCode }),
-				(error): SSHExitEvent => ({ kind: "error", error }),
-			);
-			const abortEvent = abortWaiter.promise?.then((error): SSHExitEvent => ({ kind: "error", error }));
-			const event = await (abortEvent ? Promise.race([exitEvent, abortEvent]) : exitEvent);
-			if (event.kind === "error") throw event.error;
-
-			const streamEvent = await (abortEvent ? Promise.race([streamsSettled, abortEvent]) : streamsSettled);
-			if (streamEvent?.kind === "error") throw streamEvent.error;
-			return { exitCode: event.exitCode, cancelled: false, ...(await sink.dump()) };
+			const [exitCode] = await untilAborted(budget.signal, Promise.all([child.exited, drained]));
+			return { exitCode, cancelled: false, ...(await sink.dump()) };
 		} catch (error) {
-			if (!streamAbort.signal.aborted) streamAbort.abort(error);
-			void streamsSettled;
-			if (error instanceof ptree.Exception) {
-				if (error instanceof ptree.TimeoutError) {
-					return {
-						exitCode: undefined,
-						cancelled: true,
-						timedOut: true,
-						...(await sink.dump(`SSH: ${error.message}`)),
-					};
-				}
-				if (error.aborted) {
-					return {
-						exitCode: undefined,
-						cancelled: true,
-						...(await sink.dump(`Command aborted: ${error.message}`)),
-					};
-				}
-				return {
-					exitCode: error.exitCode,
-					cancelled: false,
-					...(await sink.dump(`Unexpected error: ${error.message}`)),
-				};
+			streamAbort.abort(error);
+			child.kill();
+			// Keep cleanup ownership, but inherited pipes cannot hold the user-visible result forever.
+			await withTimeout(Promise.allSettled([drained, child.exited]), 1_000, "SSH cleanup still in progress").catch(
+				() => undefined,
+			);
+			const reason = budget.signal.reason;
+			if (budget.signal.aborted || error instanceof ptree.Exception) {
+				const timedOut =
+					(reason instanceof ShellRunStoppedError && reason.reason === "timeout") ||
+					error instanceof ptree.TimeoutError;
+				const message = timedOut
+					? `SSH command timed out after ${(timeoutMs ?? 0) / 1000}s`
+					: `SSH command aborted: ${error instanceof Error ? error.message : String(error)}`;
+				return { exitCode: undefined, cancelled: true, timedOut, ...(await sink.dump(message)) };
 			}
 			throw error;
-		} finally {
-			abortWaiter.cleanup();
 		}
+	} catch (error) {
+		if (error instanceof ShellRunStoppedError) {
+			const message =
+				error.reason === "timeout"
+					? "SSH command timed out during preparation; command was not launched"
+					: "SSH command cancelled during preparation; command was not launched";
+			if (!sink) throw new Error(message, { cause: error });
+			return {
+				exitCode: undefined,
+				cancelled: true,
+				timedOut: error.reason === "timeout",
+				...(await sink.dump(message)),
+			};
+		}
+		throw error;
 	} finally {
-		await invocation.cleanup?.();
+		budget.dispose();
+		await sink?.dispose();
+		await invocation?.cleanup?.();
 	}
 }

@@ -1,14 +1,22 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { type CompletedRunCollapse, collapseCompletedRuns } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
-import { Text } from "@oh-my-pi/pi-tui";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
+import {
+	type CompletedRunCollapse,
+	collapseCompletedRuns,
+} from "../../../src/session/transcript/transcript-render-helpers";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { useControllerEnv } from "../../helpers/ucodingagen14";
 
+useControllerEnv();
+
+const contexts: InteractiveModeContext[] = [];
+const controllers: EventController[] = [];
 const usage = {
 	input: 1,
 	output: 1,
@@ -17,7 +25,6 @@ const usage = {
 	totalTokens: 2,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
-
 function assistant(text: string, stopReason: AssistantMessage["stopReason"], timestamp: number): AssistantMessage {
 	return {
 		role: "assistant",
@@ -32,93 +39,84 @@ function assistant(text: string, stopReason: AssistantMessage["stopReason"], tim
 }
 
 function fixture(
-	collapseCompletedRuns = true,
+	collapse = true,
 	waitForMessagePersistence = vi.fn(async () => {}),
 	recoverCompletedRunCollapses = vi.fn(() => false),
 ) {
-	const settings = Settings.isolated({
-		"display.collapseCompletedRuns": collapseCompletedRuns,
-		"completion.notify": "off",
-	});
-	const recordCompletedRunCollapse = vi.fn();
+	const state = { isStreaming: false, queuedMessageCount: 0, forceFlushPending: false };
+	const recordCompletedRunCollapse = vi.fn((_collapse: CompletedRunCollapse) => true);
 	const rebuildChatFromMessages = vi.fn();
-	const resetDisplay = vi.fn();
-	const requestRender = vi.fn();
-	const chatContainer = new TranscriptContainer();
-	const session = {
-		isStreaming: false,
-		queuedUserMessageCount: 0,
-		// Set by the Enter force-flush path (input-controller) before aborting the
-		// active run; survives the queue drain so the interrupted run's span can be
-		// parked instead of destroyed when the queue is already empty by the time
-		// the stale agent_end reaches the controller.
-		forceFlushPending: false,
-	};
 	const ctx = createInteractiveModeContext({
-		settings,
+		settings: Settings.isolated({ "display.collapseCompletedRuns": collapse, "completion.notify": "off" }),
 		session: {
 			get isStreaming() {
-				return session.isStreaming;
+				return state.isStreaming;
 			},
-			get queuedUserMessageCount() {
-				return session.queuedUserMessageCount;
+			get isRunActive() {
+				return state.isStreaming;
+			},
+			get queuedMessageCount() {
+				return state.queuedMessageCount;
 			},
 			get forceFlushPending() {
-				return session.forceFlushPending;
+				return state.forceFlushPending;
 			},
 			clearForceFlushPending: () => {
-				session.forceFlushPending = false;
+				state.forceFlushPending = false;
 			},
 			waitForMessagePersistence,
 			getAsyncJobSnapshot: () => null,
 		},
-		ui: { requestRender, requestComponentRender: vi.fn(), resetDisplay },
-		chatContainer,
-		showJobsSheet: vi.fn(),
 		recordCompletedRunCollapse,
 		recoverCompletedRunCollapses,
 		rebuildChatFromMessages,
-		addMessageToChat: vi.fn((message: AgentMessage) => {
-			if (message.role !== "user" && message.role !== "custom") return [];
-			const component = new Text(typeof message.content === "string" ? message.content : "user");
-			chatContainer.addChild(component);
-			return [component];
-		}),
 	});
+	const helpers = new UiHelpers(ctx);
+	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
+	ctx.flushDeferredInjectNotice = helpers.flushDeferredInjectNotice.bind(helpers);
+	const controller = new EventController(ctx);
+	contexts.push(ctx);
+	controllers.push(controller);
 	return {
-		controller: new EventController(ctx),
-		session,
-		chatContainer,
+		ctx,
+		controller,
+		session: state,
 		recordCompletedRunCollapse,
 		recoverCompletedRunCollapses,
 		rebuildChatFromMessages,
-		resetDisplay,
 		waitForMessagePersistence,
 	};
 }
 
-beforeEach(async () => {
-	await Settings.init({ inMemory: true, cwd: process.cwd() });
-});
-
-afterEach(() => {
-	vi.restoreAllMocks();
-	resetSettingsForTest();
+afterEach(async () => {
+	for (const controller of controllers.splice(0)) controller.dispose();
+	for (const ctx of contexts.splice(0)) {
+		ctx.unsubscribe?.();
+		ctx.shell.transcript.clear();
+		ctx.shell.overlays.closeAll();
+		ctx.shell.surface.dispose();
+		await ctx.sessionManager.close();
+	}
 });
 
 describe("completed run collapse", () => {
-	it("does not install a transcript gate while disabled", async () => {
-		const { controller, chatContainer } = fixture(false);
-		const initial = { role: "user", content: "build it", timestamp: 0 } as AgentMessage;
+	it("does not record or rebuild completed runs while display collapsing is disabled", async () => {
+		const { controller, ctx, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture(false);
+		const request = { role: "user", content: "build it", timestamp: 0 } as AgentMessage;
+		const final = assistant("done", "stop", 1);
 		await controller.handleEvent({ type: "agent_start" });
-		await controller.handleEvent({ type: "message_start", message: initial });
-		chatContainer.render(80);
-		expect(chatContainer.children).toHaveLength(1);
+		await controller.handleEvent({ type: "message_start", message: request });
+		await controller.handleEvent({ type: "message_end", message: final });
+		await controller.handleEvent({ type: "agent_end", messages: [request, final] });
+		await controller.handleEvent({ type: "agent_start" });
+		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
+		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
+		expect(renderTranscript(ctx).join("\n")).toContain("build it");
 	});
 
 	it("does not recover future persisted runs while handling agent_start", async () => {
 		const recoverCompletedRunCollapses = vi.fn(() => true);
-		const { controller, rebuildChatFromMessages, resetDisplay } = fixture(
+		const { controller, rebuildChatFromMessages } = fixture(
 			true,
 			vi.fn(async () => {}),
 			recoverCompletedRunCollapses,
@@ -128,7 +126,6 @@ describe("completed run collapse", () => {
 
 		expect(recoverCompletedRunCollapses).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(resetDisplay).not.toHaveBeenCalled();
 		expect(controller.commitCompletedRunCollapses({ rebuild: false })).toBe(true);
 		expect(recoverCompletedRunCollapses).toHaveBeenCalledWith({ includeLatest: true });
 	});
@@ -152,7 +149,9 @@ describe("completed run collapse", () => {
 			messages: source,
 			models: {},
 			injectedTtsrRules: [],
-			mode: "none",
+			mode: "none" as const,
+			thinkingLevel: "off" as const,
+			serviceTier: undefined,
 		};
 		const projection = collapseCompletedRuns(context, [
 			{ firstMessage: initial, initialUserMessage: initial, finalAssistantMessage: final, durationMs: 65_000 },
@@ -168,8 +167,7 @@ describe("completed run collapse", () => {
 	});
 
 	it("defers the collapse until the user sends the next content", async () => {
-		const { controller, chatContainer, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } =
-			fixture();
+		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
 		const initial = { role: "user", content: "build it", timestamp: 10 } as AgentMessage;
 		const adjustment = { role: "user", content: "adjust it", steering: true, timestamp: 11 } as AgentMessage;
@@ -177,33 +175,24 @@ describe("completed run collapse", () => {
 		const final = assistant("done", "stop", 13);
 		await controller.handleEvent({ type: "agent_start" });
 		await controller.handleEvent({ type: "message_start", message: initial });
-		// The initial request is finalizable, while the zero-row gate starts the
-		// live region immediately after it so intermediate loops cannot commit.
-		chatContainer.render(80);
-		expect(chatContainer.blockStates()).toContain("active");
 		await controller.handleEvent({ type: "message_end", message: initial });
 		await controller.handleEvent({ type: "message_end", message: adjustment });
 		await controller.handleEvent({ type: "message_end", message: followUp });
 		await controller.handleEvent({ type: "message_end", message: final });
 		now.mockReturnValue(66_000);
 		await controller.handleEvent({ type: "agent_end", messages: [initial, adjustment, followUp, final] });
-		// The run stays fully expanded while the answer is on screen: the end of
-		// the model's final text alone does not commit the collapse.
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(resetDisplay).not.toHaveBeenCalled();
-		// Sending the next content starts a new turn, which commits the collapse.
 		await controller.handleEvent({ type: "agent_start" });
 		expect(recordCompletedRunCollapse).toHaveBeenCalledTimes(1);
 		expect(recordCompletedRunCollapse).toHaveBeenCalledWith(expect.objectContaining({ durationMs: 65_000 }));
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("collapses a naturally completed turn when a queued follow-up starts in the same agent lifecycle", async () => {
 		const persisted = Promise.withResolvers<void>();
 		const waitForMessagePersistence = vi.fn(() => persisted.promise);
-		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture(
+		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture(
 			true,
 			waitForMessagePersistence,
 		);
@@ -216,8 +205,6 @@ describe("completed run collapse", () => {
 		await controller.handleEvent({ type: "message_end", message: initial });
 		await controller.handleEvent({ type: "message_end", message: final });
 
-		// Agent-core drains Ctrl+Up follow-ups without emitting another agent_start.
-		// The follow-up user message itself is therefore the completed-turn boundary.
 		const startingFollowUp = controller.handleEvent({ type: "message_start", message: followUp });
 		await Promise.resolve();
 		expect(waitForMessagePersistence).toHaveBeenCalledWith(final);
@@ -234,11 +221,10 @@ describe("completed run collapse", () => {
 			}),
 		);
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("lets an explicit visibility toggle claim a completed run without rebuilding twice", async () => {
-		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture();
+		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const initial = { role: "user", content: "build it", timestamp: 10 } as AgentMessage;
 		const final = assistant("done", "stop", 11);
 		await controller.handleEvent({ type: "agent_start" });
@@ -250,13 +236,12 @@ describe("completed run collapse", () => {
 		expect(controller.commitCompletedRunCollapses({ rebuild: false })).toBe(true);
 		expect(recordCompletedRunCollapse).toHaveBeenCalledTimes(1);
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(resetDisplay).not.toHaveBeenCalled();
 	});
 
 	it("waits for a late final message_end before parking the completed run", async () => {
 		const persisted = Promise.withResolvers<void>();
 		const waitForMessagePersistence = vi.fn(() => persisted.promise);
-		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture(
+		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture(
 			true,
 			waitForMessagePersistence,
 		);
@@ -277,11 +262,9 @@ describe("completed run collapse", () => {
 
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(resetDisplay).not.toHaveBeenCalled();
 		await controller.handleEvent({ type: "agent_start" });
 		expect(recordCompletedRunCollapse).toHaveBeenCalledTimes(1);
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("keeps the collapse span when a queued follow-up starts before the prior agent_end settles", async () => {
@@ -320,11 +303,9 @@ describe("completed run collapse", () => {
 	});
 
 	it("collapses an Esc-interrupted prefix before extending it through its queued correction", async () => {
-		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture();
+		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const initial = { role: "user", content: "build it", timestamp: 24 } as AgentMessage;
 		const interrupted = assistant("", "aborted", 25);
-		// Mirrors the screenshot session: localization changes the visible label,
-		// while the durable error flag still identifies Esc as a user interrupt.
 		interrupted.errorMessage = "操作已中止";
 		interrupted.errorId = AIError.create(AIError.Flag.UserInterrupt);
 		const correction = {
@@ -339,7 +320,7 @@ describe("completed run collapse", () => {
 		await controller.handleEvent({ type: "message_start", message: initial });
 		await controller.handleEvent({ type: "message_end", message: initial });
 		await controller.handleEvent({ type: "message_end", message: interrupted });
-		session.queuedUserMessageCount = 1;
+		session.queuedMessageCount = 1;
 		await controller.handleEvent({ type: "agent_end", messages: [initial, interrupted] });
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 
@@ -353,8 +334,7 @@ describe("completed run collapse", () => {
 			}),
 		);
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
-		session.queuedUserMessageCount = 0;
+		session.queuedMessageCount = 0;
 		await controller.handleEvent({ type: "message_start", message: correction });
 		await controller.handleEvent({ type: "message_end", message: correction });
 		await controller.handleEvent({ type: "message_end", message: final });
@@ -373,7 +353,7 @@ describe("completed run collapse", () => {
 	});
 
 	it("parks the interrupted run and collapses A and B with separate summaries after the force-flushed continuation settles", async () => {
-		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture();
+		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
 		const initial = { role: "user", content: "build it", timestamp: 40 } as AgentMessage;
 		const loopA1 = assistant("working", "toolUse", 41);
@@ -417,7 +397,6 @@ describe("completed run collapse", () => {
 		} as AgentMessage;
 		const finalB = assistant("done", "stop", 51);
 
-		// Run A starts and works through two text segments and two tool calls.
 		await controller.handleEvent({ type: "agent_start" });
 		await controller.handleEvent({ type: "message_start", message: initial });
 		await controller.handleEvent({ type: "message_end", message: initial });
@@ -426,9 +405,6 @@ describe("completed run collapse", () => {
 		await controller.handleEvent({ type: "message_end", message: loopA2 });
 		await controller.handleEvent({ type: "message_end", message: resultA2 });
 
-		// The second message queued while A was streaming is force-flushed with
-		// Enter: the source marks the flush and the drain already consumed the
-		// queue by the time A's stale agent_end reaches the controller.
 		session.forceFlushPending = true;
 		now.mockReturnValue(160_000);
 		await controller.handleEvent({
@@ -436,12 +412,9 @@ describe("completed run collapse", () => {
 			messages: [initial, loopA1, resultA1, loopA2, resultA2, interrupted],
 		});
 
-		// A must stay fully expanded while B runs: no collapse, no rebuild, no reset.
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(resetDisplay).not.toHaveBeenCalled();
 
-		// Run B starts on the force-flushed steer and completes normally.
 		await controller.handleEvent({ type: "agent_start" });
 		await controller.handleEvent({ type: "message_start", message: steer });
 		await controller.handleEvent({ type: "message_end", message: steer });
@@ -456,14 +429,9 @@ describe("completed run collapse", () => {
 			messages: [steer, loopB1, resultB1, loopB2, resultB2, finalB],
 		});
 
-		// The chain stays fully expanded while B's answer is on screen: neither
-		// the interruption nor B's settle commits the collapse.
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(resetDisplay).not.toHaveBeenCalled();
 
-		// The next user turn commits both runs atomically: A first, B second,
-		// each with its own span.
 		await controller.handleEvent({ type: "agent_start" });
 		expect(recordCompletedRunCollapse).toHaveBeenCalledTimes(2);
 		const aCollapse = recordCompletedRunCollapse.mock.calls[0]![0] as CompletedRunCollapse;
@@ -486,11 +454,10 @@ describe("completed run collapse", () => {
 			}),
 		);
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("parks the interrupted run when the abort lands in the turn gap without a synthesized aborted assistant", async () => {
-		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture();
+		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
 		const initial = { role: "user", content: "build it", timestamp: 60 } as AgentMessage;
 		const loopA = assistant("working", "toolUse", 61);
@@ -511,8 +478,6 @@ describe("completed run collapse", () => {
 		await controller.handleEvent({ type: "message_end", message: loopA });
 		await controller.handleEvent({ type: "message_end", message: resultA });
 
-		// Abort lands between tool turns: agent-loop emits no aborted assistant,
-		// so A's agent_end carries only the completed tool-use turn.
 		session.forceFlushPending = true;
 		now.mockReturnValue(120_000);
 		await controller.handleEvent({ type: "agent_end", messages: [initial, loopA, resultA] });
@@ -534,11 +499,10 @@ describe("completed run collapse", () => {
 		expect(aCollapse.finalAssistantMessage).toBeUndefined();
 		expect(bCollapse.finalAssistantMessage).toBe(finalB);
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("does not commit a parked run when the continuation ends without a qualifying final reply", async () => {
-		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture();
+		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const initial = { role: "user", content: "build it", timestamp: 70 } as AgentMessage;
 		const loopA = assistant("working", "toolUse", 71);
 		loopA.content.push({ type: "toolCall", id: "tc-a", name: "read", arguments: {} });
@@ -571,22 +535,13 @@ describe("completed run collapse", () => {
 		await controller.handleEvent({ type: "message_end", message: errored });
 		await controller.handleEvent({ type: "agent_end", messages: [steer, errored] });
 
-		// Neither run collapses: the continuation failed, so the parked span was
-		// discarded and the next user turn has nothing to flush.
 		await controller.handleEvent({ type: "agent_start" });
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(resetDisplay).not.toHaveBeenCalled();
 	});
 
 	it("parks a terminal provider error after completed activity and collapses it on the next run", async () => {
-		const {
-			controller,
-			recordCompletedRunCollapse,
-			rebuildChatFromMessages,
-			resetDisplay,
-			waitForMessagePersistence,
-		} = fixture();
+		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages, waitForMessagePersistence } = fixture();
 		const initial = { role: "user", content: "build it", timestamp: 76 } as AgentMessage;
 		const progress = assistant("working before the provider failed", "toolUse", 77);
 		progress.content.push({ type: "toolCall", id: "tc", name: "pwsh", arguments: {} });
@@ -622,7 +577,6 @@ describe("completed run collapse", () => {
 			}),
 		);
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("keeps one live collapse span across an upstream stream interruption and manual continuation", async () => {
@@ -718,8 +672,6 @@ describe("completed run collapse", () => {
 		} as AgentMessage;
 		const final = assistant("done", "stop", 85);
 
-		// Returning from a focused subagent rebuilds this anchor from persisted
-		// main-session history, then synthesizes the missed live agent_start.
 		controller.restoreCompletedRunAnchor([initial, loop]);
 		await controller.handleEvent({ type: "agent_start" });
 		await controller.handleEvent({ type: "message_start", message: firstSteer });
@@ -730,8 +682,6 @@ describe("completed run collapse", () => {
 		await controller.handleEvent({ type: "message_end", message: final });
 		await controller.handleEvent({ type: "agent_end", messages: [firstSteer, progress, secondSteer, final] });
 
-		// Alt+O claims the parked run immediately. The collapse must still begin at
-		// the original request, not at either post-focus steering message.
 		expect(controller.commitCompletedRunCollapses({ rebuild: false })).toBe(true);
 		expect(recordCompletedRunCollapse).toHaveBeenCalledTimes(1);
 		expect(recordCompletedRunCollapse).toHaveBeenCalledWith(
@@ -744,7 +694,7 @@ describe("completed run collapse", () => {
 	});
 
 	it("keeps every parked span across repeated force-flushes and commits all three summaries at the end of the chain", async () => {
-		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture();
+		const { controller, session, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
 		const initial = { role: "user", content: "build it", timestamp: 80 } as AgentMessage;
 		const interruptedA = assistant("", "aborted", 81);
@@ -755,7 +705,6 @@ describe("completed run collapse", () => {
 		const steerC = { role: "user", content: "one more adjustment", steering: true, timestamp: 84 } as AgentMessage;
 		const finalC = assistant("done", "stop", 85);
 
-		// A runs, then is force-flushed into B.
 		await controller.handleEvent({ type: "agent_start" });
 		await controller.handleEvent({ type: "message_start", message: initial });
 		await controller.handleEvent({ type: "message_end", message: initial });
@@ -763,7 +712,6 @@ describe("completed run collapse", () => {
 		now.mockReturnValue(10_000);
 		await controller.handleEvent({ type: "agent_end", messages: [initial, interruptedA] });
 
-		// B runs, then is force-flushed into C.
 		await controller.handleEvent({ type: "agent_start" });
 		await controller.handleEvent({ type: "message_start", message: steerB });
 		await controller.handleEvent({ type: "message_end", message: steerB });
@@ -771,7 +719,6 @@ describe("completed run collapse", () => {
 		now.mockReturnValue(20_000);
 		await controller.handleEvent({ type: "agent_end", messages: [steerB, interruptedB] });
 
-		// C completes normally.
 		await controller.handleEvent({ type: "agent_start" });
 		await controller.handleEvent({ type: "message_start", message: steerC });
 		await controller.handleEvent({ type: "message_end", message: steerC });
@@ -781,8 +728,6 @@ describe("completed run collapse", () => {
 
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 		await controller.handleEvent({ type: "agent_start" });
-		// All three runs collapse with their own summaries, committed atomically
-		// when the user sends the next content.
 		expect(recordCompletedRunCollapse).toHaveBeenCalledTimes(3);
 		const [aCollapse, bCollapse, cCollapse] = recordCompletedRunCollapse.mock.calls.map(
 			call => call[0] as CompletedRunCollapse,
@@ -793,12 +738,10 @@ describe("completed run collapse", () => {
 		expect(bCollapse.finalAssistantMessage).toBeUndefined();
 		expect(cCollapse).toEqual(expect.objectContaining({ initialUserMessage: steerC, finalAssistantMessage: finalC }));
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("retains the full run after an abort", async () => {
-		const { controller, chatContainer, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } =
-			fixture();
+		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const initial = { role: "user", content: "build it", timestamp: 20 } as AgentMessage;
 		const final = assistant("partial", "aborted", 21);
 		await controller.handleEvent({ type: "agent_start" });
@@ -806,17 +749,13 @@ describe("completed run collapse", () => {
 		await controller.handleEvent({ type: "message_end", message: initial });
 		await controller.handleEvent({ type: "message_end", message: final });
 		await controller.handleEvent({ type: "agent_end", messages: [initial, final] });
-		// Even the next user turn has nothing to collapse: aborted runs park no
-		// record, so the transcript stays fully expanded.
 		await controller.handleEvent({ type: "agent_start" });
-		chatContainer.render(80);
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(resetDisplay).not.toHaveBeenCalled();
 	});
 
 	it("collapses a manually interrupted prefix before extending it through a later correction", async () => {
-		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture();
+		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const initial = { role: "user", content: "open the pull request", timestamp: 90 } as AgentMessage;
 		const progress = assistant("merging the pull request", "toolUse", 91);
 		progress.content.push({ type: "toolCall", id: "tc", name: "pwsh", arguments: {} });
@@ -843,11 +782,8 @@ describe("completed run collapse", () => {
 			messages: [initial, progress, result, interrupted],
 		});
 
-		// The interrupted work remains readable while idle, then the correction's
-		// lifecycle commits it before rendering new work.
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(resetDisplay).not.toHaveBeenCalled();
 
 		await controller.handleEvent({ type: "agent_start" });
 		expect(recordCompletedRunCollapse).toHaveBeenCalledTimes(1);
@@ -859,7 +795,6 @@ describe("completed run collapse", () => {
 			}),
 		);
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
 		await controller.handleEvent({ type: "message_start", message: correction });
 		await controller.handleEvent({ type: "message_end", message: correction });
 		await controller.handleEvent({ type: "message_end", message: final });
@@ -877,7 +812,7 @@ describe("completed run collapse", () => {
 	});
 
 	it("anchors and collapses a run started by a user-invoked skill prompt", async () => {
-		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages, resetDisplay } = fixture();
+		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
 		const skillPrompt = {
 			role: "custom",
 			customType: "skill-prompt",
@@ -899,15 +834,11 @@ describe("completed run collapse", () => {
 
 		await controller.handleEvent({ type: "agent_start" });
 		await controller.handleEvent({ type: "message_start", message: skillPrompt });
-		// No user message starts this run: the invoked prompt itself is the anchor,
-		// so the live gate has to open right after it.
-		expect(controller.activeCompletedRunGate?.afterMessage).toBe(skillPrompt);
 		await controller.handleEvent({ type: "message_end", message: skillPrompt });
 		await controller.handleEvent({ type: "message_end", message: loop });
 		await controller.handleEvent({ type: "message_end", message: result });
 		await controller.handleEvent({ type: "message_end", message: final });
 		await controller.handleEvent({ type: "agent_end", messages: [skillPrompt, loop, result, final] });
-		// Parked until the next content, exactly like a user-started run.
 		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
 		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
 
@@ -921,6 +852,53 @@ describe("completed run collapse", () => {
 			}),
 		);
 		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
+	});
+	it("keeps one display span through pauses and model-loop starts until the run really ends", async () => {
+		const { controller, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
+		const request = { role: "user", content: "finish the background work", timestamp: 200 } as AgentMessage;
+		const progress = assistant("work before the pause", "toolUse", 201);
+		const final = assistant("done after wake", "stop", 202);
+		await controller.handleEvent({ type: "agent_start" });
+		await controller.handleEvent({ type: "message_start", message: request });
+		await controller.handleEvent({ type: "message_end", message: request });
+		await controller.handleEvent({ type: "message_end", message: progress });
+		await controller.handleEvent({
+			type: "agent_pause",
+			messages: [request, progress],
+			yielded: true,
+			awaiting: true,
+		});
+		await controller.handleEvent({ type: "agent_start" });
+		expect(recordCompletedRunCollapse).not.toHaveBeenCalled();
+		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
+		await controller.handleEvent({ type: "message_end", message: final });
+		await controller.handleEvent({ type: "agent_end", messages: [request, progress, final] });
+		await controller.handleEvent({
+			type: "message_start",
+			message: { role: "user", content: "next request", timestamp: 203 },
+		});
+		expect(recordCompletedRunCollapse).toHaveBeenCalledTimes(1);
+		expect(recordCompletedRunCollapse).toHaveBeenCalledWith(
+			expect.objectContaining({ firstMessage: request, initialUserMessage: request, finalAssistantMessage: final }),
+		);
+	});
+
+	it("does not append the next request twice when committing parked collapses replays it", async () => {
+		const { controller, ctx, recordCompletedRunCollapse, rebuildChatFromMessages } = fixture();
+		const request = { role: "user", content: "first request", timestamp: 210 } as const;
+		const final = assistant("first answer", "stop", 211);
+		const next = { role: "user", content: "next request", timestamp: 212 } as const;
+		await controller.handleEvent({ type: "agent_start" });
+		await controller.handleEvent({ type: "message_start", message: request });
+		await controller.handleEvent({ type: "message_end", message: request });
+		await controller.handleEvent({ type: "message_end", message: final });
+		await controller.handleEvent({ type: "agent_end", messages: [request, final] });
+		const append = vi.spyOn(ctx, "addMessageToChat");
+		append.mockClear();
+		rebuildChatFromMessages.mockImplementation(() => true);
+		await controller.handleEvent({ type: "message_start", message: next });
+		expect(recordCompletedRunCollapse).toHaveBeenCalledTimes(1);
+		expect(rebuildChatFromMessages).toHaveBeenCalledWith({ detectMessage: next });
+		expect(append).not.toHaveBeenCalled();
 	});
 });

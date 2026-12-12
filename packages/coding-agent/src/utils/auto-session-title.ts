@@ -1,6 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { titleTextFromSkillPrompt } from "@oh-my-pi/pi-tui/chat/skill-title-input";
-import { textContent } from "@oh-my-pi/pi-tui/chat/transcript-entry";
+import { titleTextFromSkillPrompt } from "../session/transcript/skill-title-input";
+import { textContent } from "../session/transcript/transcript-entry";
 import { titleContextWordCount } from "../session/messages";
 import { formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
 

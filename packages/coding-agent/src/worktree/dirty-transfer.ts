@@ -57,9 +57,10 @@ async function applyTrackedDirtyState(
 		: [];
 	const excluded = new Set(submodulePaths);
 	const files = options.ignoreSubmodules
-		? uniqueSorted([...(await sourceRepo.lsTree("HEAD", [])), ...(await sourceRepo.lsFiles(false, false))]).filter(
-				relativePath => !excluded.has(relativePath),
-			)
+		? uniqueSorted([
+				...(await sourceRepo.lsTree("HEAD", [])).map(entry => entry.path),
+				...(await sourceRepo.lsFiles(false, false)),
+			]).filter(relativePath => !excluded.has(relativePath))
 		: undefined;
 	const [stagedPatch, unstagedPatch, paths] = await Promise.all([
 		files?.length === 0 ? "" : sourceRepo.diffText({ binary: true, cached: true, files }),

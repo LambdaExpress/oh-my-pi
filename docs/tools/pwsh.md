@@ -19,11 +19,11 @@
 ## Outputs
 - Returns merged stdout/stderr output.
 - Exit code is shown on non-zero exit.
-- Truncated output is spilled to an `artifact://<id>` link.
+- Truncated output is stored at `local://<id>.log`; `read` selectors page its original bytes.
 - Result details record the effective `timeoutSeconds` (`0` for no deadline) and the original `requestedTimeoutSeconds` when clamping changed it.
 
 ## Flow
-1. The tool resolves internal URIs (`skill://`, `agent://`, `artifact://`, `local://`, …) in arguments to quoted filesystem paths.
+1. The tool resolves internal URIs (`skill://`, `agent://`, `local://`, …) in arguments to quoted filesystem paths.
 2. The script runs through the local `pwsh` executable with the current `omp` process privileges; it does not elevate to administrator.
 3. A finite deadline terminates the process tree on timeout. `timeout: 0` creates no execution timer; caller cancellation still terminates the process tree and preserves captured output.
 4. Output streams are merged and returned; truncation spills to an artifact. Pipe draining remains bounded after the root process exits, including when the command has no deadline.

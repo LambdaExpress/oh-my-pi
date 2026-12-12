@@ -8,6 +8,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { PwshTool, resolvePwshExecutable } from "@oh-my-pi/pi-coding-agent/tools/pwsh";
 import { Process, ProcessStatus, PtySession } from "@oh-my-pi/pi-natives";
+import { spillFileName, spillUrl } from "@oh-my-pi/pi-utils";
 
 const pwshPath = resolvePwshExecutable();
 const describeIfPwsh = pwshPath ? describe : describe.skip;
@@ -32,9 +33,11 @@ function makeSession(
 		hasUI: false,
 		skills: [],
 		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+		settings: Settings.isolated(),
 		getClientBridge: () => undefined,
 		...options,
-	} as unknown as ToolSession;
+	};
 }
 
 async function terminateRecordedProcess(pidPath: string): Promise<void> {
@@ -68,7 +71,7 @@ describeIfPwsh("PwshTool", () => {
 		});
 
 		expect(result.isError).toBeUndefined();
-		expect(result.details?.exitCode).toBeUndefined();
+		expect(result.details?.exitCode).toBe(0);
 		const text = textOutput(result);
 		expect(text).toContain(`cwd=${tempDir}`);
 		expect(text).toContain("env=present");
@@ -203,7 +206,9 @@ Start-Sleep -Seconds 30`,
 				},
 			);
 
-			await expect(execution).rejects.toThrow("取消前的输出\n\n[PowerShell command aborted]");
+			await expect(execution).rejects.toMatchObject({ name: "ToolAbortError" });
+			await expect(execution).rejects.toThrow("取消前的输出");
+			await expect(execution).rejects.toThrow("PowerShell command aborted");
 			expect(sawOutput).toBe(true);
 			const pid = Number.parseInt(await fs.readFile(pidPath, "utf8"), 10);
 			expect(Process.fromPid(pid)?.status()).not.toBe(ProcessStatus.Running);
@@ -218,9 +223,9 @@ Start-Sleep -Seconds 30`,
 		const artifactPaths = new Map<string, string>();
 		const session = makeSession(process.cwd(), {
 			settings: Settings.isolated({ "tools.outputMaxColumns": 32 }),
-			allocateOutputArtifact: async toolType => {
+			allocateOutputArtifact: async () => {
 				const id = "41";
-				const artifactPath = path.join(tempDir, `${id}.${toolType}.log`);
+				const artifactPath = path.join(tempDir, spillFileName(id));
 				artifactPaths.set(id, artifactPath);
 				return { id, path: artifactPath };
 			},
@@ -243,8 +248,7 @@ Start-Sleep -Seconds 30`,
 		const text = textOutput(result);
 		expect(text).not.toContain(wideLine);
 
-		const artifactUrl = text.match(/artifact:\/\/[^\s\]]+/u)?.[0];
-		expect(artifactUrl).toBe("artifact://41:raw:1-1");
+		expect(text).toContain(`${spillUrl("41")}:raw:1-1`);
 		const artifactPath = columnLimit?.artifactId ? artifactPaths.get(columnLimit.artifactId) : undefined;
 		expect(artifactPath).toBeDefined();
 		expect((await fs.readFile(artifactPath!, "utf8")).trimEnd()).toBe(wideLine);
@@ -346,7 +350,11 @@ Start-Sleep -Seconds 30`,
 				timeout: 1,
 			});
 
-			await expect(execution).rejects.toThrow("PowerShell timed out after 1 seconds");
+			const result = await execution;
+			expect(result.isError).toBe(true);
+			expect(result.details?.timedOut).toBe(true);
+			expect(result.details?.exitCode).toBeUndefined();
+			expect(textOutput(result)).toContain("PowerShell timed out after 1 seconds");
 			expect(performance.now() - startedAt).toBeLessThan(3000);
 		} finally {
 			await terminateRecordedProcess(pidPath);

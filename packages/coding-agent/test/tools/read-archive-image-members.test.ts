@@ -2,7 +2,7 @@
  * Archive member image reads through the `read` tool: PNG/JPEG/WebP members
  * decode into inline image blocks for image-capable models, while text-only
  * models receive metadata plus an executable question hint. Oversized image
- * members and non-image binaries keep the status-quo opaque notice.
+ * members are rejected before decoding, and non-image binaries stay opaque.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
@@ -11,7 +11,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { MAX_IMAGE_INPUT_BYTES } from "@oh-my-pi/pi-tui/chat/image-loading";
+import { MAX_IMAGE_INPUT_BYTES } from "@oh-my-pi/pi-coding-agent/utils/image-input";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 
@@ -33,7 +33,7 @@ function makeSession(testDir: string, options: { imageInput?: "text" | "image" }
 		getArtifactsDir: () => artifactsDir,
 		getSessionSpawns: () => null,
 		getActiveModel: () => ({ input: [options.imageInput ?? "image"] }),
-		settings: Settings.isolated({ "images.autoResize": false }),
+		settings: Settings.isolated({ "images.noAutoResize": true }),
 	} as unknown as ToolSession;
 }
 
@@ -71,7 +71,7 @@ describe("read archive image members", () => {
 		expect(image).toBeDefined();
 		expect(image && "mimeType" in image ? image.mimeType : undefined).toBe("image/png");
 		expect(image && "data" in image ? Buffer.from(image.data, "base64").equals(TINY_PNG) : false).toBe(true);
-		expect(joinText(result.content)).toContain("Read image archive entry [clifford.png]");
+		expect(result.details?.resolvedPath).toBe(`${bundlePath}:clifford.png`);
 		expect(joinText(result.content)).not.toContain("Cannot read binary archive entry");
 	});
 
@@ -115,17 +115,12 @@ describe("read archive image members", () => {
 		expect(text).not.toContain("Cannot read binary archive entry");
 	});
 
-	it("keeps oversized image members opaque", async () => {
+	it("rejects oversized image members before decoding", async () => {
 		const oversized = Buffer.concat([TINY_PNG, Buffer.alloc(MAX_IMAGE_INPUT_BYTES + 1024)]);
 		const bundlePath = await writeBundle(testDir, { "huge.png": oversized });
 		const tool = new ReadTool(makeSession(testDir));
 
-		const result = await tool.execute("call", { path: `${bundlePath}:huge.png` });
-		const text = joinText(result.content);
-
-		expect(result.content.find(c => c.type === "image")).toBeUndefined();
-		expect(text).toContain("Cannot read binary archive entry");
-		expect(text).toContain("huge.png");
+		await expect(tool.execute("call", { path: `${bundlePath}:huge.png` })).rejects.toThrow("Image file too large");
 	});
 
 	it("keeps non-image binary members opaque", async () => {

@@ -1,11 +1,10 @@
 /**
  * Project-local `tui` tool: run and debug pi-tui apps headlessly. Each session
- * spawns a TypeScript/JavaScript entry or executable on a Bun-native PTY — a
- * real controlling terminal, so capability probes, SIGWINCH resizes, and
- * immediate-mode hosts all behave as in production — with `OMP_TUI_DEBUG`
- * pointed at the unix socket served by an omp/pi-tui host. Injected input
- * rides the app's own input path, while renderer and component queries inspect
- * the last painted frame.
+ * spawns a TypeScript/JavaScript entry or executable on a real PTY: ConPTY on
+ * Windows, Bun's controlling terminal on POSIX. `OMP_TUI_DEBUG` points at the
+ * local IPC endpoint served by an omp/pi-ui host. Injected input
+ * rides the app's own input path, while renderer and surface queries inspect
+ * the last presented frame and the live surface tree.
  *
  * kitty's real terminal core (screen.c + vt-parser.c via kitty-vt-wasm)
  * tracks every PTY byte, so `screen` (and the socketless `text` fallback)
@@ -19,14 +18,22 @@
  * child and its terminal are torn down on `stop` or shutdown.
  */
 
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { inflateSync } from "node:zlib";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import * as zlib from "node:zlib";
 import type * as CanvasModule from "@napi-rs/canvas";
-import { IpcConnection } from "@oh-my-pi/pi-natives";
+import {
+	IpcConnection,
+	ipcEndpoint,
+	normalizePtyDimensions,
+	type PtyArgvStartOptions,
+	type PtyDimensions,
+	PtySession,
+} from "@oh-my-pi/pi-natives";
+import { $which, isCompiledBinary } from "@oh-my-pi/pi-utils";
 import type * as KittyVt from "kitty-vt-wasm";
 import type { Color, KittyEvent, KittyTerminal } from "kitty-vt-wasm";
-import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
 
 /** Minimal slice of the host schema builder (`omp.zod`) this tool uses. */
 interface Schema {
@@ -52,6 +59,16 @@ interface ToolUpdate {
 interface ToolResult {
 	content: ({ type: "text"; text: string } | { type: "image"; data: string; mimeType: string })[];
 	details?: Record<string, unknown>;
+}
+
+/** One tool instance owns its terminals until stopped or shut down. */
+export interface TuiTool {
+	name: string;
+	label: string;
+	description: string;
+	parameters: Schema;
+	execute(toolCallId: string, params: TuiParams, onUpdate?: (update: ToolUpdate) => void): Promise<ToolResult>;
+	onSession(event: { reason?: string }): Promise<void>;
 }
 
 /** Parameter object accepted by the tool's `execute`. */
@@ -104,15 +121,15 @@ let vtApi: Promise<typeof KittyVt> | null = null;
 function resolveKittyVtEntry(): string {
 	let directory = import.meta.dir;
 	for (;;) {
-		const candidate = join(directory, "node_modules", "kitty-vt-wasm", "dist", "index.js");
+		const candidate = path.join(directory, "node_modules", "kitty-vt-wasm", "dist", "index.js");
 		try {
-			return realpathSync(candidate);
+			return fs.realpathSync(candidate);
 		} catch (error) {
 			if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "ENOENT") {
 				throw error;
 			}
 		}
-		const parent = resolve(directory, "..");
+		const parent = path.resolve(directory, "..");
 		if (parent === directory) break;
 		directory = parent;
 	}
@@ -293,6 +310,7 @@ export class Screen {
 	/** Sink for terminal→child bytes (query replies); wired to the session PTY. */
 	onReply: ((bytes: Uint8Array) => void) | null = null;
 	#term: KittyTerminal;
+	#disposed = false;
 	/** Completed image transmissions by image id (insertion order backs eviction). */
 	#images = new Map<number, StoredImage>();
 	/** In-flight chunked transmission; continuation commands carry no id. */
@@ -307,6 +325,11 @@ export class Screen {
 
 	constructor(term: KittyTerminal) {
 		this.#term = term;
+	}
+
+	#terminal(): KittyTerminal {
+		if (this.#disposed) throw new Error("terminal screen is disposed");
+		return this.#term;
 	}
 
 	/** Loads the wasm module (cached process-wide) and allocates a terminal. */
@@ -351,7 +374,7 @@ export class Screen {
 		let bytes: Buffer = pending.chunks.length === 1 ? pending.chunks[0] : Buffer.concat(pending.chunks);
 		if (pending.compressed) {
 			try {
-				bytes = inflateSync(bytes);
+				bytes = zlib.inflateSync(bytes);
 			} catch {
 				return;
 			}
@@ -370,16 +393,18 @@ export class Screen {
 	}
 
 	feed(chunk: Uint8Array) {
-		this.#term.write(chunk);
+		this.#terminal().write(chunk);
 	}
 
 	/** Resize with kitty's real semantics: content rewraps and refills from scrollback. */
 	resize(cols: number, rows: number) {
-		this.#term.resize(cols, rows);
+		this.#terminal().resize(cols, rows);
 	}
 
 	/** Frees the native terminal. */
 	dispose() {
+		if (this.#disposed) return;
+		this.#disposed = true;
 		this.onReply = null;
 		this.#term.onOutput = undefined;
 		this.#term.onEvent = undefined;
@@ -425,7 +450,7 @@ export class Screen {
 
 	/** Plain-text screen: header, optional scrollback tail, then the viewport. */
 	snapshot(history = 0): string {
-		const term = this.#term;
+		const term = this.#terminal();
 		const cursor = term.cursor;
 		const out = [
 			`── screen ${term.columns}x${term.rows}` +
@@ -445,8 +470,9 @@ export class Screen {
 
 	/** Rasterizes the viewport to a PNG via Skia with real system fonts. */
 	async png(): Promise<Buffer> {
+		this.#terminal();
 		const { create, load, stack } = await loadCanvas();
-		const term = this.#term;
+		const term = this.#terminal();
 		const cols = term.columns;
 		const rows = term.rows;
 		const defFg = this.#rgb(term.defaultFg, DEF_FG);
@@ -625,7 +651,8 @@ export class Screen {
 			const sh = image.height / grid.rows;
 			ctx.drawImage(image, holder.col * sw, holder.row * sh, sw, sh, holder.px, holder.py, CW, CH);
 		}
-		const cursor = term.cursor;
+		// Image decoding can yield while the owning session frees the WASM terminal.
+		const cursor = this.#terminal().cursor;
 		if (cursor.visible) {
 			ctx.globalAlpha = 0.4;
 			ctx.fillStyle = "#ffffff";
@@ -644,14 +671,14 @@ interface Waiter {
 	timer: NodeJS.Timeout;
 }
 
-/** The slice of `Bun.spawn`'s PTY handle this tool touches. */
+/** Terminal operations shared by Bun's PTY and the native ConPTY adapter. */
 interface TerminalHandle {
 	write(data: string | Uint8Array): void;
 	resize(cols: number, rows: number): void;
 	close(): void;
 }
 
-/** The slice of Bun's PTY-backed subprocess this tool touches. */
+/** Child process lifecycle owned by the TUI launcher. */
 interface Child {
 	pid: number;
 	exited: Promise<number>;
@@ -673,8 +700,9 @@ interface Session {
 	raw: Buffer[];
 	rawBytes: number;
 	exit: number | null;
+	exitError: unknown;
 	closed: boolean;
-	stopping?: Promise<number | null>;
+	stopping?: Promise<number>;
 }
 
 /** EOF/reset is retryable during startup, unlike a timeout or malformed reply. */
@@ -696,22 +724,26 @@ function capture(session: Session, chunk: Uint8Array) {
 	}
 }
 
+function rejectWaiters(session: Session, error: Error): void {
+	for (const waiter of session.waiters.splice(0)) {
+		clearTimeout(waiter.timer);
+		waiter.reject(error);
+	}
+}
+
 /** A FIFO protocol cannot recover its response order after a lost request. */
 function disconnectSocket(session: Session, sock: IpcConnection, error: Error): void {
 	if (session.sock !== sock) return;
 	session.sock = null;
 	session.socketError = error;
-	for (const waiter of session.waiters.splice(0)) {
-		clearTimeout(waiter.timer);
-		waiter.reject(error);
-	}
+	rejectWaiters(session, error);
 	sock.destroy();
 }
 
 async function connectSocket(session: Session, path: string, timeoutMs: number): Promise<boolean> {
 	const deadline = Date.now() + timeoutMs;
 	do {
-		if (session.closed || session.exit !== null || Date.now() >= deadline) return false;
+		if (session.closed || session.exit !== null || session.exitError !== null || Date.now() >= deadline) return false;
 		let conn: IpcConnection;
 		try {
 			conn = await IpcConnection.connect(path, {
@@ -719,11 +751,11 @@ async function connectSocket(session: Session, path: string, timeoutMs: number):
 				timeoutMs: Math.max(1, Math.min(1_000, deadline - Date.now())),
 			});
 		} catch {
-			if (session.closed || session.exit !== null || Date.now() >= deadline) return false;
+			if (session.closed || session.exit !== null || session.exitError !== null || Date.now() >= deadline) return false;
 			await sleep(Math.min(150, Math.max(0, deadline - Date.now())));
 			continue;
 		}
-		if (session.closed || session.exit !== null || Date.now() >= deadline) {
+		if (session.closed || session.exit !== null || session.exitError !== null || Date.now() >= deadline) {
 			conn.destroy();
 			return false;
 		}
@@ -765,7 +797,7 @@ async function connectSocket(session: Session, path: string, timeoutMs: number):
 			},
 		);
 		return true;
-	} while (!session.closed && session.exit === null && Date.now() < deadline);
+	} while (!session.closed && session.exit === null && session.exitError === null && Date.now() < deadline);
 	return false;
 }
 
@@ -775,6 +807,8 @@ function request(
 	body: Record<string, unknown>,
 	timeoutMs = 10_000,
 ): Promise<Record<string, unknown>> {
+	if (session.closed) return Promise.reject(new Error(`session "${session.name}" stopped`));
+	if (session.exitError !== null) return Promise.reject(session.exitError);
 	const sock = session.sock;
 	if (!sock) {
 		return Promise.reject(
@@ -807,17 +841,27 @@ function request(
 	return promise;
 }
 
+/** Query failures must not be rendered as an empty frame or surface tree. */
+async function query(session: Session, op: string, timeoutMs?: number): Promise<Record<string, unknown>> {
+	const response = await request(session, { op }, timeoutMs);
+	if (!response.ok) throw new Error(String(response.error ?? `debug ${op} request failed`));
+	return response;
+}
+
 /** A process can exit inside an input callback before the server can reply. */
 async function requestInput(session: Session, body: Record<string, unknown>): Promise<Record<string, unknown>> {
+	if (session.exitError !== null) throw session.exitError;
+	if (session.closed || session.stopping) throw new Error(`session "${session.name}" is stopping; input was not sent`);
 	if (session.exit !== null) throw new Error(`application already exited (exit ${session.exit}); input was not sent`);
 	if (!session.sock) return request(session, body);
 	try {
 		return await request(session, body);
 	} catch (error) {
-		if (!(error instanceof DebugSocketClosedError)) throw error;
+		if (!(error instanceof DebugSocketClosedError) || session.closed || session.stopping) throw error;
 		// Windows can deliver pipe EOF before the child-exit notification.
 		// Observe the actual exit, bounded by the same shutdown grace as stop.
-		const exit = session.exit ?? (await Promise.race([session.proc.exited, sleep(2_000)]));
+		const exit = session.exit ?? (await waitForExit(session.proc.exited));
+		if (session.exitError !== null) throw session.exitError;
 		if (exit === null) throw error;
 		if (exit !== 0) throw new Error(`application exited (exit ${exit}) before acknowledging input`);
 		return { ok: true, exit, acknowledged: false };
@@ -834,20 +878,39 @@ function sleep(ms: number): Promise<null> {
 	return promise;
 }
 
+async function waitForExit(exited: Promise<number>, timeoutMs = 2_000): Promise<number | null> {
+	const timeout = Promise.withResolvers<null>();
+	const timer = setTimeout(() => timeout.resolve(null), timeoutMs);
+	try {
+		return await Promise.race([exited, timeout.promise]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+/** Close the producer boundary before releasing the real PTY and WASM screen. */
 function disposeSession(session: Session): void {
 	if (session.closed) return;
 	session.closed = true;
 	session.screen.onReply = null;
-	if (session.sock) disconnectSocket(session, session.sock, new Error(`session "${session.name}" stopped`));
 	try {
-		session.proc.terminal.close();
+		const error = new Error(`session "${session.name}" stopped`);
+		if (session.sock) disconnectSocket(session, session.sock, error);
+		else {
+			session.socketError = error;
+			rejectWaiters(session, error);
+		}
 	} finally {
 		try {
-			session.screen.dispose();
+			session.proc.terminal.close();
 		} finally {
-			session.raw = [];
-			session.rawBytes = 0;
-			rmSync(session.dir, { recursive: true, force: true });
+			try {
+				session.screen.dispose();
+			} finally {
+				session.raw = [];
+				session.rawBytes = 0;
+				fs.rmSync(session.dir, { recursive: true, force: true });
+			}
 		}
 	}
 }
@@ -887,12 +950,14 @@ async function settled(session: Session, note: string, waitMs = 180): Promise<st
 	await sleep(waitMs);
 	if (session.sock) {
 		try {
-			const shot = await request(session, { op: "text" }, 3_000);
-			if (shot.ok !== false) return `${note}\n${screenshotText(shot)}`;
+			const shot = await query(session, "text", 3_000);
+			return `${note}\n${screenshotText(shot)}`;
 		} catch {
 			// Renderer unavailable; fall back to the emulator.
 		}
 	}
+	if (session.exitError !== null) throw session.exitError;
+	if (session.closed) throw new Error(`session "${session.name}" stopped before the after-screenshot`);
 	return `${note}\n${session.screen.snapshot()}`;
 }
 
@@ -1007,20 +1072,121 @@ function gated(gate: string, command: string[]): string[] {
 	const script = 'gate=$1; shift; while [ ! -e "$gate" ]; do sleep 0.01; done; exec "$@"';
 	return ["/bin/sh", "-c", script, "sh", gate, ...command];
 }
+/**
+ * Launch an executable directly on ConPTY. Race PID delivery against process
+ * completion so a failed spawn cannot leave start waiting for a missing callback.
+ */
+async function startWindowsPty(
+	options: PtyArgvStartOptions,
+	onData: (chunk: Uint8Array) => void,
+): Promise<Child> {
+	const pty = new PtySession();
+	const inputDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+	const started = Promise.withResolvers<number>();
+	let running = true;
+	let killRequested = false;
+	const exited = pty
+		.startArgv(
+			options,
+			(error, chunk) => {
+				if (error) started.reject(error);
+				else onData(Buffer.from(chunk));
+			},
+			(error, pid) => {
+				if (error) started.reject(error);
+				else started.resolve(pid);
+			},
+		)
+		.then(result => {
+			if (typeof result.exitCode !== "number") {
+				throw new Error(
+					`PTY ended without an observed exit code (cancelled=${result.cancelled}, timedOut=${result.timedOut})`,
+				);
+			}
+			return result.exitCode;
+		})
+		.finally(() => {
+			running = false;
+		});
+	// `close` repeats `kill` during teardown; signal the native session once.
+	const kill = () => {
+		if (!running || killRequested) return;
+		pty.kill();
+		killRequested = true;
+	};
+	try {
+		const pid = await Promise.race([
+			started.promise,
+			exited.then(code => {
+				throw new Error(`PTY exited before reporting its pid (code ${code})`);
+			}),
+		]);
+		return {
+			pid,
+			exited,
+			kill,
+			terminal: {
+				write(data) {
+					let text: string;
+					if (typeof data === "string") {
+						text = data;
+					} else {
+						try {
+							text = inputDecoder.decode(data);
+						} catch (error) {
+							throw new Error(
+								"Windows PTY input must be valid UTF-8; raw non-UTF-8 bytes are not supported",
+								{ cause: error },
+							);
+						}
+					}
+					pty.write(text);
+				},
+				resize(cols, rows) {
+					pty.resize(cols, rows);
+				},
+				close: kill,
+			},
+		};
+	} catch (error) {
+		try {
+			kill();
+		} catch {
+			// Cleanup failures must not replace the original launch error.
+		}
+		await waitForExit(exited, 3_000).catch(() => {});
+		throw error;
+	}
+}
 
 // ─── Tool ────────────────────────────────────────────────────────────────────
 
-function bunExecutable(): string {
-	const fromPath = Bun.which("bun");
-	if (fromPath) return fromPath;
-	if (/^bun(?:\.exe)?$/i.test(basename(process.execPath))) return process.execPath;
-	throw new Error("start with `file` needs Bun on PATH when omp runs as a compiled executable");
+function ptyDimensions(cols: number, rows: number): PtyDimensions {
+	return process.platform === "win32" ? normalizePtyDimensions(cols, rows) : { cols, rows };
 }
 
-const factory = (omp: ToolHost) => {
+/**
+ * Runtime for `file` entries. In the compiled binary `process.execPath` is omp,
+ * which would take the entry path as its first prompt, so run the `bun` on PATH
+ * (the one `bun install --cwd .omp/tools` needs). Not `BUN_BE_BUN=1`: the child
+ * would pass it to every command it runs, turning an `omp` there into Bun.
+ */
+function bunRuntime(): string {
+	if (!isCompiledBinary() && /^bun(?:\.exe)?$/i.test(path.basename(process.execPath))) return process.execPath;
+	const bun = $which("bun");
+	if (!bun) {
+		throw new Error("`file` needs an executable `bun` on PATH when the host is not Bun; pass `bin` instead");
+	}
+	return bun;
+}
+
+const factory = (omp: ToolHost): TuiTool => {
 	// The module is shared by parent/child agents; terminal ownership is not.
 	const sessions = new Map<string, Session>();
+	const starting = new Set<Promise<string>>();
+	const nativeStarts = new Set<AbortController>();
 	let shuttingDown = false;
+	let shutdown: Promise<void> | undefined;
 
 	function need(session: string | undefined): Session {
 		const name = session ?? "main";
@@ -1032,27 +1198,44 @@ const factory = (omp: ToolHost) => {
 		return found;
 	}
 
-	function stopSession(session: Session): Promise<number | null> {
+	function stopSession(session: Session): Promise<number> {
 		return (session.stopping ??= (async () => {
+			let failed = false;
 			try {
 				try {
-					if (session.sock && session.exit === null) {
+					if (session.sock && session.exit === null && session.exitError === null) {
 						await request(session, { op: "quit" }, 2_000);
-					} else if (session.exit === null) {
+					} else if (session.exit === null && session.exitError === null) {
 						session.proc.terminal.write("\x03");
 					}
 				} catch {
 					// Fall through to signals.
 				}
-				const exited = await Promise.race([session.proc.exited, sleep(2_000)]);
+				let exited = await waitForExit(session.proc.exited);
 				if (exited === null) {
 					session.proc.kill("SIGKILL");
-					await session.proc.exited.catch(() => {});
+					// Native ConPTY teardown can spend two seconds closing the console.
+					exited = await waitForExit(session.proc.exited, 3_000);
+					if (exited === null) throw new Error(`session "${session.name}" did not report exit after SIGKILL`);
 				}
-				return exited ?? -9;
+				return exited;
+			} catch (error) {
+				failed = true;
+				if (session.exit === null) {
+					try {
+						session.proc.kill("SIGKILL");
+					} catch {
+						// Still close the terminal if observing or signalling its exit failed.
+					}
+				}
+				throw error;
 			} finally {
 				if (sessions.get(session.name) === session) sessions.delete(session.name);
-				disposeSession(session);
+				try {
+					disposeSession(session);
+				} catch (error) {
+					if (!failed) throw error;
+				}
 			}
 		})());
 	}
@@ -1070,162 +1253,251 @@ const factory = (omp: ToolHost) => {
 		const file = params.bin ? undefined : (params.file ?? "packages/coding-agent/src/cli.ts");
 		const target = file ?? params.bin ?? "";
 		const command = file
-			? [bunExecutable(), resolve(omp.cwd, file), ...(params.args ?? [])]
+			? [bunRuntime(), path.resolve(omp.cwd, file), ...(params.args ?? [])]
 			: [target, ...(params.args ?? [])];
 
-		const rows = params.rows ?? 30;
-		const cols = params.cols ?? 100;
-		const dir = mkdtempSync(join(tmpdir(), `omp-tui-${name}-`));
-		const sockPath = process.platform === "win32" ? `\\\\.\\pipe\\${basename(dir)}` : join(dir, "debug.sock");
-		// `gated` needs a POSIX shell; Windows spawns the command directly.
-		const gatePath = process.platform === "win32" ? undefined : join(dir, "spawn.gate");
-		const screen = await Screen.create(cols, rows);
-		if (shuttingDown) {
-			screen.dispose();
-			rmSync(dir, { recursive: true, force: true });
-			throw new Error("TUI tool shut down while creating the terminal");
-		}
-		// The PTY data callback closes over `session`; Bun.spawn returns
-		// synchronously and the callback fires on the event loop, so the
-		// binding is assigned before the first chunk can arrive.
-		let session: Session;
-		let proc: Child;
-		try {
-			const spawned = Bun.spawn(gatePath ? gated(gatePath, command) : command, {
-				cwd: omp.cwd,
-				env: {
-					...process.env,
-					OMP_TUI_DEBUG: sockPath,
-					TERM: "xterm-256color",
-					COLORTERM: "truecolor",
-				},
-				terminal: {
-					cols,
-					rows,
-					data(_terminal, chunk) {
-						if (session) capture(session, chunk);
-					},
-				},
-			});
-			const terminal = spawned.terminal;
-			if (!terminal) throw new Error("Bun.spawn did not create a PTY");
-			if (gatePath) writeFileSync(gatePath, "");
-			proc = {
-				pid: spawned.pid,
-				exited: spawned.exited,
-				terminal,
-				kill(signal) {
-					spawned.kill(signal);
-				},
-			};
-		} catch (error) {
-			screen.dispose();
-			rmSync(dir, { recursive: true, force: true });
-			throw error;
-		}
-		// Route the core's query replies (DA, DECRQSS, OSC color queries) back
-		// to the child: capability probes resolve as on a real terminal.
-		screen.onReply = bytes => proc.terminal.write(bytes);
-		session = {
-			name,
-			target,
-			proc,
-			cols,
-			rows,
-			dir,
-			screen,
-			sock: null,
-			socketError: null,
-			waiters: [],
-			raw: [],
-			rawBytes: 0,
-			exit: null,
-			closed: false,
+		const { cols, rows } = ptyDimensions(params.cols ?? 100, params.rows ?? 30);
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), `omp-tui-${name}-`));
+		let screen: Screen | undefined;
+		let session: Session | undefined;
+		let proc: Child | undefined;
+		let acceptingOutput = true;
+		let keepSession = false;
+		// Native output may arrive before the PID promise resumes. Buffer it until
+		// the session and its terminal query-reply sink have both been initialized.
+		const pending: Uint8Array[] = [];
+		const onData = (chunk: Uint8Array) => {
+			if (!acceptingOutput) return;
+			if (session) capture(session, chunk);
+			else pending.push(chunk);
 		};
-		proc.exited.then(code => {
-			session.exit = code;
-			// ConPTY exit can precede (or omit) pipe EOF. Process termination
-			// must settle pending requests even when no socket event arrives.
-			if (session.sock) {
-				disconnectSocket(session, session.sock, new DebugSocketClosedError(`application exited (exit ${code})`));
-			}
-		});
-		sessions.set(name, session);
-
-		const deadline = Date.now() + (params.timeout ?? 15) * 1000;
-		const connected = await connectSocket(session, sockPath, (params.timeout ?? 15) * 1000);
-		if (session.exit !== null) {
-			const tail = visible(Buffer.concat(session.raw)).slice(-3000);
-			await stopSession(session).catch(() => {});
-			throw new Error(
-				`"${target}" exited immediately (code ${session.exit}).\n` + `terminal tail: ${tail || "(empty)"}`,
-			);
-		}
-		let text = `session "${name}": ${target} pid=${proc.pid} pty=${cols}x${rows}`;
-		if (connected) {
-			// Transport connection is not protocol readiness: startup may still
-			// be busy before accepting requests or painting its first frame.
-			// Connection, protocol response and first paint share the caller's
-			// deadline, rather than a separate 10-second request timer.
-			try {
-				for (;;) {
-					const remaining = deadline - Date.now();
-					if (remaining <= 0) throw new Error("no frame painted before the startup deadline");
-					let shot: Record<string, unknown>;
-					try {
-						shot = await request(session, { op: "text" }, remaining);
-					} catch (error) {
-						if (!(error instanceof DebugSocketClosedError)) throw error;
-						// TUI.start can replace an earlier startup debug server.
-						// Only EOF/reset permits a new handshake, on the same
-						// deadline; bad replies and request timeouts stay failures.
-						if (session.exit !== null)
-							throw new Error(`application exited (exit ${session.exit}) during startup`);
-						const reconnected = await connectSocket(session, sockPath, Math.max(0, deadline - Date.now()));
-						if (session.exit !== null)
-							throw new Error(`application exited (exit ${session.exit}) during startup`);
-						if (!reconnected) throw error;
-						continue;
-					}
-					if (shot.ok) {
-						text += `\n${screenshotText(shot)}`;
-						break;
-					}
-					if (shot.error !== "no frame painted yet") throw new Error(String(shot.error));
-					await sleep(Math.min(50, Math.max(0, deadline - Date.now())));
+		try {
+			screen = await Screen.create(cols, rows);
+			if (shuttingDown) throw new Error("TUI tool shut down while creating the terminal");
+			if (sessions.has(name)) throw new Error(`session "${name}" already running; stop it first`);
+			const sockPath = ipcEndpoint(dir, "debug");
+			const env = {
+				OMP_TUI_DEBUG: sockPath,
+				TERM: "xterm-256color",
+				COLORTERM: "truecolor",
+			};
+			if (process.platform === "win32") {
+				const controller = new AbortController();
+				nativeStarts.add(controller);
+				try {
+					proc = await startWindowsPty(
+						{
+							application: command[0],
+							args: command.slice(1),
+							cwd: omp.cwd,
+							env,
+							cols,
+							rows,
+							signal: controller.signal,
+						},
+						onData,
+					);
+				} finally {
+					nativeStarts.delete(controller);
 				}
-			} catch (error) {
+			} else {
+				const gatePath = path.join(dir, "spawn.gate");
+				const spawned = Bun.spawn(gated(gatePath, command), {
+					cwd: omp.cwd,
+					env: { ...process.env, ...env },
+					terminal: {
+						cols,
+						rows,
+						data(_terminal, chunk) {
+							onData(chunk);
+						},
+					},
+				});
+				const terminal = spawned.terminal;
+				if (!terminal) {
+					spawned.kill("SIGKILL");
+					await waitForExit(spawned.exited, 3_000).catch(() => {});
+					throw new Error("Bun.spawn did not create a PTY");
+				}
+				proc = {
+					pid: spawned.pid,
+					exited: spawned.exited,
+					terminal,
+					kill(signal) {
+						spawned.kill(signal);
+					},
+				};
+				fs.writeFileSync(gatePath, "");
+			}
+			const child = proc;
+			session = {
+				name,
+				target,
+				proc: child,
+				cols,
+				rows,
+				dir,
+				screen,
+				sock: null,
+				socketError: null,
+				waiters: [],
+				raw: [],
+				rawBytes: 0,
+				exit: null,
+				exitError: null,
+				closed: false,
+			};
+			const active = session;
+			// ConPTY emits ESC[6n on startup and the native layer pre-answers it
+			// (crates/natives/src/pty.rs, "ConPTY sends ESC[6n"). Drop only the
+			// screen's duplicate reply to that first query; keep later cursor
+			// reports and any other replies sharing the same output buffer.
+			let hostCursorHandshake = process.platform === "win32";
+			screen.onReply = bytes => {
+				if (active.closed || active.exit !== null || active.exitError !== null) return;
+				if (hostCursorHandshake) {
+					const reply = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString();
+					const cursor = /\x1b\[\d+;\d+R/.exec(reply);
+					if (cursor) {
+						hostCursorHandshake = false;
+						const remaining = reply.slice(0, cursor.index) + reply.slice(cursor.index + cursor[0].length);
+						if (remaining) child.terminal.write(remaining);
+						return;
+					}
+				}
+				child.terminal.write(bytes);
+			};
+			child.exited.then(
+				code => {
+					active.exit = code;
+					active.screen.onReply = null;
+					// ConPTY exit can precede pipe EOF; settle requests on the real exit too.
+					if (active.sock) {
+						disconnectSocket(active, active.sock, new DebugSocketClosedError(`application exited (exit ${code})`));
+					}
+				},
+				error => {
+					active.exitError = error ?? new Error("PTY exit failed without an error");
+					active.screen.onReply = null;
+					if (active.sock) {
+						disconnectSocket(
+							active,
+							active.sock,
+							new Error(`application exit failed: ${active.exitError}`, { cause: active.exitError }),
+						);
+					}
+				},
+			);
+			if (shuttingDown) throw new Error("TUI tool shut down while starting the terminal");
+			if (sessions.has(name)) throw new Error(`session "${name}" already running; stop it first`);
+			sessions.set(name, session);
+			for (const chunk of pending) capture(session, chunk);
+			pending.length = 0;
+
+			const deadline = Date.now() + (params.timeout ?? 15) * 1000;
+			const connected = await connectSocket(session, sockPath, Math.max(0, deadline - Date.now()));
+			if (session.exitError !== null) throw session.exitError;
+			if (session.closed || shuttingDown) throw new Error("TUI tool shut down during startup");
+			if (session.exit !== null) {
+				const tail = visible(Buffer.concat(session.raw)).slice(-3000);
 				throw new Error(
-					`session "${name}" started (pid=${proc.pid}), but debug protocol readiness failed: ${error}. ` +
-						"`screen`/`raw`/`stop` remain available.",
+					`"${target}" exited immediately (code ${session.exit}).\n` +
+						`terminal tail: ${tail || "(empty)"}`,
 				);
 			}
-		} else {
-			text +=
-				"\n(no debug socket: app is not an omp-tui host; `send` injects " +
-				"input, `screen` renders the emulated display)" +
-				`\n${session.screen.snapshot()}`;
+			let text = `session "${name}": ${target} pid=${child.pid} pty=${cols}x${rows}`;
+			if (connected) {
+				// Transport, protocol readiness and first paint share one startup deadline.
+				try {
+					for (;;) {
+						const remaining = deadline - Date.now();
+						if (remaining <= 0) throw new Error("no frame painted before the startup deadline");
+						let shot: Record<string, unknown>;
+						try {
+							shot = await request(session, { op: "text" }, remaining);
+						} catch (error) {
+							if (!(error instanceof DebugSocketClosedError)) throw error;
+							// A startup host can replace its debug server. Retry only EOF/reset.
+							if (session.exitError !== null) throw session.exitError;
+							if (session.exit !== null) throw new Error(`application exited (exit ${session.exit}) during startup`);
+							const reconnected = await connectSocket(session, sockPath, Math.max(0, deadline - Date.now()));
+							if (session.exitError !== null) throw session.exitError;
+							if (session.exit !== null) throw new Error(`application exited (exit ${session.exit}) during startup`);
+							if (!reconnected) throw error;
+							continue;
+						}
+						if (shot.ok) {
+							text += `\n${screenshotText(shot)}`;
+							break;
+						}
+						if (shot.error !== "no frame painted yet") throw new Error(String(shot.error));
+						await sleep(Math.min(50, Math.max(0, deadline - Date.now())));
+					}
+				} catch (error) {
+					if (session.exitError !== null) throw session.exitError;
+					if (session.exit !== null || session.closed || shuttingDown) throw error;
+					keepSession = true;
+					throw new Error(
+						`session "${name}" started (pid=${child.pid}), but debug protocol readiness failed: ${error}. ` +
+							"`screen`/`raw`/`stop` remain available.",
+						{ cause: error },
+					);
+				}
+			} else {
+				text +=
+					"\n(no debug socket: app is not an omp-tui host; `send` injects " +
+					"input, `screen` renders the emulated display)" +
+					`\n${session.screen.snapshot()}`;
+			}
+			return text;
+		} catch (error) {
+			if (session && keepSession) throw error;
+			acceptingOutput = false;
+			pending.length = 0;
+			try {
+				if (session) await stopSession(session);
+				else {
+					try {
+						if (proc) {
+							try {
+								proc.kill("SIGKILL");
+								await waitForExit(proc.exited, 3_000);
+							} finally {
+								proc.terminal.close();
+							}
+						}
+					} finally {
+						try {
+							screen?.dispose();
+						} finally {
+							fs.rmSync(dir, { recursive: true, force: true });
+						}
+					}
+				}
+			} catch {
+				// Cleanup failures must not mask the launch error being reported.
+			}
+			throw error;
 		}
-		return text;
 	};
 
 	return {
 		name: "tui",
 		label: "TUI Debug",
 		description:
-			"Run and debug omp/pi-tui apps headlessly on a real PTY plus the " +
+			"Run and debug omp/pi-ui apps headlessly on a real PTY plus the " +
 			"OMP_TUI_DEBUG socket. Start defaults to omp itself " +
 			"(packages/coding-agent/src/cli.ts); override with file (a TS/JS entry, e.g. " +
-			'file: "packages/tui/examples/debug-demo.ts") or bin (an executable name/path), plus optional rows/cols and args. Any omp/pi-tui app serves ' +
+			'file: "packages/tui/examples/debug-demo.tsx") or bin (an executable name/path), plus optional rows/cols and args. Any omp/pi-ui app serves ' +
 			"OMP_TUI_DEBUG. Ops: text (viewport screenshot as plain text), screen " +
 			"(plain-text screen from kitty's real terminal core — works for any app, no " +
 			"debug socket needed; peek=N prepends N scrollback lines), frame (full " +
-			"document), tree (component tree with ids/rects/focus), values (widget " +
-			"values JSON), info, keys (spec like \"tab C-c enter 'literal'\"), type " +
+			"document: history + screen), tree (surface node tree with keys/focus), values (props " +
+			"and widget state of interactive nodes as JSON), info, keys (spec like \"tab C-c enter 'literal'\"), type " +
 			"(literal text through the input decoder), paste (bracketed paste), mouse " +
 			"(x,y,action: click|right-click|middle-click|move|drag|release|wheel-up|" +
 			"wheel-down), send (raw bytes to the terminal, \\e/\\xNN escapes), resize " +
-			"(cols,rows delivered via SIGWINCH), raw (exact captured byte stream: " +
+			"(cols,rows update the real PTY and emulator), raw (exact captured byte stream: " +
 			"escape-sequence stats + escaped tail — prefer text/screen unless " +
 			"auditing escapes), shot (pixel screenshot of the emulated screen — real " +
 			"colors/styles as a PNG image, rasterized in-process), stop, list. " +
@@ -1261,7 +1533,7 @@ const factory = (omp: ToolHost) => {
 				.describe("screen: scrollback lines to include; raw: tail bytes (default 2000)"),
 			clear: omp.zod.boolean().optional().describe("raw: reset capture after reading"),
 			quiet: omp.zod.boolean().optional().describe("input ops: skip the after-screenshot"),
-			timeout: omp.zod.number().optional().describe("start: socket wait seconds (default 15)"),
+			timeout: omp.zod.number().optional().describe("start: socket and first-frame deadline in seconds (default 15)"),
 		}),
 
 		async execute(
@@ -1275,14 +1547,21 @@ const factory = (omp: ToolHost) => {
 			});
 
 			switch (params.op) {
-				case "start":
-					return reply(await startSession(params));
+				case "start": {
+					const launch = startSession(params);
+					starting.add(launch);
+					try {
+						return reply(await launch);
+					} finally {
+						starting.delete(launch);
+					}
+				}
 				case "list": {
 					const rows = [...sessions.values()].map(
 						session =>
 							`${session.name}: ${session.target} pid=${session.proc.pid} ` +
 							`${session.cols}x${session.rows} ` +
-							`${session.exit === null ? "running" : `exited(${session.exit})`}` +
+							`${session.exitError !== null ? `exit failed (${session.exitError})` : session.exit === null ? "running" : `exited(${session.exit})`}` +
 							`${session.sock ? "" : " (no socket)"}`,
 					);
 					return reply(rows.join("\n") || "no sessions");
@@ -1295,7 +1574,7 @@ const factory = (omp: ToolHost) => {
 				case "text": {
 					const session = need(params.name);
 					if (!session.sock) return reply(session.screen.snapshot(params.peek ?? 0));
-					const response = await request(session, { op: "text" });
+					const response = await query(session, "text");
 					return reply(screenshotText(response), response);
 				}
 				case "screen": {
@@ -1303,9 +1582,9 @@ const factory = (omp: ToolHost) => {
 				}
 				case "shot": {
 					const session = need(params.name);
-					const png = join(tmpdir(), `omp-tui-${session.name}-${Date.now()}.png`);
+					const png = path.join(os.tmpdir(), `omp-tui-${session.name}-${Date.now()}.png`);
 					const bytes = await session.screen.png();
-					writeFileSync(png, bytes);
+					fs.writeFileSync(png, bytes);
 					return {
 						content: [
 							{
@@ -1318,20 +1597,21 @@ const factory = (omp: ToolHost) => {
 					};
 				}
 				case "frame": {
-					const response = await request(need(params.name), { op: "frame" });
+					const response = await query(need(params.name), "frame");
 					const lines = stringLines(response.lines);
 					return reply(lines.map(line => `│${line}`).join("\n"), response);
 				}
 				case "tree": {
-					const response = await request(need(params.name), { op: "tree" });
+					const response = await query(need(params.name), "tree");
 					const out: string[] = [];
 					renderTree(field(response.tree, "root"), 0, out);
 					const overlays = field(response.tree, "overlays");
 					if (Array.isArray(overlays)) {
 						for (const layer of overlays) {
+							const band = field(layer, "band");
 							out.push(
-								`overlay #${field(layer, "overlay")} ` +
-									`band=${JSON.stringify(field(layer, "band"))}` +
+								`overlay #${field(layer, "overlay")}` +
+									(band === undefined ? "" : ` band=${JSON.stringify(band)}`) +
 									`${field(layer, "hidden") === true ? " hidden" : ""}`,
 							);
 							renderTree(field(layer, "root"), 1, out);
@@ -1341,7 +1621,7 @@ const factory = (omp: ToolHost) => {
 				}
 				case "values":
 				case "info": {
-					const response = await request(need(params.name), { op: params.op });
+					const response = await query(need(params.name), params.op);
 					return reply(JSON.stringify(response, null, 1), response);
 				}
 				case "keys": {
@@ -1402,13 +1682,15 @@ const factory = (omp: ToolHost) => {
 				}
 				case "resize": {
 					const session = need(params.name);
-					const rows = params.rows ?? session.rows;
-					const cols = params.cols ?? session.cols;
+					const { cols, rows } = ptyDimensions(
+						params.cols ?? session.cols,
+						params.rows ?? session.rows,
+					);
 					session.proc.terminal.resize(cols, rows);
 					session.screen.resize(cols, rows);
 					session.cols = cols;
 					session.rows = rows;
-					const note = `resized to ${cols}x${rows}; SIGWINCH delivered`;
+					const note = `resized to ${cols}x${rows}`;
 					return reply(params.quiet ? note : await settled(session, note, 350));
 				}
 				case "raw": {
@@ -1435,9 +1717,17 @@ const factory = (omp: ToolHost) => {
 		async onSession(event: { reason?: string }) {
 			if (event.reason === "shutdown") {
 				shuttingDown = true;
-				const owned = [...sessions.values()];
-				sessions.clear();
-				await Promise.allSettled(owned.map(stopSession));
+				return (shutdown ??= (async () => {
+					for (const controller of nativeStarts) controller.abort();
+					const owned = [...sessions.values()];
+					sessions.clear();
+					const stopped = await Promise.allSettled(owned.map(stopSession));
+					// An in-flight launch observes shutdown and releases its own resources.
+					await Promise.allSettled([...starting]);
+					for (const result of stopped) {
+						if (result.status === "rejected") throw result.reason;
+					}
+				})());
 			}
 		},
 	};

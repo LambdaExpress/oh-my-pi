@@ -3,22 +3,9 @@
  *
  * Canonical shape for SSH host entries, regardless of source format.
  */
+import type { SSHHostConfig } from "../ssh/config-writer";
 import { defineCapability } from ".";
 import type { SourceMeta } from "./types";
-
-/**
- * Canonical SSH host configuration, regardless of source format.
- */
-export interface SSHHostConfig {
-	host: string;
-	username?: string;
-	port?: number;
-	proxyJump?: string;
-	keyPath?: string;
-	password?: string;
-	description?: string;
-	compat?: boolean;
-}
 
 /**
  * Resolved SSH host entry.

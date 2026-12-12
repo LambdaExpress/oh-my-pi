@@ -1,6 +1,6 @@
 import * as path from "node:path";
 
-import type { AgentProgress, SingleResult, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentProgress, SingleResult, TaskToolDetails } from "../task/task-details";
 import type { AgentRef } from "../registry/agent-registry";
 import type { SessionEntry } from "../session/session-entries";
 

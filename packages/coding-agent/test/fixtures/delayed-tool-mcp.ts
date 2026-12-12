@@ -56,7 +56,6 @@ function buildResult(method: string): Record<string, unknown> {
 async function startServer(): Promise<void> {
 	const markerPath = process.argv[2];
 	const delayInitialize = !markerPath || !(await Bun.file(markerPath).exists());
-	if (markerPath && delayInitialize) await Bun.write(markerPath, "");
 
 	const rl = readline.createInterface({ input: process.stdin });
 	rl.on("line", line => {
@@ -71,6 +70,7 @@ async function startServer(): Promise<void> {
 			}
 			if (msg.id === undefined || msg.id === null) return;
 			if (msg.method === "initialize" && markerPath) {
+				if (delayInitialize) await Bun.write(markerPath, "");
 				process.stdout.write(
 					`${JSON.stringify({
 						jsonrpc: "2.0",

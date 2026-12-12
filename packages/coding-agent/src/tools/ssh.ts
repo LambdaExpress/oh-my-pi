@@ -1,27 +1,21 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ToolExample } from "@oh-my-pi/pi-ai";
-import type { Component } from "@oh-my-pi/pi-tui";
+import { ShellDeadline } from "@oh-my-pi/pi-natives";
+import { ShellRunDeadline } from "../exec/shell-deadline";
+import { cfgToolsMaxTimeout } from "./settings";
 import { prompt } from "@oh-my-pi/pi-utils";
-import type { RenderResultOptions } from "../extensibility/custom-tools/types";
-import { t } from "../i18n";
-import { highlightCode } from "@oh-my-pi/pi-tui/theme/tui-adapters";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import sshDescriptionBase from "../prompts/tools/ssh.md" with { type: "text" };
-import { DEFAULT_MAX_BYTES, streamTailUpdates, TailBuffer } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, streamTailUpdates, TailBuffer } from "./streaming-output";
 import type { SSHConnectionTarget, SSHHostInfo } from "../ssh/connection-manager";
 import { ensureHostInfo, getCachedHostInfoSync } from "../ssh/connection-manager";
 import { executeSSH } from "../ssh/ssh-executor";
-import { CachedOutputBlock, markFramedBlockComponent } from "@oh-my-pi/pi-tui/render/output-block";
-import { renderStatusLine } from "@oh-my-pi/pi-tui/render/status-line";
 import type { ToolSession } from ".";
 import { truncateForPrompt } from "./approval";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { formatStyledTruncationWarning, stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { capPreviewLines, extractPartialJsonString, replaceTabs } from "@oh-my-pi/pi-tui/render/render-utils";
+import type { OutputMeta } from "./output-meta-format";
 import { formatSshHostsDescription, getOpenSshConfigFingerprint, loadSshHosts } from "./ssh-hosts";
 import { ToolAbortError } from "./tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 import { clampTimeout } from "./tool-timeouts";
 
@@ -35,10 +29,11 @@ const sshSchema = type({
 type SshToolParams = typeof sshSchema.infer;
 
 export type SshCommandLanguage = "bash" | "powershell";
-const POWERSHELL_COMMAND_PATTERN =
-	/(?:\$env:|\$PS(?:Home|VersionTable|CommandPath|Culture|UICulture)\b|\$_(?:\W|$)|\$[A-Za-z_]\w*\s*=|@\{|\[[\w.]+\]::|\b(?:Get|Set|New|Remove|Copy|Move|Rename|Test|Resolve|Join|Split|Select|Where|ForEach|Write|Read|Invoke|Start|Stop|Restart|Enable|Disable|Import|Export|ConvertTo|ConvertFrom|Measure|Compare|Format|Out|Add|Clear|Update|Wait)-[A-Z][\w-]*\b)/iu;
-
 export interface SSHToolDetails {
+	exitCode?: number;
+	timeoutSeconds?: number;
+	wallTimeMs?: number;
+	timedOut?: boolean;
 	meta?: OutputMeta;
 	commandLanguage?: SshCommandLanguage;
 }
@@ -88,23 +83,6 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 	readonly parameters = sshSchema;
 	readonly concurrency = "shared" as const;
 	readonly strict = true;
-	readonly mergeCallAndResult = true;
-	readonly renderCallBeforeExecution = true;
-	readonly renderCall = (args: SshRenderArgs, options: RenderResultOptions, renderTheme: unknown): Component => {
-		const decoded = decodeSshRenderArgs(args);
-		return renderSshCall(
-			decoded,
-			options,
-			renderTheme as Theme,
-			this.#commandLanguagesByHost.get(decoded.host ?? ""),
-		);
-	};
-	readonly renderResult = (
-		result: AgentToolResult<SSHToolDetails>,
-		options: RenderResultOptions & { renderContext?: SshRenderContext },
-		renderTheme: unknown,
-		args?: SshRenderArgs,
-	): Component => sshToolRenderer.renderResult(result, options, renderTheme as Theme, args);
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<SshToolParams>;
 		const host = typeof params.host === "string" ? params.host : "(missing)";
@@ -192,50 +170,53 @@ export class SshTool implements AgentTool<typeof sshSchema, SSHToolDetails> {
 		{ host, command, cwd, timeout: rawTimeout }: SshToolParams,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<SSHToolDetails>,
-		_ctx?: AgentToolContext,
+		ctx?: AgentToolContext,
 	): Promise<AgentToolResult<SSHToolDetails>> {
-		await this.#refreshHostsIfChanged();
-		if (!this.#allowedHosts.has(host)) {
-			throw new ToolError(`Unknown SSH host: ${host}. Available hosts: ${this.hostNames.join(", ")}`);
+		const timeoutSec = clampTimeout("ssh", rawTimeout, cfgToolsMaxTimeout.get(this.session.settings));
+		const deadline = new ShellDeadline(timeoutSec * 1000);
+		const preparation = new ShellRunDeadline(deadline, signal);
+		const startedAt = performance.now();
+		try {
+			await preparation.wait(() => this.#refreshHostsIfChanged());
+			if (!this.#allowedHosts.has(host))
+				throw new ToolError(`Unknown SSH host: ${host}. Available hosts: ${this.hostNames.join(", ")}`);
+			const hostConfig = this.hostsByName.get(host);
+			if (!hostConfig) throw new ToolError(`SSH host not loaded: ${host}`);
+			assertValidSshCwd(cwd);
+			const hostInfo = await preparation.wait(() => ensureHostInfo(hostConfig));
+			const commandLanguage = getSshCommandLanguage(hostInfo);
+			if (commandLanguage) this.#commandLanguagesByHost.set(host, commandLanguage);
+			else this.#commandLanguagesByHost.delete(host);
+			const details: SSHToolDetails = { commandLanguage, timeoutSeconds: timeoutSec };
+			onUpdate?.({ content: [], details });
+			preparation.throwIfStopped();
+			const result = await executeSSH(hostConfig, buildRemoteCommand(command, cwd, hostInfo), {
+				timeout: timeoutSec * 1000,
+				deadline,
+				signal,
+				compatEnabled: hostInfo.compatEnabled,
+				allocateArtifact: this.session.allocateOutputArtifact,
+				sanitizeOutput: ctx?.toolSecrets?.sanitizeText,
+				onChunk: streamTailUpdates(new TailBuffer(DEFAULT_MAX_BYTES), onUpdate, details),
+			});
+			details.wallTimeMs = performance.now() - startedAt;
+			details.timedOut = result.timedOut;
+			details.exitCode = result.exitCode;
+			if (result.cancelled && signal?.aborted) throw new ToolAbortError(result.output || "SSH command aborted");
+			const failed = result.cancelled || result.exitCode === undefined || result.exitCode !== 0;
+			const text = result.output || "(no output)";
+			return toolResult(details)
+				.text(
+					result.exitCode !== undefined && result.exitCode !== 0
+						? `${text}\n\nCommand exited with code ${result.exitCode}`
+						: text,
+				)
+				.truncationFromSummary(result, { direction: "tail" })
+				.error(failed)
+				.done();
+		} finally {
+			preparation.dispose();
 		}
-		const hostConfig = this.hostsByName.get(host);
-		if (!hostConfig) throw new ToolError(`SSH host not loaded: ${host}`);
-		assertValidSshCwd(cwd);
-
-		const hostInfo = await ensureHostInfo(hostConfig);
-		const commandLanguage = getSshCommandLanguage(hostInfo);
-		if (commandLanguage) this.#commandLanguagesByHost.set(host, commandLanguage);
-		else this.#commandLanguagesByHost.delete(host);
-		const commandDetails: SSHToolDetails = { commandLanguage };
-		onUpdate?.({ content: [], details: commandDetails });
-		const remoteCommand = buildRemoteCommand(command, cwd, hostInfo);
-		const timeoutSec = clampTimeout("ssh", rawTimeout, this.session.settings.get("tools.maxTimeout"));
-		const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES);
-		const { path: artifactPath, id: artifactId } = (await this.session.allocateOutputArtifact?.("ssh")) ?? {};
-		const result = await executeSSH(hostConfig, remoteCommand, {
-			timeout: timeoutSec * 1000,
-			signal,
-			compatEnabled: hostInfo.compatEnabled,
-			artifactPath,
-			artifactId,
-			onChunk: streamTailUpdates(tailBuffer, onUpdate, commandDetails),
-		});
-
-		if (result.cancelled) {
-			const message =
-				result.output || (result.timedOut ? `SSH command timed out after ${timeoutSec}s` : "SSH command aborted");
-			if (signal?.aborted) throw new ToolAbortError(message);
-			throw new ToolError(message);
-		}
-
-		const outputText = result.output || "(no output)";
-		const resultBuilder = toolResult({ ...commandDetails })
-			.text(outputText)
-			.truncationFromSummary(result, { direction: "tail" });
-		if (result.exitCode !== 0 && result.exitCode !== undefined) {
-			throw new ToolError(`${outputText}\n\nCommand exited with code ${result.exitCode}`);
-		}
-		return resultBuilder.done();
 	}
 }
 
@@ -254,175 +235,3 @@ export async function loadSshTool(session: ToolSession): Promise<SshTool | null>
 		openSshConfigFingerprint,
 	);
 }
-
-interface SshRenderArgs {
-	host?: string;
-	command?: string;
-	timeout?: number;
-	__partialJson?: string;
-}
-
-function hasStreamedRenderArgs(args: unknown): boolean {
-	return !!args && typeof args === "object" && "__partialJson" in args && typeof args.__partialJson === "string";
-}
-
-interface SshRenderContext {
-	visualLines?: string[];
-	skippedCount?: number;
-	totalVisualLines?: number;
-}
-
-interface DecodedSshRenderArgs {
-	host?: string;
-	command: string;
-}
-
-function decodeSshRenderArgs(args: SshRenderArgs): DecodedSshRenderArgs {
-	const partialJson = args.__partialJson;
-	return {
-		host: extractPartialJsonString(partialJson, "host") ?? args.host,
-		command: extractPartialJsonString(partialJson, "command") ?? args.command ?? "",
-	};
-}
-
-function inferSshCommandLanguage(command: string): SshCommandLanguage {
-	return POWERSHELL_COMMAND_PATTERN.test(command) ? "powershell" : "bash";
-}
-
-function formatSshCommandLines(command: string, uiTheme: Theme, commandLanguage?: SshCommandLanguage): string[] {
-	const sanitized = replaceTabs(command);
-	const commandLines =
-		sanitized.length > 0
-			? highlightCode(sanitized, commandLanguage ?? inferSshCommandLanguage(sanitized), uiTheme)
-			: ["…"];
-	const prefix = uiTheme.fg("dim", "$ ");
-	return commandLines.map((line, index) => (index === 0 ? `${prefix}${line}` : line));
-}
-
-function renderSshCall(
-	args: DecodedSshRenderArgs,
-	options: RenderResultOptions,
-	uiTheme: Theme,
-	commandLanguage?: SshCommandLanguage,
-): Component {
-	const host = args.host || "…";
-	const commandLines = formatSshCommandLines(args.command, uiTheme, commandLanguage);
-	const outputBlock = new CachedOutputBlock();
-	return markFramedBlockComponent({
-		render: (width: number): readonly string[] => {
-			const header = renderStatusLine(
-				{
-					icon: options.spinnerFrame !== undefined ? "running" : "pending",
-					spinnerFrame: options.spinnerFrame,
-					title: t("SSH"),
-					description: `[${host}]`,
-				},
-				uiTheme,
-			);
-			return outputBlock.render(
-				{
-					header,
-					state: options.spinnerFrame !== undefined ? "running" : "pending",
-					sections: [{ lines: capPreviewLines(commandLines, uiTheme, { expanded: options.expanded }) }],
-					width,
-				},
-				uiTheme,
-			);
-		},
-		invalidate: () => outputBlock.invalidate(),
-	});
-}
-
-export const sshToolRenderer = {
-	animatedPendingPreview: true,
-	renderCallBeforeExecution: true,
-	renderCall(args: SshRenderArgs, options: RenderResultOptions, uiTheme: Theme): Component {
-		return renderSshCall(decodeSshRenderArgs(args), options, uiTheme);
-	},
-	renderResult(
-		result: { content: Array<{ type: string; text?: string }>; details?: SSHToolDetails; isError?: boolean },
-		options: RenderResultOptions & { renderContext?: SshRenderContext },
-		uiTheme: Theme,
-		args?: SshRenderArgs,
-	): Component {
-		const details = result.details;
-		const host = args?.host || "…";
-		const commandLines = formatSshCommandLines(args?.command ?? "", uiTheme, details?.commandLanguage);
-		const isError = result.isError === true;
-		const isPartial = options.isPartial === true;
-		const header = renderStatusLine(
-			isPartial
-				? { icon: "pending", title: t("SSH"), description: `[${host}]` }
-				: isError
-					? { icon: "error", title: t("SSH"), description: `[${host}]` }
-					: {
-							iconOverride: uiTheme.styledSymbol("tool.ssh", "accent"),
-							title: t("SSH"),
-							description: `[${host}]`,
-						},
-			uiTheme,
-		);
-		const textContent = result.content.find(content => content.type === "text")?.text ?? "";
-		const outputBlock = new CachedOutputBlock();
-		return markFramedBlockComponent({
-			render: (width: number): readonly string[] => {
-				const { expanded, renderContext } = options;
-				const output = stripOutputNotice(textContent, details?.meta).trimEnd();
-				const outputLines: string[] = [];
-				if (output) {
-					if (expanded) {
-						outputLines.push(...output.split("\n").map(line => uiTheme.fg("toolOutput", line)));
-					} else if (renderContext?.visualLines) {
-						const { visualLines, skippedCount = 0, totalVisualLines = visualLines.length } = renderContext;
-						if (skippedCount > 0) {
-							outputLines.push(
-								uiTheme.fg(
-									"dim",
-									t("… ({count} earlier lines, showing {shown} of {total}) (ctrl+o to expand)", {
-										count: skippedCount,
-										shown: visualLines.length,
-										total: totalVisualLines,
-									}),
-								),
-							);
-						}
-						outputLines.push(
-							...visualLines.map(line => (line.includes("\x1b[") ? line : uiTheme.fg("toolOutput", line))),
-						);
-					} else {
-						const rawLines = output.split("\n");
-						outputLines.push(...rawLines.slice(0, 5).map(line => uiTheme.fg("toolOutput", line)));
-						if (rawLines.length > 5) {
-							outputLines.push(
-								uiTheme.fg(
-									"dim",
-									t("… ({count} more lines) (ctrl+o to expand)", { count: rawLines.length - 5 }),
-								),
-							);
-						}
-					}
-				}
-				if (details?.meta?.truncation) {
-					const warning = formatStyledTruncationWarning(details.meta, uiTheme);
-					if (warning) outputLines.push(warning);
-				}
-				return outputBlock.render(
-					{
-						header,
-						state: isPartial ? "pending" : isError ? "error" : "success",
-						sections: [
-							{ lines: capPreviewLines(commandLines, uiTheme, { expanded }) },
-							{ label: uiTheme.fg("toolTitle", t("Output")), lines: outputLines },
-						],
-						width,
-					},
-					uiTheme,
-				);
-			},
-			invalidate: () => outputBlock.invalidate(),
-		});
-	},
-	mergeCallAndResult: true,
-	forceFirstResultViewportRepaint: hasStreamedRenderArgs,
-	forceResultViewportRepaintOnSettle: true,
-};

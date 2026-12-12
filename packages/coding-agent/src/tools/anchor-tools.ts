@@ -83,7 +83,12 @@ function textResult(text: string): AgentToolResult {
 }
 
 function maybeTruncate(content: string, maxOutputChars: number): string {
-	return content.length <= maxOutputChars ? content : content.slice(0, maxOutputChars) + TRUNCATED_MESSAGE;
+	if (content.length <= maxOutputChars) return content;
+	let end = maxOutputChars;
+	const before = content.charCodeAt(end - 1);
+	const after = content.charCodeAt(end);
+	if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) end--;
+	return content.slice(0, end) + TRUNCATED_MESSAGE;
 }
 
 function codepointCompare(left: string, right: string): number {
@@ -246,7 +251,14 @@ async function createFile(path: string, fileText: string | undefined): Promise<s
 	if (info !== undefined) {
 		throw new Error(`File already exists at: ${path}. Cannot overwrite files using command \`create\`.`);
 	}
-	await writeFile(path, content, "utf8");
+	try {
+		await writeFile(path, content, { encoding: "utf8", flag: "wx" });
+	} catch (error) {
+		if (error instanceof Error && (error as NodeJS.ErrnoException).code === "EEXIST") {
+			throw new Error(`File already exists at: ${path}. Cannot overwrite files using command \`create\`.`);
+		}
+		throw error;
+	}
 	return `New file created successfully at: ${path}`;
 }
 
@@ -294,19 +306,14 @@ async function insertInFile(path: string, insertLine: number | undefined, newStr
 	return `The file ${path} has been edited successfully.`;
 }
 
-function createAnchorStrReplaceEditorTool(
-	cwd: () => string = () => process.cwd(),
-): AgentTool<typeof anchorStrReplaceEditorSchema> {
-	// dsh parity: the fs-local realm resolves `DSH_CWD ?? process.cwd()`. Every
-	// operation here is absolute-path, so cwd never participates in resolution,
-	// but the hook is retained to satisfy the construction contract.
-	const cwdProvider = cwd;
-	void cwdProvider;
+function createAnchorStrReplaceEditorTool(): AgentTool<typeof anchorStrReplaceEditorSchema> {
 	return {
 		name: "str_replace_editor",
 		label: "str_replace_editor",
 		description: ANCHOR_STR_REPLACE_DESCRIPTION,
 		parameters: anchorStrReplaceEditorSchema,
+		approval: args =>
+			args && typeof args === "object" && "command" in args && args.command === "view" ? "read" : "write",
 		intent: "omit",
 		loadMode: "essential",
 		strict: true,
@@ -325,5 +332,5 @@ function createAnchorStrReplaceEditorTool(
 	};
 }
 
-/** Session-scoped `str_replace_editor` clone bound to the process cwd. */
+/** Stateless absolute-path editor for the anchored provider request; no cwd-dependent resolution. */
 export const anchorStrReplaceEditorTool = createAnchorStrReplaceEditorTool();

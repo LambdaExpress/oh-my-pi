@@ -1,19 +1,18 @@
 /**
- * Owns the `/cleanse` overlay lifecycle: mounts the {@link CleansePanelComponent}
- * above the editor, drives the shared cleanse core against it, and maps Esc to
+ * Owns the `/cleanse` panel lifecycle: mounts the {@link CleansePanel} in the
+ * `cleanse` dock slot above the editor, drives the shared cleanse core against it, and maps Esc to
  * cancel-then-dismiss (mirroring the `/omfg` panel).
  */
-import { runCleanse } from "../../cleanse";
-import { appKey } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
-import { CleanseBoardModel } from "@oh-my-pi/pi-tui/apps/cleanse-board";
-import type { CleanseCheckerDescriptor } from "../../cleanse/checkers";
-import type { CleanseTargetChoice } from "@oh-my-pi/pi-tui/apps/cleanse-picker";
 import { t } from "../../i18n";
-import { CleansePanelComponent } from "@oh-my-pi/pi-tui/overlays/cleanse-panel";
+import { runCleanse } from "../../cleanse";
+import type { CleanseCheckerDescriptor } from "../../cleanse/checkers";
+import { actionKey } from "../../ui/keys/hints";
+import { CleansePanel, CleanseRun } from "../../ui/overlays/panels/cleanse-panel";
+import type { CleanseTargetChoice } from "../view-model/apps/cleanse-picker";
 import type { InteractiveModeContext } from "../types";
 
-interface CleanseRun {
-	panel: CleansePanelComponent;
+interface ActiveCleanse {
+	panel: CleanseRun;
 	abortController: AbortController;
 	settled: boolean;
 }
@@ -31,7 +30,7 @@ const CLEANSE_USAGE = "Usage: /cleanse [request] [--all] [--tests] [-n <agents>]
 const CUSTOM_REQUEST_OPTION = "Describe what to fix…";
 
 export class CleanseCommandController {
-	#active: CleanseRun | undefined;
+	#active: ActiveCleanse | undefined;
 
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
@@ -62,7 +61,7 @@ export class CleanseCommandController {
 		if (this.#active) {
 			this.ctx.showStatus(
 				t("A /cleanse run is already active — {key} cancels it.", {
-					key: appKey(this.ctx.keybindings, "app.interrupt"),
+					key: actionKey("app.interrupt", this.ctx.keybindings),
 				}),
 			);
 			return;
@@ -72,23 +71,24 @@ export class CleanseCommandController {
 			this.ctx.showStatus(t(parsed.error));
 			return;
 		}
-		const run: CleanseRun = {
-			panel: new CleansePanelComponent({
-				request: parsed.request,
-				tui: this.ctx.ui,
-				model: new CleanseBoardModel(),
-			}),
+		const run: ActiveCleanse = {
+			panel: new CleanseRun(),
 			abortController: new AbortController(),
 			settled: false,
 		};
 		this.#active = run;
-		this.ctx.cleanseContainer.clear();
-		this.ctx.cleanseContainer.addChild(run.panel);
-		this.ctx.ui.requestRender();
+		this.ctx.shell.dock.slot("cleanse").set(() =>
+			CleansePanel({
+				run: run.panel,
+				request: parsed.request,
+				onCancel: () => this.handleEscape(),
+				onDismiss: () => this.handleEscape(),
+			}),
+		);
 		await this.#run(run, parsed);
 	}
 
-	async #run(run: CleanseRun, options: ParsedCleanseArgs): Promise<void> {
+	async #run(run: ActiveCleanse, options: ParsedCleanseArgs): Promise<void> {
 		try {
 			const result = await runCleanse(
 				{
@@ -126,7 +126,12 @@ export class CleanseCommandController {
 		});
 		const customOption = t(CUSTOM_REQUEST_OPTION);
 		const labels = checkers.map(checker => `${checker.label} — ${checker.command}`);
-		const choice = await this.ctx.showHookSelector(t("Select what to cleanse"), [allOption, ...labels, customOption]);
+		const choice = await this.ctx.showHookSelector(
+			t("Select what to cleanse"),
+			[allOption, ...labels, customOption],
+			undefined,
+			{ kind: "user" },
+		);
 		if (choice === undefined) return { kind: "cancel" };
 		if (choice === allOption) return { kind: "all" };
 		if (choice === customOption) {
@@ -138,17 +143,23 @@ export class CleanseCommandController {
 	}
 
 	async #promptRequest(): Promise<string | null> {
-		const answer = await this.ctx.showHookInput(t("Describe what to detect and fix"), t('e.g. "ts errors"'));
+		const answer = await this.ctx.showHookInput(
+			t("Describe what to detect and fix"),
+			t('e.g. "ts errors"'),
+			undefined,
+			{
+				kind: "user",
+			},
+		);
 		const trimmed = answer?.trim();
 		return trimmed ? trimmed : null;
 	}
 
-	#close(run: CleanseRun): void {
+	#close(run: ActiveCleanse): void {
 		if (this.#active !== run) return;
 		this.#active = undefined;
-		run.panel.dispose();
-		this.ctx.cleanseContainer.clear();
-		this.ctx.ui.requestRender();
+		run.panel.close();
+		this.ctx.shell.dismissDock("cleanse");
 	}
 }
 

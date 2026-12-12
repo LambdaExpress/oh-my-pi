@@ -2,12 +2,16 @@ import { describe, expect, it, vi } from "bun:test";
 import { EventEmitter } from "node:events";
 import * as os from "node:os";
 import { runInNewContext } from "node:vm";
-import { loadPuppeteerInWorker } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import { resolveOpTimeouts, resolveWaitTimeout } from "@oh-my-pi/pi-coding-agent/tools/browser/op-timeouts";
+import {
+	BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
+	BROWSER_PROTOCOL_TIMEOUT_MS,
+	loadPuppeteerInWorker,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import type { Transport, WorkerInbound, WorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import { dispatchScroll, normalizeSelector, WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
-import { resolvePredicateTimeout } from "@oh-my-pi/pi-coding-agent/tools/run-scope";
-import type { ElementHandle } from "puppeteer-core";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import type { ConnectionTransport, ElementHandle, Logger } from "puppeteer-core";
+import { Connection } from "puppeteer-core/lib/puppeteer/cdp/Connection.js";
 
 class HandleWorkerTransport implements Transport {
 	#handler?: (message: WorkerInbound | WorkerOutbound) => void;
@@ -100,7 +104,7 @@ async function createHandleWorker(createHandle: () => ElementHandle): Promise<Ha
 			browserWSEndpoint: "ws://127.0.0.1/devtools/browser/test",
 			safeDir: os.tmpdir(),
 			uploadDir: os.tmpdir(),
-			targetId: "target-handle-timeout",
+			page: { kind: "borrowed", targetId: "target-handle-timeout" },
 		},
 	});
 	try {
@@ -138,20 +142,43 @@ async function runHandleCode(
 
 function createActionNode() {
 	const attributes = new Map<string, string>();
-	const root = {};
-	return Object.assign(new EventTarget(), {
+	const root: { activeElement?: object } = {};
+	const node = new EventTarget();
+	return Object.assign(node, {
 		isConnected: true,
+		namespaceURI: "http://www.w3.org/1999/xhtml",
+		localName: "input",
+		type: "text",
+		parentElement: null,
+		parentNode: null,
 		value: "old",
+		selectionStart: 0,
+		selectionEnd: 0,
+		validity: { badInput: false },
 		focused: false,
+		scrolled: false,
 		getAttribute: (name: string) => attributes.get(name) ?? null,
 		matches(selector: string) {
 			if (selector !== ":disabled") throw new Error(`Unsupported fixture selector ${selector}`);
 			return attributes.has("disabled");
 		},
+		closest(selector: string) {
+			if (selector !== "[inert]" && selector !== "dialog:modal") {
+				throw new Error(`Unsupported fixture ancestor selector ${selector}`);
+			}
+			return null;
+		},
+		contains(other: unknown): boolean {
+			return other === this;
+		},
 		focus() {
 			this.focused = true;
+			root.activeElement = this;
+			node.dispatchEvent(new Event("focus"));
 		},
-		scrollIntoView() {},
+		scrollIntoView() {
+			this.scrolled = true;
+		},
 		getBoundingClientRect: () => ({ left: 0, right: 10, top: 0, bottom: 10, width: 10, height: 10 }),
 		getClientRects() {
 			return [this.getBoundingClientRect()];
@@ -192,104 +219,161 @@ function createHandleEvaluator(node: object) {
 	};
 }
 
+const silentLogger: Logger = () => undefined;
+
 // Regression coverage for the "weird timeouts" failure mode: interactive `tab.*` helpers
 // used to run with the full cell budget as their internal puppeteer timeout, so a stalled
 // click/fill/waitForUrl raced (and lost to) the cell budget and died with the opaque
 // "Browser code execution timed out … stalled on …" instead of a fast, named, recoverable
 // error. The contracts below pin the fail-fast bounds.
 
+/** A puppeteer CDP connection over `transport` whose requests time out after `timeoutMs`. */
+function connect(timeoutMs: number, transport: ConnectionTransport = { send: () => {}, close: () => {} }): Connection {
+	return new Connection("", transport, 0, timeoutMs, undefined, undefined, silentLogger);
+}
+
+/** Runs `run` under fake timers. */
+async function withFakeTimers(run: () => Promise<void>): Promise<void> {
+	vi.useFakeTimers();
+	try {
+		await run();
+	} finally {
+		vi.useRealTimers();
+	}
+}
+
 describe("browser per-op fail-fast ceilings", () => {
-	it("keeps every per-op deadline strictly under the cell budget so a stall leaves recovery room", () => {
-		for (const cell of [5_000, 30_000, 120_000]) {
-			const { budgetBound, quickOpMs, actionOpMs } = resolveOpTimeouts(cell);
-			expect(budgetBound).toBeLessThan(cell);
-			expect(quickOpMs).toBeLessThanOrEqual(budgetBound);
-			expect(actionOpMs).toBeLessThanOrEqual(budgetBound);
-			expect(actionOpMs).toBeGreaterThan(0);
-			expect(quickOpMs).toBeGreaterThan(0);
-		}
+	it("bounds unanswered browser management requests independently of long page evaluations", async () => {
+		await withFakeTimers(async () => {
+			const connection = connect(BROWSER_PROTOCOL_TIMEOUT_MS);
+			try {
+				const outcome = connection.send("Browser.getVersion").catch(error => error);
+				vi.advanceTimersByTime(60_000);
+				expect(String(await outcome)).toContain("timed out");
+			} finally {
+				connection.dispose();
+			}
+		});
 	});
 
-	it("caps action/quick ceilings instead of scaling with an inflated cell budget", () => {
-		// A 5-minute tool timeout must not let a single click block for ~5 minutes.
-		const big = resolveOpTimeouts(300_000);
-		const mid = resolveOpTimeouts(60_000);
-		expect(big.actionOpMs).toBe(mid.actionOpMs);
-		expect(big.quickOpMs).toBe(mid.quickOpMs);
-		expect(big.actionOpMs).toBeLessThan(big.budgetBound);
-	});
-
-	it("never yields a non-positive deadline for a tiny budget", () => {
-		const { budgetBound, actionOpMs, quickOpMs } = resolveOpTimeouts(1_000);
-		expect(budgetBound).toBeGreaterThanOrEqual(1);
-		expect(actionOpMs).toBeGreaterThanOrEqual(1);
-		expect(quickOpMs).toBeGreaterThanOrEqual(1);
-		expect(actionOpMs).toBeLessThanOrEqual(budgetBound);
+	it("keeps an evaluation's CDP request pending beyond 60 seconds within the inherited budget", async () => {
+		await withFakeTimers(async () => {
+			const sent: string[] = [];
+			const transport: ConnectionTransport = { send: message => void sent.push(message), close: () => {} };
+			const connection = connect(BROWSER_PAGE_PROTOCOL_TIMEOUT_MS, transport);
+			try {
+				const outcome = connection.send("Runtime.evaluate", { expression: "42", awaitPromise: true }).then(
+					value => ({ value }),
+					error => ({ error }),
+				);
+				vi.advanceTimersByTime(90_000);
+				const { id } = JSON.parse(sent[0]!);
+				const result = { result: { type: "number" as const, value: 42 } };
+				transport.onmessage?.(JSON.stringify({ id, result }));
+				expect(await outcome).toEqual({ value: result });
+			} finally {
+				connection.dispose();
+			}
+		});
 	});
 });
 
 describe("browser direct handle action deadlines", () => {
-	it("attributes never-settling click/type/fill actions to the handle source before the cell deadline", async () => {
+	it.each([
+		{ lookup: "tab.id(1)", action: "click()" },
+		{ lookup: 'tab.ref("e5")', action: 'type("text")' },
+		{ lookup: 'tab.waitFor("#button")', action: 'fill("text")' },
+	])("ends a stalled $lookup.$action before the cell and without replaying input", async ({ lookup, action }) => {
 		const stalled = Promise.withResolvers<void>();
 		const node = createActionNode();
+		const sent: string[] = [];
 		const createHandle = (): ElementHandle => {
-			const keyboard = { type: () => stalled.promise };
-			const mouse = { click: () => stalled.promise };
+			const keyboard = {
+				type: () => {
+					sent.push("type");
+					return stalled.promise;
+				},
+			};
+			const mouse = {
+				move: async () => {
+					sent.push("move");
+				},
+				down: () => {
+					sent.push("click");
+					return stalled.promise;
+				},
+				up: async () => {
+					sent.push("release");
+				},
+			};
 			const evaluator = createHandleEvaluator(node);
 			return {
 				...evaluator,
 				// Text replacement is a DOM operation, independent of keyboard
 				// dispatch. Let focus/geometry probes finish while its write stalls.
-				evaluate: (fn: (element: never) => unknown, ...args: unknown[]) =>
-					typeof args[0] === "string" ? stalled.promise : evaluator.evaluate(fn, ...args),
+				evaluate: (fn: (element: never) => unknown, ...args: unknown[]) => {
+					if (typeof args[0] === "string") {
+						sent.push("fill");
+						return stalled.promise;
+					}
+					return evaluator.evaluate(fn, ...args);
+				},
 				boundingBox: async () => ({ x: 0, y: 0, width: 10, height: 10 }),
 				frame: { page: () => ({ keyboard, mouse }) },
 				dispose: async () => {},
 			} as unknown as ElementHandle;
 		};
 		const cellTimeoutMs = 1_100;
-		const actionTimeoutMs = resolveOpTimeouts(cellTimeoutMs).actionOpMs;
 		const result = await runHandleCode(
 			createHandle,
-			`const messages = [];
-			for (const [getHandle, action] of [
-				[() => tab.id(1), handle => handle.click()],
-				[() => tab.ref("e5"), handle => handle.type("text")],
-				[() => tab.waitFor("#button"), handle => handle.fill("text")],
-			]) {
-				try { await action(await getHandle()); }
-				catch (error) { messages.push(error.message); }
-			}
-			return messages;`,
+			`try { await (await ${lookup}).${action}; }
+			catch (error) { return {name:error.name,message:error.message}; }
+			throw new Error("The stalled action unexpectedly finished");`,
 			cellTimeoutMs,
 		);
 
-		expect(actionTimeoutMs).toBeLessThan(cellTimeoutMs);
 		expect(result.ok).toBe(true);
 		if (!result.ok) throw new Error(result.error.message);
-		const messages = result.payload.returnValue as string[];
-		expect(messages).toHaveLength(3);
-		const actions = ["tab.id(1).click()", 'tab.ref("e5").type()', 'tab.waitFor("#button").fill()'];
-		for (const [index, action] of actions.entries()) {
-			expect(messages[index]).toContain(action);
-			expect(messages[index]).toContain(`${actionTimeoutMs}ms`);
-			expect(messages[index]).toMatch(/timed out/i);
-		}
+		const failure = result.payload.returnValue as { name: string; message: string };
+		expect(failure.name).toBe("ToolError");
+		expect(failure.message).toMatch(/timed out/i);
+		const method = action.slice(0, action.indexOf("("));
+		expect(sent.filter(operation => operation === method)).toEqual([method]);
+		if (method !== "click") expect(node.focused).toBe(true);
 	});
 
 	it("removes a caught handle action from active in-flight diagnostics", async () => {
 		const stalled = Promise.withResolvers<void>();
 		const node = createActionNode();
+		let presses = 0;
+		let releases = 0;
 		const createHandle = (): ElementHandle =>
 			({
 				...createHandleEvaluator(node),
 				boundingBox: async () => ({ x: 0, y: 0, width: 10, height: 10 }),
-				frame: { page: () => ({ mouse: { click: () => stalled.promise } }) },
+				frame: {
+					page: () => ({
+						mouse: {
+							move: async () => {
+								node.scrolled = true;
+							},
+							down: () => {
+								presses++;
+								return stalled.promise;
+							},
+							up: async () => {
+								releases++;
+							},
+						},
+					}),
+				},
 				dispose: async () => {},
 			}) as unknown as ElementHandle;
 		const result = await runHandleCode(
 			createHandle,
-			`try { await (await tab.id(1)).click(); } catch {}
+			`const handle = await tab.id(1);
+			try { await handle.click(); } catch {}
+			try { await handle.click(); } catch {}
 			await wait(10_000);`,
 			1_100,
 		);
@@ -297,27 +381,21 @@ describe("browser direct handle action deadlines", () => {
 		expect(result.ok).toBe(false);
 		if (result.ok) throw new Error("Expected the cell wait to time out");
 		expect(result.error.message).toContain("wait(10000ms)");
-		expect(result.error.message).not.toContain("tab.id(1).click()");
+		expect(result.error.message).not.toContain("handle.click()");
+		expect(presses).toBe(1);
+		expect(releases).toBe(1);
 	});
 });
 
 describe("browser scroll acknowledgement", () => {
 	it("returns after the acknowledgement deadline while the renderer remains stalled", async () => {
-		// Fake timers, not a real 1ms deadline: under the Bun test runner a real
-		// short-deadline timer wedges the timer queue while the never-settling
-		// dispatch member stays pending — the deadline never fires and the test
-		// hangs (Bun 1.3.14; long budgets like the supervisor's 750ms+ survive).
-		// Advancing the fake clock fires the deadline deterministically.
-		vi.useFakeTimers();
-		try {
-			const acknowledgement = Promise.withResolvers<void>();
-			const pending = dispatchScroll(() => acknowledgement.promise, 1);
+		// Fake timers, not a real 1ms deadline: under the Bun test runner a real short-deadline timer wedges the timer
+		// queue while the never-settling dispatch stays pending (Bun 1.3.14). The fake clock fires it deterministically.
+		await withFakeTimers(async () => {
+			const pending = dispatchScroll(() => Promise.withResolvers<void>().promise, 1);
 			vi.advanceTimersByTime(1);
-
 			await expect(pending).resolves.toBeUndefined();
-		} finally {
-			vi.useRealTimers();
-		}
+		});
 	});
 
 	it("preserves wheel dispatch failures received before the acknowledgement deadline", async () => {
@@ -327,97 +405,27 @@ describe("browser scroll acknowledgement", () => {
 	});
 
 	it("cancels the acknowledgement deadline after a prompt dispatch", async () => {
-		vi.useFakeTimers();
-		try {
+		await withFakeTimers(async () => {
 			const timerCount = vi.getTimerCount();
-
 			await dispatchScroll(() => Promise.resolve());
-
 			expect(vi.getTimerCount()).toBe(timerCount);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-});
-
-describe("browser wait-helper timeout resolution", () => {
-	it("defaults a wait to the action ceiling when no explicit timeout is given", () => {
-		const cell = 30_000;
-		expect(resolveWaitTimeout(cell)).toBe(resolveOpTimeouts(cell).actionOpMs);
-	});
-
-	it("honors a positive explicit timeout but clamps it under the cell budget", () => {
-		const cell = 30_000;
-		const { budgetBound } = resolveOpTimeouts(cell);
-		expect(resolveWaitTimeout(cell, 5_000)).toBe(5_000);
-		expect(resolveWaitTimeout(cell, 120_000)).toBe(budgetBound);
-	});
-
-	it("lets a larger tool budget raise the explicit-wait ceiling", () => {
-		// Raising the tool `timeout` must stay meaningful for explicit waits.
-		expect(resolveWaitTimeout(120_000, 90_000)).toBe(90_000);
-		expect(resolveWaitTimeout(30_000, 90_000)).toBe(resolveOpTimeouts(30_000).budgetBound);
-	});
-
-	it("maps puppeteer's disable sentinels (0 / Infinity) to the largest bounded wait", () => {
-		const cell = 30_000;
-		const { budgetBound } = resolveOpTimeouts(cell);
-		expect(resolveWaitTimeout(cell, 0)).toBe(budgetBound);
-		expect(resolveWaitTimeout(cell, Number.POSITIVE_INFINITY)).toBe(budgetBound);
-		// Crucially, "disable" is still bounded — never the full cell budget.
-		expect(resolveWaitTimeout(cell, 0)).toBeLessThan(cell);
-	});
-
-	it("treats a garbage (negative) timeout as the default, not the longest wait", () => {
-		const cell = 30_000;
-		const { budgetBound, actionOpMs } = resolveOpTimeouts(cell);
-		expect(resolveWaitTimeout(cell, -5_000)).toBe(actionOpMs);
-		expect(resolveWaitTimeout(cell, -5_000)).not.toBe(budgetBound);
-	});
-});
-
-describe("browser wait(predicate) deadline resolution", () => {
-	it("keeps the default deadline strictly under the cell budget so the named error wins", () => {
-		// Default cell (30s): the old 30s predicate default tied the cell timer and lost the
-		// race, surfacing the opaque whole-cell timeout instead of the named wait error.
-		for (const cell of [5_000, 30_000, 120_000]) {
-			expect(resolvePredicateTimeout(cell)).toBeLessThan(cell);
-		}
-		expect(resolvePredicateTimeout(120_000)).toBe(30_000);
-		expect(resolvePredicateTimeout(5_000)).toBe(4_000);
-	});
-
-	it("honors an explicit deadline but clamps it under the cell budget", () => {
-		expect(resolvePredicateTimeout(30_000, 5_000)).toBe(5_000);
-		expect(resolvePredicateTimeout(30_000, 90_000)).toBe(29_000);
-		expect(resolvePredicateTimeout(120_000, 90_000)).toBe(90_000);
-	});
-
-	it("maps disable sentinels to the largest bounded deadline and garbage to the default", () => {
-		expect(resolvePredicateTimeout(30_000, 0)).toBe(29_000);
-		expect(resolvePredicateTimeout(30_000, Number.POSITIVE_INFINITY)).toBe(29_000);
-		expect(resolvePredicateTimeout(30_000, -5)).toBe(29_000);
-		expect(resolvePredicateTimeout(30_000, Number.NaN)).toBe(29_000);
+		});
 	});
 });
 
 describe("browser selector guard", () => {
-	it("rejects Playwright-only selector engines with an actionable message", () => {
-		expect(() => normalizeSelector('button:has-text("Allow all")')).toThrow(/Playwright-only/);
-		expect(() => normalizeSelector("div:visible")).toThrow(/not supported/);
-		expect(() => normalizeSelector(':text("Login")')).toThrow(/Playwright-only/);
-	});
-
-	it("passes puppeteer-native and plain CSS selectors through untouched", () => {
-		expect(normalizeSelector("text/Allow all")).toBe("text/Allow all");
-		expect(normalizeSelector("aria/Sign in")).toBe("aria/Sign in");
-		expect(normalizeSelector("button.cookie-accept")).toBe("button.cookie-accept");
-		// `:has()` is valid modern CSS and must not be mistaken for Playwright `:has-text()`.
-		expect(normalizeSelector("div:has(> img)")).toBe("div:has(> img)");
-	});
-
-	it("still rewrites legacy p- prefixes", () => {
-		expect(normalizeSelector("p-text/Continue")).toBe("text/Continue");
+	it.each([
+		'button:has-text("Allow all")',
+		"div:visible",
+		':text("Login")',
+		"p-foo/bar",
+		// Text a role/ selector would otherwise ignore is refused before any op waits on it.
+		'role/region[name="billing-worker" exact] >> role/combobox[name="REGION" exact]',
+		"role/button[pressed=true]",
+		"role/region>>role/combobox",
+		"role/button.foo",
+	])("rejects %p", selector => {
+		expect(() => normalizeSelector(selector)).toThrow(ToolError);
 	});
 
 	it("rejects non-string selectors (handle/number) instead of crashing on .startsWith", () => {
@@ -429,7 +437,7 @@ describe("browser selector guard", () => {
 				return this;
 			},
 		};
-		expect(() => normalizeSelector(handle as never)).toThrow(/must be a string; got an ElementHandle/);
-		expect(() => normalizeSelector(23 as never)).toThrow(/must be a string; got a number/);
+		expect(() => normalizeSelector(handle as never)).toThrow(ToolError);
+		expect(() => normalizeSelector(23 as never)).toThrow(ToolError);
 	});
 });

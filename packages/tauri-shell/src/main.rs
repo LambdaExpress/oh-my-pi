@@ -1,4 +1,4 @@
-//! omp shell — Tauri desktop host for the headless core engine.
+//! omp shell — Tauri desktop host for the RPC engine and local collab control plane.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 

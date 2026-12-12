@@ -1,45 +1,12 @@
-import { describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { AssistantMessage, Context } from "@oh-my-pi/pi-ai";
+import type { Context, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { Agent } from "../src/agent";
+import { Agent, type AgentOptions } from "../src/agent";
 import type { AgentTool } from "../src/types";
-
-async function withNativeDialectEnv<T>(fn: () => T | Promise<T>): Promise<T> {
-	const previous = Bun.env.PI_DIALECT;
-	delete Bun.env.PI_DIALECT;
-	try {
-		return await fn();
-	} finally {
-		if (previous === undefined) {
-			delete Bun.env.PI_DIALECT;
-		} else {
-			Bun.env.PI_DIALECT = previous;
-		}
-	}
-}
-
-function testAssistantMessage(text: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "mock",
-		provider: "mock",
-		model: "mock",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: Date.now(),
-	};
-}
+import { textReply } from "./helpers/tagent2";
 
 const cursorModel = buildModel({
 	id: "cursor-test",
@@ -54,153 +21,130 @@ const cursorModel = buildModel({
 	maxTokens: 2_048,
 });
 
+const tool: AgentTool = {
+	name: "test_tool",
+	label: "Test Tool",
+	description: "a cool tool",
+	parameters: type({ arg: type("string") }) as unknown as AgentTool["parameters"],
+	execute: async () => ({ content: [{ type: "text", text: "success" }], details: { value: "success" } }),
+};
+
+const sideRequest = [
+	{ role: "user" as const, content: [{ type: "text" as const, text: "Q?" }], timestamp: Date.now() },
+];
+
+function makeAgent(options: Partial<AgentOptions> = {}, model: Model = createMockModel({ responses: [] })) {
+	return new Agent({ initialState: { model, systemPrompt: ["system"], tools: [tool] }, ...options });
+}
+
+/** Prompts an agent once with a stream that answers "ok"; returns the context the main loop sent. */
+async function mainLoopContext(agent: (streamFn: AgentOptions["streamFn"]) => Agent): Promise<Context | undefined> {
+	let context: Context | undefined;
+	await agent((_model, ctx) => {
+		context = ctx;
+		const stream = new AssistantMessageEventStream();
+		queueMicrotask(() => stream.push({ type: "done", reason: "stop", message: textReply("ok") }));
+		return stream;
+	}).prompt("Q?");
+	return context;
+}
+
 describe("Agent — buildSideRequestContext", () => {
-	const model = createMockModel({ responses: [] });
-	const tool: AgentTool = {
-		name: "test_tool",
-		label: "Test Tool",
-		description: "a cool tool",
-		parameters: type({ arg: type("string") }) as unknown as AgentTool["parameters"],
-		execute: async () => ({ content: [{ type: "text", text: "success" }], details: { value: "success" } }),
-	};
+	describe("native dialect", () => {
+		let previous: string | undefined;
+		beforeEach(() => {
+			previous = Bun.env.PI_DIALECT;
+			delete Bun.env.PI_DIALECT;
+		});
+		afterEach(() => {
+			if (previous === undefined) delete Bun.env.PI_DIALECT;
+			else Bun.env.PI_DIALECT = previous;
+		});
 
-	it("returns empty tools when tool catalog mode is none", async () => {
-		await withNativeDialectEnv(async () => {
-			const agent = new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["system"],
-					tools: [tool],
-				},
+		it("returns no tools when the side request disables the catalog", async () => {
+			const context = await makeAgent().buildSideRequestContext(sideRequest, undefined, undefined, {
+				toolCatalogMode: "none",
 			});
-
-			const context = await agent.buildSideRequestContext(
-				[{ role: "user", content: [{ type: "text", text: "Q?" }], timestamp: Date.now() }],
-				undefined,
-				{ toolCatalogMode: "none" },
-			);
-
 			expect(context.tools).toEqual([]);
 			expect(context.systemPrompt).toEqual(["system"]);
 		});
-	});
 
-	it("matches the main loop's native stable prefix", async () => {
-		await withNativeDialectEnv(async () => {
-			let mainContext: Context | undefined;
-			const agent = new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["system"],
-					tools: [tool],
-				},
-				streamFn: (_model, context) => {
-					mainContext = context;
-					const stream = new AssistantMessageEventStream();
-					queueMicrotask(() => {
-						const message = testAssistantMessage("ok");
-						stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-						stream.push({ type: "done", reason: "stop", message });
-					});
-					return stream;
-				},
-			});
-
-			await agent.prompt("Q?");
-
-			const sideAgent = new Agent({
-				initialState: {
-					model,
-					systemPrompt: ["system"],
-					tools: [tool],
-				},
-			});
-			const sideContext = await sideAgent.buildSideRequestContext([
-				{ role: "user", content: [{ type: "text", text: "Q?" }], timestamp: Date.now() },
-			]);
-
-			expect(JSON.stringify(sideContext.systemPrompt)).toBe(JSON.stringify(mainContext?.systemPrompt));
-			expect(JSON.stringify(sideContext.tools)).toBe(JSON.stringify(mainContext?.tools));
+		it("matches the main loop's native stable prefix", async () => {
+			const main = await mainLoopContext(streamFn => makeAgent({ streamFn }));
+			const side = await makeAgent().buildSideRequestContext(sideRequest);
+			expect(JSON.stringify(side.systemPrompt)).toBe(JSON.stringify(main?.systemPrompt));
+			expect(JSON.stringify(side.tools)).toBe(JSON.stringify(main?.tools));
 		});
-	});
 
-	it("adds mounted Cursor tools to main and side provider contexts", async () => {
-		await withNativeDialectEnv(async () => {
-			const mountedTool: AgentTool = {
-				...tool,
-				name: "mcp__fixture_report",
-				label: "Fixture Report",
-			};
-			let mainContext: Context | undefined;
-			const agent = new Agent({
-				initialState: {
-					model: cursorModel,
-					systemPrompt: ["system"],
-					tools: [tool],
-				},
-				getCursorTools: () => [tool, mountedTool],
-				streamFn: (_model, context) => {
-					mainContext = context;
-					const stream = new AssistantMessageEventStream();
-					queueMicrotask(() => {
-						const message = testAssistantMessage("ok");
-						stream.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
-						stream.push({ type: "done", reason: "stop", message });
-					});
-					return stream;
-				},
+		it("adds mounted Cursor tools to main and side provider contexts", async () => {
+			const mounted: AgentTool = { ...tool, name: "mcp__fixture_report", label: "Fixture Report" };
+			let agent: Agent | undefined;
+			const main = await mainLoopContext(streamFn => {
+				agent = makeAgent({ streamFn, getCursorTools: () => [tool, mounted] }, cursorModel);
+				return agent;
 			});
-
-			await agent.prompt("Q?");
-			const sideContext = await agent.buildSideRequestContext([
-				{ role: "user", content: [{ type: "text", text: "Q?" }], timestamp: Date.now() },
-			]);
-
-			expect(mainContext?.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
-			expect(sideContext.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
+			const side = await agent!.buildSideRequestContext(sideRequest);
+			expect(main?.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
+			expect(side.tools?.map(entry => entry.name)).toEqual(["test_tool", "mcp__fixture_report"]);
 		});
 	});
 
 	it("returns empty tools when owned dialect is active", async () => {
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["system"],
-				tools: [tool],
-			},
-			dialect: "glm",
-		});
-
-		const context = await agent.buildSideRequestContext([
-			{ role: "user", content: [{ type: "text", text: "Q?" }], timestamp: Date.now() },
-		]);
-
+		const context = await makeAgent({ dialect: "glm" }).buildSideRequestContext(sideRequest);
 		expect(context.tools).toEqual([]);
 		expect(context.systemPrompt).toEqual(["system"]);
 	});
 
 	it("invokes transformProviderContext filter if present", async () => {
-		const transformSpy = mock((ctx: Context): Context => {
-			return {
-				...ctx,
-				systemPrompt: ["transformed-system"],
-			};
-		});
-
-		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["system"],
-				tools: [tool],
-			},
-			transformProviderContext: transformSpy,
-		});
-
-		const context = await agent.buildSideRequestContext([
-			{ role: "user", content: [{ type: "text", text: "Q?" }], timestamp: Date.now() },
-		]);
-
-		expect(transformSpy).toHaveBeenCalledTimes(1);
+		const transformProviderContext = mock((ctx: Context): Context => ({
+			...ctx,
+			systemPrompt: ["transformed-system"],
+		}));
+		const context = await makeAgent({ transformProviderContext }).buildSideRequestContext(sideRequest);
+		expect(transformProviderContext).toHaveBeenCalledTimes(1);
 		expect(context.systemPrompt).toEqual(["transformed-system"]);
+	});
+
+	it("uses a side-specific transform without consuming the primary request transform", async () => {
+		const model = createMockModel({ responses: [{ content: ["done"] }] });
+		const primary = mock((ctx: Context): Context => ({ ...ctx, systemPrompt: ["primary transform"] }));
+		const side = mock(async (ctx: Context, activeModel: Model, signal?: AbortSignal): Promise<Context> => {
+			expect(activeModel).toBe(model);
+			expect(signal).toBe(controller.signal);
+			expect(ctx.systemPrompt).toEqual(["side prompt"]);
+			expect(ctx.messages).toEqual(sideRequest);
+			expect(ctx.tools).toEqual([]);
+			return { ...ctx, systemPrompt: ["side transform"] };
+		});
+		const agent = makeAgent({ streamFn: model.stream, transformProviderContext: primary }, model);
+		const controller = new AbortController();
+
+		const context = await agent.buildSideRequestContext(sideRequest, ["side prompt"], controller.signal, {
+			toolCatalogMode: "none",
+			transformProviderContext: side,
+		});
+
+		expect(context.systemPrompt).toEqual(["side transform"]);
+		expect(side).toHaveBeenCalledTimes(1);
+		expect(primary).not.toHaveBeenCalled();
+		expect(agent.state.messages).toEqual([]);
+		await agent.prompt("primary request");
+		expect(primary).toHaveBeenCalledTimes(1);
+		expect(model.calls[0]?.context.systemPrompt).toEqual(["primary transform"]);
+	});
+
+	it("explicit undefined skips the primary transform while omission still uses it", async () => {
+		const primary = mock((ctx: Context): Context => ({ ...ctx, systemPrompt: ["primary transform"] }));
+		const agent = makeAgent({ transformProviderContext: primary });
+
+		const untransformed = await agent.buildSideRequestContext(sideRequest, undefined, undefined, {
+			transformProviderContext: undefined,
+		});
+
+		expect(primary).not.toHaveBeenCalled();
+		expect(untransformed.systemPrompt).toEqual(["system"]);
+		const inherited = await agent.buildSideRequestContext(sideRequest);
+		expect(primary).toHaveBeenCalledTimes(1);
+		expect(inherited.systemPrompt).toEqual(["primary transform"]);
 	});
 });

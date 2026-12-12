@@ -6,7 +6,7 @@ import {
 	mcpInjectionItems,
 	normalizeContextInjectionItems,
 	type ContextInjectionDetails,
-} from "@oh-my-pi/pi-tui/chat/context-injection";
+} from "@oh-my-pi/pi-coding-agent/session/transcript/context-injection";
 import type { CustomMessage } from "../../src/session/messages";
 import { buildSessionContext } from "../../src/session/session-context";
 import type { SessionEntry } from "../../src/session/session-entries";
@@ -66,6 +66,37 @@ describe("context injection records", () => {
 		expect(injectionMessages(entries, false)).toHaveLength(0);
 	});
 
+	it.each([false, true])(
+		"retains one injection after compaction replay (collapsed=%s), never in model context",
+		collapseCompactedHistory => {
+			const items: ContextInjectionItem[] = [{ kind: "skill", label: "Skills", count: 3 }];
+			const entries: SessionEntry[] = [
+				userEntry,
+				injectionEntry(items),
+				{
+					type: "compaction",
+					id: "compact",
+					parentId: "c1",
+					timestamp,
+					summary: "completed run",
+					firstKeptEntryId: "m1",
+					tokensBefore: 100,
+				},
+			];
+			const replay = buildSessionContext(entries, undefined, undefined, {
+				transcript: true,
+				collapseCompactedHistory,
+			});
+			const notices = replay.messages.filter(
+				message => message.role === "custom" && message.customType === CONTEXT_INJECTION_MESSAGE_TYPE,
+			);
+
+			expect(notices).toHaveLength(1);
+			expect(notices[0]).toMatchObject({ display: true, details: { items } });
+			expect(injectionMessages(entries, false)).toEqual([]);
+		},
+	);
+
 	it("drops empty records instead of rendering an empty notice", () => {
 		const entries = [userEntry, injectionEntry([])] satisfies SessionEntry[];
 
@@ -123,5 +154,24 @@ describe("context injection records", () => {
 		expect(connected.map(item => item.label)).toEqual(["MCP atlassian"]);
 		expect(disconnected).toHaveLength(0);
 		expect(contextInjectionSignature(disconnected)).not.toBe(contextInjectionSignature(connected));
+	});
+	it("treats reordered MCP and instruction-source sets as the same injection without mutating them", () => {
+		const mcp = mcpInjectionItems(
+			new Map([
+				["second", ["query"]],
+				["first", ["search"]],
+			]),
+		);
+		const items: ContextInjectionItem[] = [
+			{ kind: "context-file", label: "AGENTS.md", detail: "root", preview: "Keep tools read-only." },
+			...mcp,
+			{ kind: "skill", label: "Skills", count: 3 },
+		];
+		const reordered = [items[3]!, items[2]!, items[0]!, items[1]!];
+		const before = structuredClone(items);
+		const reorderedBefore = structuredClone(reordered);
+		expect(contextInjectionSignature(items)).toBe(contextInjectionSignature(reordered));
+		expect(items).toEqual(before);
+		expect(reordered).toEqual(reorderedBefore);
 	});
 });

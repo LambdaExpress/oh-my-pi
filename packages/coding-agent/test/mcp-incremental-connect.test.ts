@@ -1,23 +1,15 @@
 /**
- * Incremental `connectServers` must keep tools for already-owned connections.
- *
- * `/mcp enable` and `/extensions` enable one server by calling
- * `connectServers({ [name]: config })` while others are already live. The
- * startup race used to assign `this.#tools = allTools` from only this call's
- * tasks, dropping every other server's tools even though those connections
- * stayed open.
+ * Incremental `connectServers` (as `/mcp enable` and `/extensions` call it) must keep tools for
+ * already-live connections; the startup race used to keep only this call's servers' tools.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
+import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { mcpUpstreams } from "@oh-my-pi/pi-coding-agent/mcp/host/peers";
+import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import {
-	applyMcpToggleRuntime,
-	type MCPToggleSession,
-} from "@oh-my-pi/pi-coding-agent/modes/components/extensions/mcp-runtime";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { MANY_TOOL_COUNT, manyToolName } from "./fixtures/many-tools-mcp";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "many-tools-mcp.ts");
@@ -49,14 +41,9 @@ function snapshotTools(tools: Array<{ name: string; mcpServerName?: string }>): 
 }
 
 // These subprocess fixtures use a separate real clock for delayed initialization.
-async function waitFor(predicate: () => boolean): Promise<boolean> {
+async function waitFor(predicate: () => boolean): Promise<void> {
 	const deadline = Date.now() + 10_000;
-	while (true) {
-		if (predicate()) return true;
-		const remaining = deadline - Date.now();
-		if (remaining <= 0) return false;
-		await Bun.sleep(Math.min(10, remaining));
-	}
+	while (!predicate() && Date.now() < deadline) await Bun.sleep(10);
 }
 
 async function waitForTools(manager: MCPManager, servers: string[]): Promise<void> {
@@ -64,29 +51,33 @@ async function waitForTools(manager: MCPManager, servers: string[]): Promise<voi
 }
 
 describe("MCP incremental connectServers", () => {
+	const ENV = ["OMP_MCP_STARTUP_TIMEOUT_MS", "OMP_MCP_TIMEOUT_MS"] as const;
+	let originalEnv: Record<string, string | undefined>;
+	let tmp: TempDir;
 	let workDir: string;
 	let manager: MCPManager;
-	let originalStartupTimeout: string | undefined;
-	let originalRequestTimeout: string | undefined;
+	let host: LocalMcpHost;
+	const statuses = () => [SERVER_A, SERVER_B].map(server => manager.getConnectionStatus(server));
 
 	beforeEach(() => {
-		originalStartupTimeout = Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
-		delete Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
-		originalRequestTimeout = Bun.env.OMP_MCP_TIMEOUT_MS;
-		delete Bun.env.OMP_MCP_TIMEOUT_MS;
-		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-incremental-"));
-		manager = new MCPManager(workDir);
+		originalEnv = Object.fromEntries(ENV.map(key => [key, Bun.env[key]]));
+		for (const key of ENV) delete Bun.env[key];
+		tmp = TempDir.createSync("omp-mcp-incremental-");
+		workDir = tmp.path();
+		host = new LocalMcpHost({ store: McpStore.memory(), upstreams: mcpUpstreams });
+		manager = new MCPManager(workDir, undefined, undefined, host);
 	});
 
 	afterEach(async () => {
 		try {
 			await manager.disconnectAll();
-			removeSyncWithRetries(workDir);
+			await host.dispose();
+			await tmp.remove();
 		} finally {
-			if (originalStartupTimeout === undefined) delete Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
-			else Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS = originalStartupTimeout;
-			if (originalRequestTimeout === undefined) delete Bun.env.OMP_MCP_TIMEOUT_MS;
-			else Bun.env.OMP_MCP_TIMEOUT_MS = originalRequestTimeout;
+			for (const key of ENV) {
+				if (originalEnv[key] === undefined) delete Bun.env[key];
+				else Bun.env[key] = originalEnv[key];
+			}
 		}
 	});
 
@@ -98,8 +89,7 @@ describe("MCP incremental connectServers", () => {
 
 		await manager.connectServers({ [SERVER_B]: fixtureConfig(400) }, {});
 		await waitForTools(manager, [SERVER_A, SERVER_B]);
-		expect(manager.getConnectionStatus(SERVER_A)).toBe("connected");
-		expect(manager.getConnectionStatus(SERVER_B)).toBe("connected");
+		expect(statuses()).toEqual(["connected", "connected"]);
 		expect(snapshotTools(manager.getTools())).toEqual(expectedToolSnapshot([SERVER_A, SERVER_B]));
 	}, 20_000);
 
@@ -111,64 +101,18 @@ describe("MCP incremental connectServers", () => {
 		expect(result.connectedServers).toEqual([SERVER_B]);
 	}, 20_000);
 
-	it("applyMcpToggleRuntime enable of B refreshes the A+B union", async () => {
-		await manager.connectServers({ [SERVER_A]: fixtureConfig() }, {}, undefined, 0);
-		await waitForTools(manager, [SERVER_A]);
-		const expectedA = expectedToolSnapshot([SERVER_A]);
-		const expectedAB = expectedToolSnapshot([SERVER_A, SERVER_B]);
-		expect(snapshotTools(manager.getTools())).toEqual(expectedA);
-
-		const refreshed: ToolSnapshot[] = [];
-		const session: MCPToggleSession = {
-			refreshMCPTools: next => {
-				refreshed.push(snapshotTools(next));
-			},
-		};
-		manager.setOnToolsChanged(async tools => session.refreshMCPTools(tools));
-		await applyMcpToggleRuntime({
-			name: SERVER_B,
-			enabled: true,
-			cwd: workDir,
-			manager,
-			session,
-			loadConfigs: async () => ({
-				configs: { [SERVER_B]: fixtureConfig(400) },
-				sources: {},
-				exaApiKeys: [],
-			}),
-		});
-
-		// The toggle's direct refresh must not lose A while delayed B is still starting.
-		expect(refreshed).toEqual([expectedA]);
-		await waitFor(() => manager.getTools().some(tool => tool.mcpServerName === SERVER_B));
-
-		expect(manager.getConnectionStatus(SERVER_A)).toBe("connected");
-		expect(manager.getConnectionStatus(SERVER_B)).toBe("connected");
-		expect(snapshotTools(manager.getTools())).toEqual(expectedAB);
-		expect(refreshed.slice(1).map(snapshot => snapshot.filter(tool => tool.mcpServerName === SERVER_A))).toEqual(
-			refreshed.slice(1).map(() => expectedA.filter(tool => tool.mcpServerName === SERVER_A)),
-		);
-		expect(refreshed.at(-1)).toEqual(expectedAB);
-	}, 20_000);
-
 	it("notifies connection-status listeners on connect and transport loss", async () => {
-		const events: Array<{ type: string; name?: string }> = [];
+		const events: string[] = [];
 		const stop = manager.addConnectionStatusListener(event => {
-			events.push({
-				type: event.type,
-				name: event.type === "connecting" ? event.serverNames[0] : event.serverName,
-			});
+			events.push(`${event.type}:${event.type === "connecting" ? event.serverNames[0] : event.serverName}`);
 		});
 		await manager.connectServers({ [SERVER_A]: fixtureConfig() }, {});
-		await waitFor(() => events.some(event => event.type === "connected" && event.name === SERVER_A));
-		expect(events.some(event => event.type === "connecting" && event.name === SERVER_A)).toBe(true);
-		expect(events.some(event => event.type === "connected" && event.name === SERVER_A)).toBe(true);
+		await waitFor(() => events.includes(`connected:${SERVER_A}`));
+		expect(events).toEqual(expect.arrayContaining([`connecting:${SERVER_A}`, `connected:${SERVER_A}`]));
 
-		const connection = manager.getConnection(SERVER_A);
-		expect(connection).toBeDefined();
-		connection?.transport.onClose?.();
-		await waitFor(() => events.some(event => event.type === "reconnecting" && event.name === SERVER_A));
-		expect(events.some(event => event.type === "reconnecting" && event.name === SERVER_A)).toBe(true);
+		manager.getConnection(SERVER_A)!.transport.onClose?.();
+		await waitFor(() => events.includes(`reconnecting:${SERVER_A}`));
+		expect(events).toContain(`reconnecting:${SERVER_A}`);
 		stop();
 	}, 20_000);
 });

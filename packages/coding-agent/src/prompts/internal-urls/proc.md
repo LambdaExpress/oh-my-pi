@@ -1,3 +1,2 @@
-`proc://`: jobs/services; `proc://<id>` status/output; write sends stdin (empty = Enter); `proc://<id>/kill` cancels/stops, omit `content`; `proc://<id>/mode`: `persist`|`session`|`detached`.
-
-Mode changes preserve the running process and its input/output. `detached` survives session exit; explicit project-broker shutdown ends services using its live pipes or PTY.
+proc://: jobs, agents, and services; proc://<id> status/output; proc://<id>/kill with empty `content` cancels/stops jobs, agents, and services; proc://<id>/streams: a bash job's pipes and redirected files so far (live under `| tail`/`| grep`/`> log`; never rerun to see it); parked agents/missing job ≠ lost: check agent://<id>, history://<id>.
+For named services only: write proc://<id> sends stdin; write proc://<id>/mode sets `persist`|`session`|`detached`. Mode changes preserve the running process, its input/output transport and readiness generation. `detached` survives session exit; explicit daemon shutdown still stops live pipe/PTY services.

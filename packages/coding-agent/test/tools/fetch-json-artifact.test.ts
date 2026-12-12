@@ -3,9 +3,9 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "../../src/config/settings";
-import type { ToolSession } from "../../src/sdk";
+import type { ToolSession } from "../../src/tools";
 import { ReadTool } from "../../src/tools/read";
-import * as scrapers from "../../src/web/scrapers/types";
+import * as webRead from "../../src/web/read";
 
 function createSession(cwd: string): ToolSession {
 	let nextArtifact = 0;
@@ -16,9 +16,9 @@ function createSession(cwd: string): ToolSession {
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({ "fetch.enabled": true }),
 		getArtifactsDir: () => cwd,
-		allocateOutputArtifact: async tool => {
+		allocateOutputArtifact: async () => {
 			const id = String(nextArtifact++);
-			return { id, path: path.join(cwd, `${id}.${tool}.log`) };
+			return { id, path: path.join(cwd, `${id}.read.log`) };
 		},
 	};
 }
@@ -83,7 +83,7 @@ describe("read JSON URL artifacts", () => {
 			const result = await new ReadTool(createSession(dir)).execute("raw-json", { path: `${server.url.href}:raw` });
 			const artifactId = result.details?.meta?.truncation?.artifactId;
 			const artifact = await Bun.file(path.join(dir, `${artifactId}.read.log`)).text();
-			expect(bodyOf(artifact)).toBe(body);
+			expect(artifact).toBe(body);
 		} finally {
 			await server.stop(true);
 			await fs.rm(dir, { force: true, recursive: true });
@@ -92,12 +92,12 @@ describe("read JSON URL artifacts", () => {
 
 	it("labels an underlying body cap in both the preview and its persisted artifact", async () => {
 		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "read-json-url-"));
-		vi.spyOn(scrapers, "loadPage").mockResolvedValue({
-			ok: true,
+		const partialBody = `{"tree":[\n${'{"path":"partial"},\n'.repeat(500)}`;
+		vi.spyOn(webRead.sharedHttpSession, "request").mockResolvedValue({
 			status: 200,
-			finalUrl: "https://example.com/oversized.json",
-			contentType: "application/json",
-			content: `{"tree":[\n${'{"path":"partial"},\n'.repeat(500)}`,
+			url: "https://example.com/oversized.json",
+			headers: [{ name: "content-type", value: "application/json" }],
+			body: Buffer.from(partialBody),
 			truncated: true,
 		});
 		try {
@@ -106,10 +106,13 @@ describe("read JSON URL artifacts", () => {
 			});
 			const artifactId = result.details?.meta?.truncation?.artifactId;
 			const artifact = await Bun.file(path.join(dir, `${artifactId}.read.log`)).text();
+			const truncation = result.details?.meta?.truncation;
+			if (!truncation) throw new Error("Missing capped URL truncation metadata");
+			expect(truncation.totalBytes).toBe(Buffer.byteLength(artifact));
+			expect(truncation.outputLines).toBeLessThan(truncation.totalLines);
+			expect(bodyOf(artifact)).toBe(partialBody);
 			for (const output of [textOf(result), artifact]) {
-				expect(output).toContain("content is incomplete");
-				expect(output).toContain("50");
-				expect(output).toContain("mid-stream");
+				expect(output).toMatch(/incomplete|truncated/i);
 			}
 		} finally {
 			await fs.rm(dir, { force: true, recursive: true });

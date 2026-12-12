@@ -1,14 +1,12 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { Browser, Page } from "puppeteer-core";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { DownloadManager, type BrowserDownload } from "@oh-my-pi/pi-coding-agent/tools/browser/downloads";
-import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { getTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { browserInvoker, browserValue, cleanUpBrowser, managedChromiumSession } from "../helpers/ucodingagen7";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -28,7 +26,10 @@ function downloadFixture(options: { unsupported?: boolean } = {}) {
 	const browser = {
 		wsEndpoint: () => "ws://127.0.0.1/devtools/browser/download-connection-fixture",
 	} as unknown as Browser;
+	const pageEvents = new EventEmitter();
 	const page = {
+		on: pageEvents.on.bind(pageEvents),
+		off: pageEvents.off.bind(pageEvents),
 		createCDPSession: async () => ({
 			connection: () => connection,
 			send: async () => {
@@ -42,7 +43,11 @@ function downloadFixture(options: { unsupported?: boolean } = {}) {
 		frames: () => [{ _id: "fixture-frame" }],
 	} as unknown as Page;
 	return {
-		manager: new DownloadManager(browser, page, crypto.randomUUID(), { perTab: false }),
+		manager: new DownloadManager(browser, page, crypto.randomUUID(), {
+			perTab: false,
+			relay: false,
+			notice: () => false,
+		}),
 		commands,
 		emit: (type: string, event: unknown) => listeners.get(type)?.(event),
 		get pageSessionDetached() {
@@ -52,8 +57,7 @@ function downloadFixture(options: { unsupported?: boolean } = {}) {
 }
 
 afterAll(async () => {
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
+	await cleanUpBrowser();
 });
 
 describe("native browser download inventory", () => {
@@ -100,8 +104,12 @@ describe("native browser download inventory", () => {
 				{
 					path: saved,
 					url: "blob:https://example.com/native",
+					finalUrl: "blob:https://example.com/native",
 					suggestedFilename: "native.toml",
+					filename: "native.toml",
+					mimeType: "",
 					bytes: 15,
+					state: "complete",
 				},
 			]);
 			expect((await fixture.manager.wait()).path).toBe(saved);
@@ -112,7 +120,7 @@ describe("native browser download inventory", () => {
 		}
 	});
 
-	test("reports an unsupported relay debugger instead of a successful empty inventory", async () => {
+	test("reports unsupported native CDP tracking instead of a successful empty inventory", async () => {
 		const fixture = downloadFixture({ unsupported: true });
 		try {
 			await fixture.manager.start();
@@ -143,22 +151,7 @@ describe("native browser download inventory", () => {
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("managed native Blob downloads", () => {
 	test("inventories a completed download without a preceding waitForDownload or custom directory", async () => {
-		const session: ToolSession = {
-			cwd: process.cwd(),
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated({
-				"browser.enabled": true,
-				"browser.headless": true,
-				"browser.cmux": false,
-				"browser.tern": false,
-				"tools.maxTimeout": 0,
-			}),
-		};
-		const prelude = createBrowserPrelude(session);
-		const invoke = (parameters: unknown) =>
-			prelude.invoke(parameters, { session, toolCallId: "browser-native-blob" });
+		const invoke = browserInvoker(managedChromiumSession(), "browser-native-blob");
 		const name = `blob-inventory-${crypto.randomUUID()}`;
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -213,11 +206,10 @@ try {
 }`,
 			});
 			const result = await invoke({ action: "call", name, chain: [{ method: "downloads", args: [] }] });
-			const details = result.details;
-			if (!details || typeof details !== "object" || !("value" in details) || !Array.isArray(details.value)) {
+			const downloads = browserValue<BrowserDownload[]>(result);
+			if (!Array.isArray(downloads)) {
 				throw new Error("Download inventory did not return an array");
 			}
-			const downloads = details.value as BrowserDownload[];
 			expect(downloads).toHaveLength(1);
 			const download = downloads[0]!;
 			saved = download.path;

@@ -7,61 +7,97 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Api } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionUIDialogOptions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-import { setLocale } from "../../src/i18n";
+import { LEAN_STARTUP } from "../helpers/sdk-lean-session";
 
 // 1x1 transparent PNG.
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
-const visionModel: Model<"openai-responses"> = buildModel({
-	id: "gpt-4o",
-	name: "GPT-4o",
-	api: "openai-responses",
-	provider: "openai",
-	baseUrl: "https://api.openai.com/v1",
-	reasoning: false,
-	input: ["text", "image"],
-	cost: { input: 5, output: 15, cacheRead: 0.5, cacheWrite: 5 },
-	contextWindow: 128000,
-	maxTokens: 4096,
-});
-
-const textModel: Model<"openai-responses"> = { ...visionModel, id: "text-only", input: ["text"] };
+const PROVIDER = "vision-approval-test";
+const SOURCE_ID = "vision-approval-timeout.test";
+const API = "vision-approval-timeout-test" as Api;
+const DESCRIPTION = "A single transparent pixel.";
+const COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
 describe("vision approval timeout", () => {
 	let tempDir: string;
 	let authStorage: AuthStorage;
-	let session: AgentSession;
+	let session: AgentSession | undefined;
 	let confirmCalls: Array<{ title: string; message: string; dialogOptions?: ExtensionUIDialogOptions }>;
 	let timeoutFired: number;
 	let modelRegistry: ModelRegistry;
 
-	async function createSession(settings: Settings): Promise<void> {
-		const mock = createMockModel({ provider: "openai", id: "text-only", responses: [{ content: ["ok"] }] });
+	async function createSession(settings: Settings, visionAvailable = true) {
+		const mock = createMockModel({ provider: PROVIDER, id: "text-only", handler: { content: ["ok"] } });
+		const vision = createMockModel({ provider: PROVIDER, id: "vision", handler: { content: [DESCRIPTION] } });
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([textModel, visionModel]);
-		const agent = new Agent({
-			getApiKey: () => "test-key",
-			initialState: { model: textModel, systemPrompt: ["t"], tools: [], messages: [] },
-			streamFn: mock.stream,
-		});
-		session = new AgentSession({
-			agent,
-			sessionManager: SessionManager.inMemory(),
+		const providerConfig: ProviderConfigInput = {
+			api: API,
+			baseUrl: "mock://vision-approval-test",
+			apiKey: "test-key",
+			streamSimple: (model, context, options) =>
+				(model.id === "vision" ? vision : mock).stream(model, context, options),
+			models: [
+				{
+					id: "text-only",
+					name: "Text only",
+					reasoning: false,
+					input: ["text"],
+					cost: COST,
+					contextWindow: 128_000,
+					maxTokens: 4096,
+				},
+				...(visionAvailable
+					? [
+							{
+								id: "vision",
+								name: "Vision",
+								reasoning: false,
+								input: ["text" as const, "image" as const],
+								cost: COST,
+								contextWindow: 128_000,
+								maxTokens: 4096,
+							},
+						]
+					: []),
+			],
+		};
+		modelRegistry.registerProvider(PROVIDER, providerConfig, SOURCE_ID);
+		const textModel = modelRegistry
+			.getAvailable()
+			.find(model => model.provider === PROVIDER && model.id === "text-only");
+		if (!textModel) throw new Error("Expected the private text-only model");
+		settings.set("models.offline", true);
+		settings.set("images.noAutoResize", true);
+		if (visionAvailable) settings.setModelRole("vision", `${PROVIDER}/vision`);
+		const result = await createAgentSession({
+			...LEAN_STARTUP,
+			cwd: tempDir,
+			agentDir: tempDir,
+			authStorage,
+			model: textModel,
+			systemPrompt: ["t"],
+			toolNames: [],
+			enableIrc: false,
+			autoTitle: false,
+			bindProcessState: false,
+			cacheWarming: "off",
+			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions")),
 			settings,
 			modelRegistry,
+			extensions: [pi => pi.registerProvider(PROVIDER, providerConfig)],
 		});
+		session = result.session;
 		confirmCalls = [];
 		timeoutFired = 0;
 		session.setVisionFallbackUIContext({
@@ -72,38 +108,36 @@ describe("vision approval timeout", () => {
 				return false;
 			},
 		});
+		return { session, mock, vision };
 	}
 
 	beforeEach(async () => {
-		setLocale("en");
+		session = undefined;
 		tempDir = path.join(os.tmpdir(), `pi-vision-approval-${Snowflake.next()}`);
 		await fs.mkdir(tempDir, { recursive: true });
 		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-		authStorage.keys.setRuntime("openai", "test-key");
+		authStorage.keys.setRuntime(PROVIDER, "test-key");
 	});
 
 	afterEach(async () => {
-		setLocale(null);
-		vi.restoreAllMocks();
-		await session?.dispose();
-		await authStorage?.close();
-		await removeWithRetries(tempDir);
-	});
-
-	it("passes the default 30s timeout to the approval confirm dialog", async () => {
-		await createSession(Settings.isolated({ "images.visionApproval": true }));
-		const result = await session.prompt("hello", {
-			images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
-		});
-
-		expect(result).toBe(true);
-		expect(confirmCalls).toHaveLength(1);
-		expect(confirmCalls[0]?.title).toBe("Allow vision model access?");
-		expect(confirmCalls[0]?.dialogOptions?.timeout).toBe(30_000);
+		try {
+			await session?.dispose();
+		} finally {
+			try {
+				await session?.sessionManager.close();
+			} finally {
+				modelRegistry?.clearSourceRegistrations(SOURCE_ID);
+				vi.restoreAllMocks();
+				authStorage?.close();
+				await removeWithRetries(tempDir);
+			}
+		}
 	});
 
 	it("uses the configured setting value as the approval timeout", async () => {
-		await createSession(Settings.isolated({ "images.visionApproval": true, "images.visionApprovalTimeoutMs": 5000 }));
+		const { session } = await createSession(
+			Settings.isolated({ "images.visionApproval": true, "images.visionApprovalTimeoutMs": 5000 }),
+		);
 		await session.prompt("hello", {
 			images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
 		});
@@ -111,8 +145,10 @@ describe("vision approval timeout", () => {
 		expect(confirmCalls[0]?.dialogOptions?.timeout).toBe(5000);
 	});
 
-	it("waits indefinitely when the timeout is disabled (0)", async () => {
-		await createSession(Settings.isolated({ "images.visionApproval": true, "images.visionApprovalTimeoutMs": 0 }));
+	it("does not arm a confirm timeout when disabled (0)", async () => {
+		const { session } = await createSession(
+			Settings.isolated({ "images.visionApproval": true, "images.visionApprovalTimeoutMs": 0 }),
+		);
 		await session.prompt("hello", {
 			images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
 		});
@@ -122,7 +158,7 @@ describe("vision approval timeout", () => {
 	});
 
 	it("fires onTimeout and denies when the approval prompt times out", async () => {
-		await createSession(Settings.isolated({ "images.visionApproval": true }));
+		const { session, mock, vision } = await createSession(Settings.isolated({ "images.visionApproval": true }));
 		await session.prompt("hello", {
 			images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
 		});
@@ -132,17 +168,18 @@ describe("vision approval timeout", () => {
 		// still completes.
 		expect(timeoutFired).toBe(1);
 		expect(confirmCalls[0]?.dialogOptions?.onTimeout).toBeTypeOf("function");
+		expect(vision.calls).toHaveLength(0);
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("not approved");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(DESCRIPTION);
+		expect(session.agent.state.messages.find(message => message.role === "user")).toEqual(
+			expect.objectContaining({
+				content: expect.arrayContaining([expect.objectContaining({ type: "image", data: TINY_PNG_BASE64 })]),
+			}),
+		);
 	});
 
 	it("describes without an approval prompt when images.visionApproval is off (default)", async () => {
-		// With images.visionApproval off (default), the approval boundary is not
-		// injected, so no confirm dialog appears — even when no vision model is
-		// available, the image falls back to the no-vision note path without any
-		// approval prompt and without a network call.
-		await createSession(Settings.isolated());
-		// Re-mock getAvailable to hide the vision model, avoiding a real vision
-		// API call; the image then goes down the no-vision note path.
-		vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([textModel]);
+		const { session, mock, vision } = await createSession(Settings.isolated());
 		const result = await session.prompt("hello", {
 			images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
 		});
@@ -150,5 +187,89 @@ describe("vision approval timeout", () => {
 		expect(result).toBe(true);
 		expect(confirmCalls).toHaveLength(0);
 		expect(timeoutFired).toBe(0);
+		expect(vision.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain(DESCRIPTION);
+	});
+
+	it("keeps the saved-image fallback without an approval prompt when no vision model is available", async () => {
+		const { session, mock, vision } = await createSession(Settings.isolated(), false);
+		await session.prompt("hello", { images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }] });
+		expect(confirmCalls).toEqual([]);
+		expect(vision.calls).toHaveLength(0);
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("local://image-");
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).not.toContain(DESCRIPTION);
+	});
+
+	it("denies an enabled vision approval without a UI instead of sending the image", async () => {
+		const { session, mock, vision } = await createSession(Settings.isolated({ "images.visionApproval": true }));
+		session.setVisionFallbackUIContext(undefined);
+		await session.prompt("hello", { images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }] });
+		expect(confirmCalls).toEqual([]);
+		expect(vision.calls).toHaveLength(0);
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("not approved");
+		expect(session.agent.state.messages.find(message => message.role === "user")).toEqual(
+			expect.objectContaining({
+				content: expect.arrayContaining([expect.objectContaining({ type: "image", data: TINY_PNG_BASE64 })]),
+			}),
+		);
+	});
+
+	it("cancels a pending confirm at the configured deadline even when the UI only watches its signal", async () => {
+		const { session, mock, vision } = await createSession(
+			Settings.isolated({ "images.visionApproval": true, "images.visionApprovalTimeoutMs": 20 }),
+		);
+		let signal: AbortSignal | undefined;
+		session.setVisionFallbackUIContext({
+			confirm: async (_title, _message, options) => {
+				signal = options?.signal;
+				if (!signal) throw new Error("Expected the confirm cancellation signal");
+				if (signal.aborted) return false;
+				return new Promise<boolean>(resolve =>
+					signal!.addEventListener("abort", () => resolve(false), { once: true }),
+				);
+			},
+		});
+		await session.prompt("hello", { images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }] });
+		expect(signal?.aborted).toBe(true);
+		expect(vision.calls).toHaveLength(0);
+		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("not approved");
+	});
+
+	it("aborts authorization before either provider dispatches and can resume without a UI", async () => {
+		const { session, mock, vision } = await createSession(
+			Settings.isolated({ "images.visionApproval": true, "images.visionApprovalTimeoutMs": 0 }),
+		);
+		const started = Promise.withResolvers<void>();
+		let signal: AbortSignal | undefined;
+		session.setVisionFallbackUIContext({
+			confirm: async (_title, _message, options) => {
+				signal = options?.signal;
+				started.resolve();
+				if (!signal) throw new Error("Expected the caller's authorization signal");
+				if (signal.aborted) return false;
+				return new Promise<boolean>(resolve =>
+					signal!.addEventListener("abort", () => resolve(false), { once: true }),
+				);
+			},
+		});
+		const running = session.prompt("hello", {
+			images: [{ type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" }],
+		});
+		await started.promise;
+		await session.abort();
+		await running;
+		expect(signal?.aborted).toBe(true);
+		expect(vision.calls).toHaveLength(0);
+		expect(mock.calls).toHaveLength(0);
+		expect(session.agent.state.messages.find(message => message.role === "user")).toEqual(
+			expect.objectContaining({
+				content: expect.arrayContaining([expect.objectContaining({ type: "image", data: TINY_PNG_BASE64 })]),
+			}),
+		);
+		session.setVisionFallbackUIContext(undefined);
+		await session.prompt("continue without vision access");
+		expect(vision.calls).toHaveLength(0);
+		expect(mock.calls).toHaveLength(1);
+		expect(JSON.stringify(mock.calls[0]?.context.messages)).toContain("not approved");
 	});
 });

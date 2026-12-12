@@ -6,23 +6,25 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import { createTools, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
-import * as scrapers from "@oh-my-pi/pi-coding-agent/web/scrapers/types";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { mockFetch } from "../helpers/fetch-mock";
+import { InternalUrlRouter } from "../../src/internal-urls/router";
 
-function createSession(testDir: string): ToolSession {
+function createSession(testDir: string, request: Parameters<typeof mockFetch>[0]): ToolSession {
 	const sessionFile = path.join(testDir, "session.jsonl");
 	const artifactsDir = sessionFile.slice(0, -6);
 	let nextArtifactId = 0;
 	return {
 		cwd: testDir,
 		hasUI: false,
+		fetch: mockFetch(request),
 		getSessionFile: () => sessionFile,
 		getArtifactsDir: () => artifactsDir,
 		getSessionSpawns: () => "*",
-		allocateOutputArtifact: async toolType => {
+		allocateOutputArtifact: async () => {
 			const id = String(nextArtifactId++);
-			return { id, path: path.join(artifactsDir, `${id}.${toolType}.log`) };
+			return { id, path: path.join(artifactsDir, `${id}.log`) };
 		},
 		settings: Settings.isolated({
 			"fetch.enabled": true,
@@ -30,26 +32,21 @@ function createSession(testDir: string): ToolSession {
 			"grep.contextAfter": 0,
 			"astGrep.enabled": true,
 			"astEdit.enabled": true,
-			"tools.xdev": false,
+			"tools.commands": false,
 		}),
 	};
 }
 
 function resultText(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(entry => entry.type === "text")
-		.map(entry => entry.text ?? "")
-		.join("\n");
+	return result.content.flatMap(entry => (entry.type === "text" ? [entry.text ?? ""] : [])).join("\n");
 }
 
-function stubLoadPage(body: string, contentType: string) {
-	return vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
-		ok: true,
-		status: 200,
-		finalUrl: requestedUrl,
-		contentType,
-		content: body,
-	}));
+function stubTextResponse(url: string, body: string | (() => string)) {
+	return vi.fn<Parameters<typeof mockFetch>[0]>(input =>
+		input === url
+			? new Response(typeof body === "function" ? body() : body, { headers: { "content-type": "text/plain" } })
+			: new Response(null, { status: 404 }),
+	);
 }
 
 describe("search tools with external URL paths", () => {
@@ -60,80 +57,71 @@ describe("search tools with external URL paths", () => {
 	});
 
 	afterEach(async () => {
-		vi.restoreAllMocks();
 		await removeWithRetries(testDir);
 	});
 
-	it("search fetches a URL and greps the rendered text", async () => {
-		stubLoadPage("alpha\nremote needle\nomega\n", "text/plain");
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "grep");
-		expect(tool).toBeDefined();
+	/** The `name` tool of a session whose fetches only answer `url` with `body`. */
+	async function toolWith(name: string, url: string, body: string | (() => string)) {
+		const request = stubTextResponse(url, body);
+		const tool = (await createTools(createSession(testDir, request))).find(entry => entry.name === name);
+		if (!tool) throw new Error(`${name} is not available`);
+		return { tool, request };
+	}
 
-		const result = await tool!.execute("search-url", {
-			pattern: "remote needle",
-			path: "https://example.com/notes.txt",
-		});
-
-		const text = resultText(result);
+	it.each([
+		["fetches a URL and greps the rendered text", "https://example.com/notes.txt", "https://example.com/notes.txt"],
+		[
+			"materializes a scheme-less www. scope like its canonical spelling",
+			"www.example.com/notes.txt",
+			"https://www.example.com/notes.txt",
+		],
+		[
+			"repairs a collapsed https:/ scheme before materializing",
+			"https:/example.com/notes.txt",
+			"https://example.com/notes.txt",
+		],
+	])("search %s", async (_name, input, canonical) => {
+		const { tool, request } = await toolWith("grep", canonical, "alpha\nremote needle\nomega\n");
+		const text = resultText(await tool.execute("search-url", { pattern: "remote needle", path: input }));
 		expect(text).toContain("remote needle");
 		expect(text).not.toContain("Cannot search external URL");
+		expect(request).toHaveBeenCalledWith(canonical, expect.anything());
 	});
 
 	it("refetches the same URL before each search", async () => {
 		let body = "first needle\n";
-		const loadPage = vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
-			ok: true,
-			status: 200,
-			finalUrl: requestedUrl,
-			contentType: "text/plain",
-			content: body,
-		}));
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "grep");
-		expect(tool).toBeDefined();
-
-		const first = await tool!.execute("search-url-first", {
-			pattern: "first|second",
-			path: "https://example.com/live.txt",
-		});
+		const { tool, request } = await toolWith("grep", "https://example.com/live.txt", () => body);
+		const args = { pattern: "first|second", path: "https://example.com/live.txt" };
+		const first = await tool.execute("search-url-first", args);
 		body = "second needle\n";
-		const second = await tool!.execute("search-url-second", {
-			pattern: "first|second",
-			path: "https://example.com/live.txt",
-		});
+		const second = await tool.execute("search-url-second", args);
 
 		expect(resultText(first)).toContain("first needle");
 		expect(resultText(second)).toContain("second needle");
 		expect(resultText(second)).not.toContain("first needle");
-		expect(loadPage).toHaveBeenCalledTimes(2);
+		expect(request).toHaveBeenCalledTimes(2);
 	});
 
 	it("search applies URL line-range selectors after materialization", async () => {
-		stubLoadPage("outside before\nremote needle\noutside after\n", "text/plain");
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "grep");
-		expect(tool).toBeDefined();
-
-		const result = await tool!.execute("search-url-range", {
-			pattern: "outside|remote needle",
-			path: "https://example.com/notes.txt:2-2",
-		});
-
-		const text = resultText(result);
+		const { tool } = await toolWith(
+			"grep",
+			"https://example.com/notes.txt",
+			"outside before\nremote needle\noutside after\n",
+		);
+		const text = resultText(
+			await tool.execute("search-url-range", {
+				pattern: "outside|remote needle",
+				path: "https://example.com/notes.txt:2-2",
+			}),
+		);
 		expect(text).toContain("remote needle");
-		expect(text).not.toContain("outside before");
-		expect(text).not.toContain("outside after");
+		expect(text).not.toContain("outside");
 	});
 
 	it("ast_edit rejects external URLs instead of staging read-cache files", async () => {
-		stubLoadPage("legacyWrap(x, value)\n", "text/plain");
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "ast_edit");
-		expect(tool).toBeDefined();
-
+		const { tool } = await toolWith("ast_edit", "https://example.com/snippet.ts", "legacyWrap(x, value)\n");
 		await expect(
-			tool!.execute("ast-edit-url", {
+			tool.execute("ast-edit-url", {
 				ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
 				paths: ["https://example.com/snippet.ts"],
 			}),
@@ -141,96 +129,35 @@ describe("search tools with external URL paths", () => {
 	});
 
 	it("ast_grep materializes URL content with the source extension", async () => {
-		stubLoadPage("export function remoteNeedle() {\n\treturn 1;\n}\n", "text/plain");
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "ast_grep");
-		expect(tool).toBeDefined();
-
-		const result = await tool!.execute("ast-grep-url", {
-			pat: "remoteNeedle",
-			path: "https://example.com/snippet.ts",
-		});
-
-		const text = resultText(result);
+		const { tool } = await toolWith(
+			"ast_grep",
+			"https://example.com/snippet.ts",
+			"export function remoteNeedle() {\n\treturn 1;\n}\n",
+		);
+		const text = resultText(
+			await tool.execute("ast-grep-url", { pat: "remoteNeedle", path: "https://example.com/snippet.ts" }),
+		);
 		expect(text).toContain("remoteNeedle");
 		expect(text).not.toContain("Parse issues");
 	});
 
-	it("search materializes a scheme-less www. scope like its canonical spelling", async () => {
-		const loadPage = stubLoadPage("alpha\nremote needle\nomega\n", "text/plain");
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "grep");
-		expect(tool).toBeDefined();
-
-		const result = await tool!.execute("search-url-www", {
-			pattern: "remote needle",
-			path: "www.example.com/notes.txt",
-		});
-
-		expect(resultText(result)).toContain("remote needle");
-		expect(loadPage).toHaveBeenCalledWith("https://www.example.com/notes.txt", expect.anything());
-	});
-
-	it("search repairs a collapsed https:/ scheme before materializing", async () => {
-		const loadPage = stubLoadPage("alpha\nremote needle\nomega\n", "text/plain");
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "grep");
-		expect(tool).toBeDefined();
-
-		const result = await tool!.execute("search-url-collapsed", {
-			pattern: "remote needle",
-			path: "https:/example.com/notes.txt",
-		});
-
-		expect(resultText(result)).toContain("remote needle");
-		expect(loadPage).toHaveBeenCalledWith("https://example.com/notes.txt", expect.anything());
-	});
-
-	it("search prefers an existing local directory named like a www. host", async () => {
-		const loadPage = stubLoadPage("remote body\n", "text/plain");
-		await fs.mkdir(path.join(testDir, "www.example.com"), { recursive: true });
-		await fs.writeFile(path.join(testDir, "www.example.com", "notes.txt"), "local needle\n");
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "grep");
-		expect(tool).toBeDefined();
-
-		const result = await tool!.execute("search-local-dir", {
-			pattern: "local needle",
-			path: "www.example.com",
-		});
-
-		expect(resultText(result)).toContain("local needle");
-		expect(loadPage).not.toHaveBeenCalled();
-	});
-
-	it("search leaves plain relative paths untouched by URL materialization", async () => {
-		const loadPage = stubLoadPage("remote body\n", "text/plain");
-		await fs.mkdir(path.join(testDir, "src"), { recursive: true });
-		await fs.writeFile(path.join(testDir, "src", "notes.txt"), "local needle\n");
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "grep");
-		expect(tool).toBeDefined();
-
-		const result = await tool!.execute("search-local-rel", {
-			pattern: "local needle",
-			path: "src/notes.txt",
-		});
-
-		expect(resultText(result)).toContain("local needle");
-		expect(loadPage).not.toHaveBeenCalled();
+	it.each([
+		["an existing local directory named like a www. host", "www.example.com", "notes.txt"],
+		["plain relative paths", "src", "notes.txt"],
+	])("search prefers %s over URL materialization", async (_name, dir, file) => {
+		const { tool, request } = await toolWith("grep", `https://${dir}/`, "remote body\n");
+		await Bun.write(path.join(testDir, dir, file), "local needle\n");
+		const target = dir === "src" ? `${dir}/${file}` : dir;
+		expect(resultText(await tool.execute("search-local", { pattern: "local needle", path: target }))).toContain(
+			"local needle",
+		);
+		expect(request).not.toHaveBeenCalled();
 	});
 
 	it("search rejects unsupported URL schemes explicitly", async () => {
-		stubLoadPage("remote body\n", "text/plain");
-		const tools = await createTools(createSession(testDir));
-		const tool = tools.find(entry => entry.name === "grep");
-		expect(tool).toBeDefined();
-
+		const { tool } = await toolWith("grep", "ftp://example.com/notes.txt", "remote body\n");
 		await expect(
-			tool!.execute("search-url-ftp", {
-				pattern: "needle",
-				path: "ftp://example.com/notes.txt",
-			}),
+			tool.execute("search-url-ftp", { pattern: "needle", path: "ftp://example.com/notes.txt" }),
 		).rejects.toThrow("Cannot search external URL");
 	});
 });
@@ -257,7 +184,7 @@ describe("glob unions of internal URLs and workspace paths", () => {
 
 	beforeEach(async () => {
 		testDir = await fs.mkdtemp(path.join(os.tmpdir(), "glob-url-union-"));
-		const session = createSession(testDir);
+		const session = createSession(testDir, () => new Response(null, { status: 404 }));
 		localDir = resolveLocalRoot({ getArtifactsDir: () => session.getArtifactsDir!() });
 		tool = new GlobTool(session);
 		for (const [index, entry] of expectedFiles.entries()) {
@@ -336,6 +263,17 @@ describe("glob unions of internal URLs and workspace paths", () => {
 		]);
 	});
 
+	it("composes brace and semicolon pattern lists under a bare URL root without dropping its slashes", async () => {
+		await writeFixture(path.join(localDir, "a;b.md"), 1_600_000_300);
+		await writeFixture(path.join(localDir, "c.md"), 1_600_000_290);
+		await writeFixture(path.join(localDir, "other.txt"), 1_600_000_280);
+		const result = await tool.execute("url-root-pattern-list", {
+			path: "local://{a;b,c}.md;local://*.txt",
+			gitignore: false,
+		});
+		expect(result.details?.files).toEqual(["local://a;b.md", "local://c.md", "local://other.txt"]);
+	});
+
 	it("reports missing mixed targets while retaining surviving URL and workspace matches", async () => {
 		const result = await tool.execute("mixed-glob-missing", {
 			path: `${mixedPattern};missing/**/*.txt`,
@@ -360,11 +298,31 @@ describe("glob unions of internal URLs and workspace paths", () => {
 	});
 
 	it("keeps URL access-tier refusals fatal instead of treating them as missing targets", async () => {
-		await expect(
-			tool.execute("restricted-mixed-glob", {
-				path: "ssh://unconfigured/root/*.md;AvatarLibrary/SettingsReadback/*",
-				gitignore: false,
-			}),
-		).rejects.toMatchObject({ code: "EACCES" });
+		const router = InternalUrlRouter.instance();
+		const resolve = vi.fn(async (url: { href: string }) => ({
+			url: url.href,
+			content: "",
+			contentType: "text/plain" as const,
+			isDirectory: true,
+		}));
+		router.register({
+			scheme: "exec-only-search",
+			spec: { backing: "remote", selectors: "none", immutable: true, readTier: "exec" },
+			resolve,
+		});
+		// Fixed SSH transfer reads now need only read approval; use an actual higher-tier scheme at read tier.
+		const approval = vi.spyOn(tool, "approval").mockReturnValue("read");
+		try {
+			await expect(
+				tool.execute("restricted-mixed-glob", {
+					path: "exec-only-search://fixture/root/*.md;AvatarLibrary/SettingsReadback/*",
+					gitignore: false,
+				}),
+			).rejects.toMatchObject({ code: "EACCES" });
+			expect(resolve).not.toHaveBeenCalled();
+		} finally {
+			approval.mockRestore();
+			router.unregister("exec-only-search");
+		}
 	});
 });

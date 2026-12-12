@@ -16,7 +16,7 @@ import type { ToolSession } from "../../src/tools";
 import { AdbTool, type AdbToolDetails } from "../../src/tools/adb";
 import { ToolAbortError } from "../../src/tools/tool-errors";
 import { encodeRawPng } from "../../src/utils/png-encode";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 
 const SERIAL = "emulator-5554";
 const XML =

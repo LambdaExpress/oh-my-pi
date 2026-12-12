@@ -4,14 +4,15 @@
  * Handles `omp stats` subcommand for viewing AI usage statistics.
  */
 
-import { formatKeyHint } from "@oh-my-pi/pi-tui/key-hint-format";
-import { formatCost } from "@oh-my-pi/pi-tui/overlays/agent-hub-renderer";
-import { truncateToWidth } from "@oh-my-pi/pi-tui/utils";
-import { formatDuration, formatNumber, formatPercent, normalizePremiumRequests } from "@oh-my-pi/pi-utils";
+import { formatDuration, formatNumber, formatPercent, normalizePremiumRequests, postmortem } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { t } from "../i18n";
 import { openStandaloneJudge } from "../judgment/standalone";
+import { formatCost } from "../modes/view-model/overlays/agent-hub-renderer";
+import { openTernPage } from "../tools/browser/tern/user-page";
+import { formatKeyHint } from "../ui/keys/hints";
 import { openPath } from "../utils/open";
+import { truncateToWidth } from "../utils/text-width";
 
 /**
  * Single-line TTY progress bar. On a non-TTY stream we just stay quiet -
@@ -78,6 +79,7 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 		getDashboardStats,
 		getTotalMessageCount,
 		refreshRollups,
+		setStatsCloseHandler,
 		startServer,
 		syncAllSessions,
 	} = await import("@oh-my-pi/omp-stats");
@@ -104,25 +106,51 @@ export async function runStatsCommand(cmd: StatsCommandArgs): Promise<void> {
 	// The dashboard starts immediately and ingests sessions in the background,
 	// streaming progress to the page. The judge (settings, auth, registry)
 	// resolves on the first Frustration estimate/run and lives until exit.
+	// In a Tern pane the page takes this block's place until the user closes
+	// it (its Close, Esc, Ctrl+C, or Tern's Close block), which stops the
+	// dashboard; elsewhere the system browser shows it.
 	const cwd = process.cwd();
-	const { hostname, port } = await startServer(cmd.port, cmd.host, {
+	const { hostname, port, reused } = await startServer(cmd.port, cmd.host, {
 		judge: async () => (await openStandaloneJudge(cwd, "stats_frustration")).judge,
 	});
 	const url = formatStatsDashboardUrl(hostname, port);
 	console.log(chalk.green(t("Dashboard available at: {url}", { url })));
 
-	// Open browser
-	openPath(url);
+	// Another process owns a reused dashboard: show it, never stop it.
+	if (reused) {
+		const page = await openTernPage(url, "over");
+		if (!page) {
+			openPath(url);
+			return;
+		}
+		console.log(`${t("Showing it in place of this block: close it to return")}\n`);
+		await page.closed();
+		return;
+	}
 
-	console.log(`${t("Press {key} to stop", { key: formatKeyHint("ctrl+c") })}\n`);
+	// Close is on before the page first loads, and off again for the system
+	// browser, where closing would leave a dead tab.
+	setStatsCloseHandler(() => void postmortem.quit(0));
+	const page = await openTernPage(url, "over");
+	if (page) {
+		console.log(`${t("Showing it in place of this block: close it to stop")}\n`);
+	} else {
+		setStatsCloseHandler(undefined);
+		openPath(url);
+		console.log(`${t("Press {key} to stop", { key: formatKeyHint("ctrl+c") })}\n`);
+	}
 
-	// Keep process running
-	process.on("SIGINT", () => {
+	// Ctrl+C and the other signals exit through omp's cleanup, which takes the
+	// page away with the dashboard.
+	postmortem.register("stats-dashboard", async () => {
 		console.log(`\n${t("Shutting down...")}`);
+		await page?.close();
 		closeDb();
-		process.exit(0);
 	});
-
+	if (page) {
+		await page.closed();
+		await postmortem.quit(0);
+	}
 	// Keep the process alive
 	await new Promise(() => {});
 }

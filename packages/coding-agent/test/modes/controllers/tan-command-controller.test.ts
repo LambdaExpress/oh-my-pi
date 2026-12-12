@@ -1,930 +1,1031 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import * as ai from "@oh-my-pi/pi-ai";
+import type { ImageContent, Message, UserMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import type { AsyncJobRegisterOptions } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import {
+	AsyncJobManager,
+	type AsyncJobRegisterOptions,
+	type AsyncJobRun,
+	type AsyncJobRunResult,
+} from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
-import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { CreateAgentSessionOptions, PromptTemplate } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import * as artifacts from "@oh-my-pi/pi-coding-agent/session/artifacts";
+import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { IMAGE_ATTACHMENT_TYPE } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
+import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	SessionObserverRegistry,
+	TASK_SUBAGENT_LIFECYCLE_CHANNEL,
+} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { isWaitingOnOwnWork } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { setLocale } from "../../../src/i18n";
+import { assistantMessage, compactionResult } from "../../helpers/agent-session-8";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { LEAN_STARTUP } from "../../helpers/sdk-lean-session";
 
-interface CapturedJobRunContext {
-	jobId: string;
-	signal: AbortSignal;
-	reportProgress: (text: string, details?: Record<string, unknown>) => Promise<void>;
-}
+const MODEL = getBundledModel("anthropic", "claude-sonnet-4-5");
+if (!MODEL) throw new Error("Expected the bundled anthropic/claude-sonnet-4-5 model");
 
-type CapturedJobRun = (ctx: CapturedJobRunContext) => Promise<string>;
+const realCreateAgentSession = sdkModule.createAgentSession;
+const realForkFrom = SessionManager.forkFrom;
+const cleanups: Array<() => Promise<void>> = [];
 
-const model = { provider: "anthropic", id: "claude-sonnet-4-5" } as Model;
-const createAgentSession = sdkModule.createAgentSession;
-
-function assistantText(text: string): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "text", text }],
-		api: "anthropic-messages",
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop",
-		timestamp: 0,
-	};
-}
-
-interface TanSessionEvent {
-	type: string;
-	result?: unknown;
-	aborted?: boolean;
-}
-
-/** Minimal tan clone session stub covering the surface `TanCommandController` drives. */
-function createCloneStub(overrides?: {
-	prompt?: () => Promise<void>;
-	abort?: () => void;
-	sessionManager?: { appendSessionInit: (init: unknown) => void };
-	lastAssistantText?: string;
-	activeToolNames?: string[];
-	enabledToolNames?: string[];
-	mountedXdevToolNames?: string[];
-}) {
-	const messages: AgentMessage[] = [];
-	const appendMessage = vi.fn((message: AgentMessage) => {
-		messages.push(message);
-	});
-	let listener: ((event: TanSessionEvent) => void) | undefined;
-	const clone = {
-		agent: { appendMessage, state: { messages } },
-		sessionManager: overrides?.sessionManager,
-		setActiveToolPresentation: vi.fn(async () => {}),
-		getMountedXdevToolNames: vi.fn(() => [...(overrides?.mountedXdevToolNames ?? [])]),
-		setTodoPhases: vi.fn(),
-		getActiveToolNames: vi.fn(() => overrides?.activeToolNames ?? ["read", "bash"]),
-		getEnabledToolNames: vi.fn(() => overrides?.enabledToolNames ?? overrides?.activeToolNames ?? ["read", "bash"]),
-		subscribe: vi.fn((l: (event: TanSessionEvent) => void) => {
-			listener = l;
-			return () => {
-				listener = undefined;
-			};
-		}),
-		prompt: vi.fn(overrides?.prompt ?? (async () => {})),
-		waitForIdle: vi.fn(async () => {}),
-		hasPendingAsyncWork: vi.fn(() => false),
-		settleAsyncWork: vi.fn(async () => {}),
-		getLastAssistantMessage: vi.fn(() => assistantText(overrides?.lastAssistantText ?? "done")),
-		abort: vi.fn(overrides?.abort ?? (() => {})),
-		dispose: vi.fn(async () => {}),
-	};
-	return {
-		clone,
-		appendMessage,
-		messages,
-		get compactionListener() {
-			return listener;
-		},
-	};
-}
-
-function createContext(overrides?: {
-	isStreaming?: boolean;
-	model?: Model;
+interface ContextOptions {
 	agentId?: string;
 	parentPromptCacheKey?: string;
-	mcpManager?: MCPManager;
-	extensionPaths?: string[];
-	customToolPaths?: NonNullable<InteractiveModeContext["session"]["customToolPaths"]>;
-	register?: (run: CapturedJobRun, options?: AsyncJobRegisterOptions) => string;
-	activeToolNames?: string[];
-	enabledToolNames?: string[];
-	mountedXdevToolNames?: string[];
-	preparedExtensions?: unknown;
-	effectiveExtensionRoots?: unknown;
-}) {
-	const tempDir = TempDir.createSync("@omp-tan-controller-");
-	const parentFile = path.join(tempDir.path(), "parent.jsonl");
-	// The clone nests inside the parent's artifact directory, like a subagent.
-	const cloneFile = path.join(parentFile.slice(0, -6), "clone.jsonl");
-	let capturedRun: CapturedJobRun | undefined;
-	let capturedOptions: AsyncJobRegisterOptions | undefined;
-	const sequence: string[] = [];
-	const register = vi.fn(
-		(_type: "bash" | "task", _label: string, run: CapturedJobRun, options?: AsyncJobRegisterOptions): string => {
-			sequence.push("register");
-			capturedRun = run;
-			capturedOptions = options;
-			return overrides?.register ? overrides.register(run, options) : "job-123";
-		},
-	);
-	const session = {
-		isStreaming: overrides?.isStreaming ?? false,
-		agent: { promptCacheKey: overrides?.parentPromptCacheKey },
-		model: overrides?.model ?? model,
-		asyncJobManager: { register },
-		sessionId: "parent-session",
-		getAgentScopeId: vi.fn(() => "parent-scope"),
-		configuredThinkingLevel: vi.fn(() => undefined),
+	toolNames?: string[];
+	mountedToolNames?: string[];
+	messages?: Message[];
+	todoPhases?: TodoPhase[];
+	settings?: Record<string, unknown>;
+	generateTitle?: (context: string) => Promise<string | null>;
+	setup?: (dir: TempDir) => Promise<Partial<CreateAgentSessionOptions>>;
+}
+
+/** Real session storage and SDK sessions; only the tan job is held at its launch boundary. */
+async function createContext(overrides: ContextOptions = {}) {
+	const tempDir = TempDir.createSync("omp-tan-controller-");
+	const authStorage = createInMemoryAuthStorage();
+	authStorage.keys.setRuntime("anthropic", "test-key");
+	const settings = Settings.isolated({
+		"marketplace.autoUpdate": "off",
+		"memory.backend": "off",
+		"advisor.enabled": false,
+		"compaction.enabled": false,
+		"retry.enabled": false,
+		"todo.reminders": false,
+		"task.enableLsp": false,
+		"tools.commands": true,
+		modelRoles: { tiny: "anthropic/claude-sonnet-4-5" },
+		...overrides.settings,
+	});
+	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { settings });
+	const manager = new AsyncJobManager({});
+	const sessionManager = SessionManager.create(tempDir.path(), tempDir.join("sessions"), undefined, {
+		sessionId: "parent-local-session",
+	});
+	const sessions: AgentSession[] = [];
+	const stores = [sessionManager];
+	const eventBus = new EventBus();
+	const observers = new SessionObserverRegistry();
+	observers.subscribeToEventBus(eventBus, eventBus);
+	const lifecycleFrames: unknown[] = [];
+	eventBus.on(TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame => lifecycleFrames.push(frame));
+	cleanups.push(async () => {
+		await manager.dispose({ timeoutMs: 1_000 });
+		for (const session of sessions.reverse()) {
+			if (!session.isDisposed) await session.dispose();
+		}
+		for (const store of stores) await store.close();
+		observers.dispose();
+		eventBus.clear();
+		authStorage.close();
+		tempDir[Symbol.dispose]();
+	});
+	for (const message of overrides.messages ?? []) sessionManager.appendMessage(message);
+	if (overrides.todoPhases) {
+		sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: overrides.todoPhases });
+	}
+	const toolNames = overrides.toolNames ?? ["read", "bash"];
+	const mountedToolNames = overrides.mountedToolNames ?? [];
+	const { session } = await realCreateAgentSession({
+		...LEAN_STARTUP,
+		cwd: tempDir.path(),
+		agentDir: tempDir.path(),
+		authStorage,
+		modelRegistry,
+		model: MODEL,
+		settings,
+		sessionManager,
+		asyncJobManager: manager,
+		agentId: overrides.agentId ?? MAIN_AGENT_ID,
+		agentRegistry: AgentRegistry.global(),
+		providerSessionId: "parent-session",
+		providerPromptCacheKey: overrides.parentPromptCacheKey,
 		systemPrompt: ["system prompt"],
-		extensionPaths: overrides?.extensionPaths ?? [],
-		customToolPaths: overrides?.customToolPaths ?? [],
-		getActiveToolNames: vi.fn(() => overrides?.activeToolNames ?? ["read", "bash"]),
-		getEnabledToolNames: vi.fn(() => overrides?.enabledToolNames ?? overrides?.activeToolNames ?? ["read", "bash"]),
-		getMountedXdevToolNames: vi.fn(() => overrides?.mountedXdevToolNames ?? []),
-		modelRegistry: { authStorage: { marker: "auth" } },
-		preparedExtensions: overrides?.preparedExtensions,
-		effectiveExtensionRoots: overrides?.effectiveExtensionRoots,
-		getAgentId: vi.fn(() => overrides?.agentId),
-		sendCustomMessage: vi.fn(async () => {
-			sequence.push("sendCustomMessage");
-		}),
-	} as unknown as InteractiveModeContext["session"];
-	const parentArtifactsDir = parentFile.slice(0, -6);
-	const getArtifactsDir = vi.fn(() => parentArtifactsDir);
-	const getSessionId = vi.fn(() => "parent-local-session");
-	const materializeDeferredSession = vi.fn(async () => {});
-	const sessionManager = {
-		getHeader: vi.fn(() => undefined),
-		getSessionFile: vi.fn(() => parentFile),
-		getCwd: vi.fn(() => tempDir.path()),
-		getSessionDir: vi.fn(() => tempDir.path()),
-		getArtifactsDir,
-		getSessionId,
-		ensureOnDisk: vi.fn(async () => {}),
-		flush: vi.fn(async () => {}),
-	} as unknown as InteractiveModeContext["sessionManager"];
-	const cloneManager = {
-		getSessionFile: vi.fn(() => cloneFile),
-		appendCustomEntry: vi.fn(),
-		materializeDeferredSession,
-	} as unknown as SessionManager;
-	const ctx = {
+		toolNames,
+		mountedToolNames,
+		cacheWarming: "off",
+		bindProcessState: false,
+		enableIrc: false,
+		suppressAutoPrewalk: true,
+		disableModelFallback: true,
+		...(await overrides.setup?.(tempDir)),
+	});
+	sessions.push(session);
+	session.agent.streamFn = createMockModel({ handler: { content: ["parent answer"] } }).stream;
+	await session.setActiveToolPresentation(toolNames, mountedToolNames);
+	const parentFile = sessionManager.getSessionFile();
+	const parentArtifactsDir = sessionManager.getArtifactsDir();
+	if (!parentFile || !parentArtifactsDir) throw new Error("Expected a persisted parent session path");
+	const parentLocalSessionId = sessionManager.getSessionId();
+	const scopeId = session.getAgentScopeId();
+	const titleInputs: string[] = [];
+	// Keep generateTitle's real lifecycle, model selection and usage journal; replace only paid inference.
+	vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+		const content = context.messages[0]?.content;
+		const text =
+			typeof content === "string"
+				? content
+				: (content ?? []).flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+		titleInputs.push(text);
+		const title = (await overrides.generateTitle?.(text)) ?? null;
+		return assistantMessage(title === null ? "<title/>" : `<title>${title}</title>`);
+	});
+	let capturedRun: AsyncJobRun | undefined;
+	let capturedOptions: AsyncJobRegisterOptions | undefined;
+	let cloneManager: SessionManager | undefined;
+	const sequence: string[] = [];
+	const registerJob = manager.register.bind(manager);
+	const register = vi.spyOn(manager, "register").mockImplementation((type, label, run, options) => {
+		if (!label.startsWith("/tan ")) return registerJob(type, label, run, options);
+		sequence.push("register");
+		capturedRun = run;
+		capturedOptions = options;
+		return "job-123";
+	});
+	sessionManager.onEntryAppended = entry => {
+		if (entry.type === "custom_message" && entry.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) {
+			sequence.push("dispatch");
+		}
+	};
+	const fork = vi.spyOn(SessionManager, "forkFrom").mockImplementation(async (...args) => {
+		cloneManager = await realForkFrom(...args);
+		stores.push(cloneManager);
+		return cloneManager;
+	});
+	const ctx = createInteractiveModeContext({
 		session,
 		sessionManager,
-		mcpManager: overrides?.mcpManager,
-		settings: Settings.isolated({ "task.enableLsp": true }),
-		showStatus: vi.fn(),
-		showWarning: vi.fn(),
-		showError: vi.fn(),
-		rebuildChatFromMessages: vi.fn(),
-	} as unknown as InteractiveModeContext;
+		settings,
+		eventBus,
+		subagentEventBus: eventBus,
+	});
 	return {
+		ctx,
+		session,
+		sessions,
+		manager,
+		sessionManager,
+		settings,
 		tempDir,
 		parentFile,
 		parentArtifactsDir,
-		cloneFile,
-		cloneManager,
-		ctx,
-		getArtifactsDir,
-		getSessionId,
-		materializeDeferredSession,
+		parentLocalSessionId,
+		scopeId,
+		fork,
 		register,
 		sequence,
+		titleInputs,
+		observers,
+		lifecycleFrames,
 		get capturedRun() {
 			return capturedRun;
 		},
-		get capturedOptions() {
-			return capturedOptions;
+		get agentId() {
+			const id = capturedOptions?.agentId;
+			if (!id) throw new Error("The tan job did not capture its agent id");
+			return id;
+		},
+		get cloneManager() {
+			if (!cloneManager) throw new Error("The controller did not fork its session");
+			return cloneManager;
+		},
+		get cloneFile() {
+			const file = cloneManager?.getSessionFile();
+			if (!file) throw new Error("The controller did not capture a clone session file");
+			return file;
 		},
 	};
 }
 
-async function createHeadlessClone(
-	cwd: string,
-	toolNames: string[],
-	options: Pick<CreateAgentSessionOptions, "mcpTools" | "mountedToolNames" | "settings"> = {},
+interface CloneOptions {
+	mock?: MockModelOptions;
+	sdk?: Partial<CreateAgentSessionOptions>;
+	onCreate?: (session: AgentSession, manager: AsyncJobManager) => void | Promise<void>;
+}
+
+async function dispatch(
+	work: string,
+	options: { context?: ContextOptions; clone?: CloneOptions; images?: ImageContent[] } = {},
 ) {
-	const fixtureModel = getBundledModel("openai", "gpt-4o-mini");
-	if (!fixtureModel) throw new Error("Expected bundled fixture model");
-	return createAgentSession({
-		cwd,
-		agentDir: cwd,
-		model: fixtureModel,
-		settings: Settings.isolated({ "tools.xdev": false, "marketplace.autoUpdate": "off" }),
-		sessionManager: SessionManager.inMemory(cwd),
-		agentRegistry: new AgentRegistry(),
-		parentTaskPrefix: "Tan-headless-fixture",
-		toolNames,
-		hasUI: false,
-		bindProcessState: false,
-		enableMCP: false,
-		enableLsp: false,
-		skipPythonPreflight: true,
-		disableExtensionDiscovery: true,
-		skills: [],
-		rules: [],
-		contextFiles: [],
-		promptTemplates: [],
-		slashCommands: [],
-		preloadedCustomToolPaths: [],
-		workspaceTree: { rootPath: cwd, rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
-		...options,
+	const harness = await createContext(options.context);
+	const mock = createMockModel(options.clone?.mock ?? { handler: { content: ["done"] } });
+	const events: AgentSessionEvent[] = [];
+	let clone: AgentSession | undefined;
+	let finalMessages: AgentMessage[] = [];
+	const create = vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async request => {
+		const created = await realCreateAgentSession({
+			...LEAN_STARTUP,
+			...request,
+			agentDir: harness.tempDir.path(),
+			enableLsp: false,
+			enableIrc: false,
+			cacheWarming: "off",
+			bindProcessState: false,
+			suppressAutoPrewalk: true,
+			disableModelFallback: true,
+			...options.clone?.sdk,
+		});
+		clone = created.session;
+		harness.sessions.push(clone);
+		clone.agent.streamFn = mock.stream;
+		clone.subscribe(event => events.push(event));
+		// dispose releases the real session's history; retain its observable context before teardown.
+		clone.addDisposer(() => {
+			finalMessages = [...created.session.messages];
+		});
+		await options.clone?.onCreate?.(clone, harness.manager);
+		return created;
+	});
+	const started = await new TanCommandController(harness.ctx).start(work, options.images);
+	expect(harness.ctx.showError).not.toHaveBeenCalled();
+	expect(started).toBe(true);
+	return {
+		harness,
+		mock,
+		events,
+		get clone() {
+			if (!clone) throw new Error("The tan job has not created its session");
+			return clone;
+		},
+		created: () => create.mock.calls[0]?.[0],
+		finalMessages: () => finalMessages,
+		run: async (signal = new AbortController().signal): Promise<AsyncJobRunResult> => {
+			const run = harness.capturedRun;
+			if (!run) throw new Error("The controller did not register a tan job");
+			const result = await run({
+				jobId: "job-123",
+				signal,
+				reportProgress: async () => {},
+				markRunning: () => {},
+			});
+			if (typeof result === "string") throw new Error("Expected the tan job's publication result");
+			return result;
+		},
+	};
+}
+
+const userRequest = (text: string): UserMessage => ({
+	role: "user",
+	content: [{ type: "text", text }],
+	attribution: "user",
+	timestamp: Date.now(),
+});
+
+function textOf(message: AgentMessage): string {
+	if (!("content" in message)) return "";
+	return typeof message.content === "string"
+		? message.content
+		: message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+}
+
+function requests(messages: readonly AgentMessage[], text: string): AgentMessage[] {
+	return messages.filter(message => message.role === "user" && textOf(message) === text);
+}
+
+const compactionSettings = {
+	"compaction.enabled": true,
+	"compaction.asyncEnabled": false,
+	"compaction.methodOrder": ["soft"],
+	"compaction.thresholdTokens": 100_000,
+	"compaction.keepRecentTokens": 1,
+	"compaction.midTurnEnabled": false,
+	"compaction.autoContinue": false,
+};
+
+/** An actual automatic compaction, summarized by an SDK extension rather than a provider request. */
+async function compactingTan(
+	work: string,
+	options: {
+		beforeDispatch?: boolean;
+		keepRequest?: boolean;
+		images?: ImageContent[];
+		promptTemplates?: PromptTemplate[];
+		onCreate?: CloneOptions["onCreate"];
+	} = {},
+) {
+	let session: AgentSession | undefined;
+	const summarize: ExtensionFactory = pi => {
+		pi.on("session_before_compact", event => {
+			if (!session) throw new Error("Compaction ran before the clone was constructed");
+			const kept = session.sessionManager.getBranch().findLast(entry => {
+				if (entry.type !== "message") return false;
+				return options.keepRequest ? entry.message.role === "user" : entry.message.role === "assistant";
+			});
+			if (!kept) throw new Error("Compaction has no real transcript boundary to keep");
+			return {
+				compaction: {
+					...compactionResult(event.preparation, "The earlier conversation was summarized."),
+					firstKeptEntryId: kept.id,
+				},
+			};
+		});
+	};
+	return dispatch(work, {
+		images: options.images,
+		context: {
+			settings: compactionSettings,
+			messages: [
+				userRequest(`The parent owns this earlier assignment. ${"Earlier context. ".repeat(100)}`),
+				assistantMessage("The earlier assignment is complete.", {
+					usage: {
+						input: options.beforeDispatch ? 190_000 : 100,
+						output: 20,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: options.beforeDispatch ? 190_020 : 120,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+				}),
+			],
+		},
+		clone: {
+			sdk: { extensions: [summarize], promptTemplates: options.promptTemplates ?? [] },
+			mock: { handler: { content: ["done"], usage: { input: options.beforeDispatch ? 100 : 190_000 } } },
+			onCreate: async (clone, manager) => {
+				session = clone;
+				await options.onCreate?.(clone, manager);
+			},
+		},
 	});
 }
 
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+	vi.restoreAllMocks();
+	AgentLifecycleManager.resetGlobalForTests();
+	AgentRegistry.resetGlobalForTests();
+});
+
 describe("TanCommandController", () => {
-	beforeEach(() => {
-		setLocale("en");
-	});
-
-	afterEach(() => {
-		setLocale(null);
-		vi.restoreAllMocks();
-	});
-
 	it("rejects empty work before forking", async () => {
-		const harness = createContext();
-		const forkSpy = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("   ");
-
-		expect(forkSpy).not.toHaveBeenCalled();
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Usage: /tan <work>");
+		const harness = await createContext();
+		expect(await new TanCommandController(harness.ctx).start("   ")).toBe(false);
+		expect(harness.fork).not.toHaveBeenCalled();
+		expect(harness.register).not.toHaveBeenCalled();
 	});
 
-	it("dispatches without disturbing an in-flight turn while streaming", async () => {
-		const harness = createContext({ isStreaming: true });
-		const forkSpy = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("check something");
-
-		expect(forkSpy).toHaveBeenCalled();
-		expect(harness.ctx.showWarning).not.toHaveBeenCalled();
-		// The breadcrumb is queued for the next turn, not steered into the live one,
-		// and the live chat is left to the streaming renderer (no synchronous rebuild).
-		expect(harness.ctx.session.sendCustomMessage).toHaveBeenCalledWith(
-			expect.objectContaining({ customType: "background-tan-dispatch" }),
-			{ triggerTurn: false, deliverAs: "nextTurn" },
-		);
-		expect(harness.ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Dispatched background tan job-123");
-	});
-
-	it("forks with breadcrumb suppression, registers under Main, and dispatches after receiving the job id", async () => {
-		const harness = createContext();
-		const forkSpy = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("write the release note");
-
-		expect(forkSpy).toHaveBeenCalledWith(
+	it("forks with breadcrumb suppression, registers under Main, and records the allocated job id", async () => {
+		const { harness } = await dispatch("write the release note", {
+			context: { messages: [userRequest("finish the parent task"), assistantMessage("parent answer")] },
+		});
+		expect(harness.fork).toHaveBeenCalledWith(
 			harness.parentFile,
 			harness.tempDir.path(),
-			harness.parentFile.slice(0, -6),
+			harness.parentArtifactsDir,
 			undefined,
 			{
+				trigger: "tan",
 				copyArtifacts: false,
 				suppressBreadcrumb: true,
-				sessionFile: expect.stringMatching(/Tan-.+\.jsonl$/),
+				sessionFile: harness.cloneFile,
 				resetInheritedCost: true,
 				repairInterruptedTail: true,
 			},
 		);
 		expect(harness.register).toHaveBeenCalledWith("task", "/tan write the release note", expect.any(Function), {
 			ownerId: MAIN_AGENT_ID,
-			scopeId: "parent-scope",
-			agentId: expect.stringMatching(/^Tan-/) as unknown as string,
+			scopeId: harness.scopeId,
+			agentId: harness.agentId,
+			request: "write the release note",
 		});
-		expect(harness.capturedOptions?.ownerId).toBe(MAIN_AGENT_ID);
-		expect(harness.sequence).toEqual(["register", "sendCustomMessage"]);
-		expect(harness.ctx.session.sendCustomMessage).toHaveBeenCalledWith(
+		expect(harness.sequence).toEqual(["register", "dispatch"]);
+		const dispatches = harness.session.messages.filter(
+			message => message.role === "custom" && message.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+		);
+		expect(dispatches).toEqual([
 			expect.objectContaining({
-				customType: "background-tan-dispatch",
-				details: {
-					jobId: "job-123",
-					work: "write the release note",
-					sessionFile: expect.stringMatching(/Tan-.+\.jsonl$/),
+				content: "write the release note",
+				excludeFromContext: true,
+				details: { jobId: "job-123", work: "write the release note", sessionFile: harness.cloneFile },
+			}),
+		]);
+		await harness.cloneManager.flush();
+		const entries = await loadEntriesFromFile(harness.cloneFile);
+		expect(entries).toContainEqual(expect.objectContaining({ type: "session", forkTrigger: "tan" }));
+		expect(entries).toContainEqual(
+			expect.objectContaining({ type: "custom", customType: TAN_FORK_BOUNDARY_CUSTOM_TYPE }),
+		);
+		expect(harness.cloneManager.buildSessionContext().messages.map(textOf)).toContain("finish the parent task");
+		expect(harness.cloneManager.buildSessionContext().messages).not.toContainEqual(dispatches[0]);
+	});
+
+	it("names the clone from the small model's title of its request and the parent's latest turns", async () => {
+		const { harness } = await dispatch("do the same for the uploader", {
+			context: {
+				messages: [
+					userRequest("add jittered backoff to RetryPolicy"),
+					assistantMessage("RetryPolicy now backs off with full jitter."),
+				],
+				generateTitle: async () => "Uploader retry-backoff",
+			},
+		});
+		expect(harness.titleInputs[0]).toMatch(
+			/jittered backoff to RetryPolicy[\s\S]*backs off with full jitter[\s\S]*do the same for the uploader/,
+		);
+		expect(harness.agentId).toBe("UploaderRetryBackoff");
+		expect(harness.cloneFile).toBe(path.join(harness.parentArtifactsDir, "UploaderRetryBackoff.jsonl"));
+	});
+
+	it("leaves out parent turns that do not fit the name budget beside the request", async () => {
+		const { harness } = await dispatch(`audit the uploader ${"carefully ".repeat(195)}`.trim(), {
+			context: { messages: [userRequest("add jittered backoff to RetryPolicy")] },
+		});
+		expect(harness.titleInputs[0]).toContain("audit the uploader");
+		expect(harness.titleInputs[0]).not.toContain("RetryPolicy");
+	});
+
+	it("falls back to distinct real names when naming fails without overwriting the first clone", async () => {
+		const harness = await createContext({
+			generateTitle: async () => {
+				throw new Error("smol model unavailable");
+			},
+		});
+		expect(await new TanCommandController(harness.ctx).start("write the release note")).toBe(true);
+		await harness.cloneManager.flush();
+		const firstFile = harness.cloneFile;
+		const firstId = harness.agentId;
+		const firstTranscript = await Bun.file(firstFile).text();
+		expect(await new TanCommandController(harness.ctx).start("review the release note")).toBe(true);
+		expect(harness.agentId).not.toBe(firstId);
+		expect(harness.cloneFile).not.toBe(firstFile);
+		expect(await Bun.file(firstFile).text()).toBe(firstTranscript);
+	});
+
+	it("does not reuse an on-disk transcript when the title model supplies its existing name", async () => {
+		const harness = await createContext({ generateTitle: async () => "Swift Falcon" });
+		await Bun.write(path.join(harness.parentArtifactsDir, "SwiftFalcon.jsonl"), "");
+		expect(await new TanCommandController(harness.ctx).start("write the release note")).toBe(true);
+		expect(harness.agentId).toBe("SwiftFalcon-2");
+	});
+
+	it("never names the clone after the local:// root, so a failed start keeps the root's files", async () => {
+		const harness = await createContext({ generateTitle: async () => "local" });
+		const planPath = path.join(harness.parentArtifactsDir, "local", "PLAN.md");
+		await Bun.write(planPath, "the plan");
+		harness.fork.mockRejectedValue(new Error("fork failed"));
+		expect(await new TanCommandController(harness.ctx).start("write the plan")).toBe(false);
+		expect(await Bun.file(planPath).text()).toBe("the plan");
+		const cloneFile = harness.fork.mock.calls[0]?.[4]?.sessionFile;
+		if (!cloneFile) throw new Error("The fork did not receive its allocated transcript path");
+		expect(path.basename(cloneFile).toLowerCase()).not.toBe("local.jsonl");
+	});
+
+	it("keeps the dispatching session's local:// root after the interactive session storage switches", async () => {
+		const tan = await dispatch("read local://paste-1.md", {
+			clone: {
+				mock: {
+					responses: [
+						{
+							content: [
+								{ type: "toolCall", id: "read-paste", name: "read", arguments: { path: "local://paste-1.md" } },
+							],
+						},
+						{ content: ["Read the original paste."] },
+					],
 				},
-			}),
-			{ triggerTurn: false, deliverAs: "nextTurn" },
-		);
-		expect(harness.ctx.rebuildChatFromMessages).toHaveBeenCalled();
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Dispatched background tan job-123");
-	});
-
-	it("keeps the dispatching session's local:// root after the interactive session switches", async () => {
-		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const { clone } = createCloneStub({ lastAssistantText: "done" });
-		let capturedOptions: CreateAgentSessionOptions | undefined;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-			capturedOptions = options;
-			return { session: clone } as unknown as CreateAgentSessionResult;
-		});
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("read local://paste-1.md");
-		harness.getArtifactsDir.mockReturnValue(path.join(harness.tempDir.path(), "other-session"));
-		harness.getSessionId.mockReturnValue("other-session");
-		const capturedRun = harness.capturedRun;
-		if (!capturedRun) throw new Error("run function was not captured");
-		await capturedRun({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
-
-		const opts = capturedOptions?.localProtocolOptions;
-		if (!opts) throw new Error("localProtocolOptions was not passed");
-		expect(resolveLocalRoot(opts)).toBe(path.join(harness.parentArtifactsDir, "local"));
-		// The local mapping keys off the session-manager id (not `session.sessionId`,
-		// still "parent-session"), matching the parent's large-paste / local:// writes.
-		expect(opts.getSessionId?.()).toBe("parent-local-session");
-	});
-
-	it("keeps the tangent alive until successive descendant results produce the final answer", async () => {
-		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const { clone } = createCloneStub();
-		const firstEntered = Promise.withResolvers<void>();
-		const secondEntered = Promise.withResolvers<void>();
-		const firstResult = Promise.withResolvers<void>();
-		const secondResult = Promise.withResolvers<void>();
-		let generation = 0;
-		let answer = "preliminary answer";
-		clone.hasPendingAsyncWork.mockImplementation(() => generation < 2);
-		clone.settleAsyncWork.mockImplementation(async () => {
-			if (generation === 0) {
-				firstEntered.resolve();
-				await firstResult.promise;
-				answer = "first descendant result; another descendant is pending";
-			} else {
-				secondEntered.resolve();
-				await secondResult.promise;
-				answer = "final answer incorporating both descendant results";
-			}
-			generation++;
-		});
-		clone.getLastAssistantMessage.mockImplementation(() => assistantText(answer));
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session: clone,
-		} as unknown as CreateAgentSessionResult);
-		await new TanCommandController(harness.ctx).start("integrate descendant results");
-		const run = harness.capturedRun;
-		if (!run) throw new Error("run function was not captured");
-		let returned = false;
-		const result = run({
-			jobId: "job-123",
-			signal: new AbortController().signal,
-			reportProgress: async () => {},
-		}).then(value => {
-			returned = true;
-			return value;
-		});
-		try {
-			// Racing the first wait against completion makes the old premature return
-			// fail immediately rather than waiting for a test timeout.
-			expect(await Promise.race([firstEntered.promise.then(() => "waiting"), result.then(() => "returned")])).toBe(
-				"waiting",
-			);
-			expect(clone.dispose).not.toHaveBeenCalled();
-			firstResult.resolve();
-			await secondEntered.promise;
-			expect(returned).toBe(false);
-			expect(clone.dispose).not.toHaveBeenCalled();
-			secondResult.resolve();
-			expect(await result).toBe("final answer incorporating both descendant results");
-			expect(clone.dispose).toHaveBeenCalledTimes(1);
-		} finally {
-			firstResult.resolve();
-			secondResult.resolve();
-			await result;
-		}
-	});
-
-	it("cancels a tangent while descendant settlement is pending and disposes its clone", async () => {
-		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const { clone } = createCloneStub();
-		const settling = Promise.withResolvers<void>();
-		const settled = Promise.withResolvers<void>();
-		clone.hasPendingAsyncWork.mockReturnValue(true);
-		clone.settleAsyncWork.mockImplementation(async () => {
-			settling.resolve();
-			await settled.promise;
-		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session: clone,
-		} as unknown as CreateAgentSessionResult);
-		await new TanCommandController(harness.ctx).start("wait for a descendant");
-		const run = harness.capturedRun;
-		if (!run) throw new Error("run function was not captured");
-		const abort = new AbortController();
-		const result = run({ jobId: "job-123", signal: abort.signal, reportProgress: async () => {} });
-		try {
-			await settling.promise;
-			abort.abort();
-			await expect(result).rejects.toThrow();
-			expect(clone.abort).toHaveBeenCalledTimes(1);
-			expect(clone.dispose).toHaveBeenCalledTimes(1);
-			expect(clone.getLastAssistantMessage).not.toHaveBeenCalled();
-		} finally {
-			clone.hasPendingAsyncWork.mockReturnValue(false);
-			settled.resolve();
-			await result.catch(() => {});
-		}
-	});
-
-	it("forwards the parent's prepared extensions and root policy so the tan child rebinds runtime providers", async () => {
-		// Regression: the tan clone reuses the parent's shared ModelRegistry. If it
-		// is built without the parent's extensions, the SDK's syncExtensionSources
-		// prune unregisters extension-provided providers from that shared registry,
-		// so the child fails its API-key check ("No API key found for <provider>")
-		// and the parent loses the registration too. The child MUST rebind the
-		// parent's prepared extensions before that prune runs.
-		const preparedExtensions: PreparedExtension[] = [
-			{ path: "/ext/provider.ts", resolvedPath: "/ext/provider.ts", factory: null, error: null },
-		];
-		const effectiveExtensionRoots: EffectiveExtensionRoots = {
-			explicit: ["/ext/provider.ts"],
-			mode: "explicit-only",
-			configured: [],
-			configuredLevel: "user",
-		};
-		const extensionPaths = ["/ext/provider.ts"];
-		const harness = createContext({ preparedExtensions, effectiveExtensionRoots, extensionPaths });
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const { clone } = createCloneStub({ lastAssistantText: "done" });
-		let capturedOptions: CreateAgentSessionOptions | undefined;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-			capturedOptions = options;
-			return { session: clone } as unknown as CreateAgentSessionResult;
-		});
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("chase the tangent");
-		const capturedRun = harness.capturedRun;
-		if (!capturedRun) throw new Error("run function was not captured");
-		await capturedRun({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
-
-		expect(capturedOptions?.preloadedPreparedExtensions).toBe(preparedExtensions);
-		// Path-list fallback is forwarded (fresh copy) for parent builds without prepared factories.
-		expect(capturedOptions?.preloadedExtensionPaths).toEqual(extensionPaths);
-		expect(capturedOptions?.extensionRoots?.()).toBe(effectiveExtensionRoots);
-		expect(capturedOptions?.disableExtensionDiscovery).toBe(true);
-	});
-
-	it("collapses an empty prepared-extensions list to undefined so the child selects the path fallback", async () => {
-		// `[]` is truthy: if forwarded verbatim the child would bind an empty
-		// factory list and skip the populated path fallback, then prune the shared
-		// registry from an empty source set — the exact failure the fix prevents.
-		const effectiveExtensionRoots: EffectiveExtensionRoots = {
-			explicit: ["/ext/provider.ts"],
-			mode: "explicit-only",
-			configured: [],
-			configuredLevel: "user",
-		};
-		const extensionPaths = ["/ext/provider.ts"];
-		const harness = createContext({ preparedExtensions: [], effectiveExtensionRoots, extensionPaths });
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const { clone } = createCloneStub({ lastAssistantText: "done" });
-		let capturedOptions: CreateAgentSessionOptions | undefined;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-			capturedOptions = options;
-			return { session: clone } as unknown as CreateAgentSessionResult;
-		});
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("chase the tangent");
-		const capturedRun = harness.capturedRun;
-		if (!capturedRun) throw new Error("run function was not captured");
-		await capturedRun({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
-
-		expect(capturedOptions?.preloadedPreparedExtensions).toBeUndefined();
-		expect(capturedOptions?.preloadedExtensionPaths).toEqual(extensionPaths);
-	});
-
-	it("aborts the cloned agent when the background job signal aborts", async () => {
-		const harness = createContext({ agentId: MAIN_AGENT_ID });
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const promptStarted = Promise.withResolvers<void>();
-		const abortObserved = Promise.withResolvers<void>();
-		const { clone } = createCloneStub({
-			prompt: async () => {
-				promptStarted.resolve();
-				await abortObserved.promise;
 			},
-			abort: () => {
-				abortObserved.resolve();
-			},
-			lastAssistantText: "finished",
 		});
-		const createAgentSessionSpy = vi
-			.spyOn(sdkModule, "createAgentSession")
-			.mockResolvedValue({ session: clone } as unknown as CreateAgentSessionResult);
-		const controller = new TanCommandController(harness.ctx);
-		await controller.start("follow the tangent");
-		const capturedRun = harness.capturedRun;
-		expect(capturedRun).toBeDefined();
-		if (!capturedRun) throw new Error("run function was not captured");
-		const abortController = new AbortController();
-
-		const resultPromise = capturedRun({
-			jobId: "job-123",
-			signal: abortController.signal,
-			reportProgress: async () => {},
+		const root = resolveLocalRoot({
+			getArtifactsDir: () => tan.harness.parentArtifactsDir,
+			getSessionId: () => tan.harness.parentLocalSessionId,
 		});
-		await promptStarted.promise;
-		abortController.abort();
-		const result = await resultPromise;
-
-		expect(result).toBe("finished");
-		expect(clone.abort).toHaveBeenCalled();
-		expect(clone.dispose).toHaveBeenCalled();
-		expect(createAgentSessionSpy.mock.calls[0]?.[0]).toEqual(
+		await Bun.write(path.join(root, "paste-1.md"), "original session paste");
+		await tan.harness.sessionManager.newSession({ sessionId: "other-local-session" });
+		expect(tan.harness.sessionManager.getArtifactsDir()).not.toBe(tan.harness.parentArtifactsDir);
+		await tan.run();
+		const opts = tan.created()?.localProtocolOptions;
+		if (!opts) throw new Error("The clone did not receive localProtocolOptions");
+		expect(resolveLocalRoot(opts)).toBe(root);
+		expect(opts.getSessionId?.()).toBe(tan.harness.parentLocalSessionId);
+		expect(tan.events).toContainEqual(
 			expect.objectContaining({
-				providerPromptCacheKey: "parent-session",
-				agentScopeId: "parent-scope",
-				parentTaskPrefix: expect.stringMatching(/^Tan-/) as unknown as string,
-				agentDisplayName: "tan",
+				type: "tool_execution_end",
+				toolCallId: "read-paste",
+				isError: false,
+				result: expect.objectContaining({
+					content: expect.arrayContaining([
+						expect.objectContaining({ text: expect.stringContaining("original session paste") }),
+					]),
+				}),
 			}),
 		);
 	});
 
-	it("parents the tan clone to the spawning agent, not to the clone itself", async () => {
-		const harness = createContext({ agentId: "FocusedParent" });
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const { clone } = createCloneStub();
-		const createAgentSessionSpy = vi
-			.spyOn(sdkModule, "createAgentSession")
-			.mockResolvedValue({ session: clone } as unknown as CreateAgentSessionResult);
-		const controller = new TanCommandController(harness.ctx);
-		await controller.start("follow the tangent");
-		const capturedRun = harness.capturedRun;
-		if (!capturedRun) throw new Error("run function was not captured");
-		await capturedRun({ jobId: "job-1", signal: new AbortController().signal, reportProgress: async () => {} });
+	describe("while its physical run awaits descendant work", () => {
+		async function awaitingRun(work: string, signal?: AbortSignal) {
+			const paused = Promise.withResolvers<void>();
+			const descendant = Promise.withResolvers<string>();
+			const tan = await dispatch(work, {
+				clone: {
+					mock: {
+						responses: [
+							{ content: ["preliminary answer"] },
+							{ content: ["final answer incorporating descendant results"] },
+						],
+					},
+					onCreate: (clone, manager) => {
+						clone.subscribe(event => {
+							if (event.type === "agent_pause" && event.awaiting) paused.resolve();
+						});
+						manager.register(
+							"bash",
+							"descendant work",
+							async ({ signal: jobSignal }) => {
+								const cancel = () => descendant.resolve("cancelled descendant");
+								jobSignal.addEventListener("abort", cancel, { once: true });
+								try {
+									return await descendant.promise;
+								} finally {
+									jobSignal.removeEventListener("abort", cancel);
+								}
+							},
+							{
+								id: "descendant-job",
+								ownerId: clone.getAgentId(),
+								scopeId: clone.getAgentScopeId(),
+								holdsRun: true,
+							},
+						);
+					},
+				},
+			});
+			return { tan, paused, descendant, result: tan.run(signal) };
+		}
 
-		const opts = createAgentSessionSpy.mock.calls[0]?.[0];
-		// The clone's registry parent is the spawning (focused) agent. Its own
-		// `Tan-<id>` artifact prefix must never double as the parent link, or the
-		// hub would render the tan parented to itself.
-		expect(opts?.parentAgentId).toBe("FocusedParent");
-		expect(opts?.parentTaskPrefix).toMatch(/^Tan-/);
-		expect(opts?.parentTaskPrefix).not.toBe("FocusedParent");
+		it("keeps the tangent alive until its run ends with the final answer", async () => {
+			const { tan, paused, descendant, result } = await awaitingRun("integrate descendant results");
+			try {
+				expect(await Promise.race([paused.promise.then(() => "paused"), result.then(() => "returned")])).toBe(
+					"paused",
+				);
+				expect(tan.clone.isStreaming).toBe(false);
+				expect(tan.clone.isRunActive).toBe(true);
+				expect(tan.clone.isDisposed).toBe(false);
+				expect(tan.events.some(event => event.type === "agent_end")).toBe(false);
+				descendant.resolve("descendant result");
+				expect((await result).text).toBe("final answer incorporating descendant results");
+				expect(tan.mock.calls).toHaveLength(2);
+				expect(tan.events.filter(event => event.type === "agent_end")).toHaveLength(1);
+				expect(tan.clone.isDisposed).toBe(true);
+			} finally {
+				descendant.resolve("descendant result");
+				await result;
+			}
+		}, 30_000);
+
+		it("cancels a paused tangent without accepting or publishing its preliminary answer", async () => {
+			const abort = new AbortController();
+			const { tan, paused, descendant, result } = await awaitingRun("wait for a descendant", abort.signal);
+			try {
+				expect(await Promise.race([paused.promise.then(() => "paused"), result.then(() => "returned")])).toBe(
+					"paused",
+				);
+				abort.abort(new Error("cancel tangent"));
+				await expect(result).rejects.toThrow();
+				expect(tan.clone.isDisposed).toBe(true);
+				expect(tan.mock.calls).toHaveLength(1);
+				expect(
+					await Bun.file(path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`)).exists(),
+				).toBe(false);
+				expect(tan.harness.lifecycleFrames.at(-1)).toMatchObject({
+					id: tan.harness.agentId,
+					agent: "tan",
+					agentSource: "user",
+					scopeId: tan.harness.scopeId,
+					status: "aborted",
+					sessionFile: tan.harness.cloneFile,
+					detached: true,
+				});
+			} finally {
+				descendant.resolve("descendant result");
+				await result.catch(() => {});
+			}
+		}, 30_000);
 	});
 
-	it("pins the parent's effective cache key when the parent itself carries a pinned promptCacheKey", async () => {
-		// A parent that is itself a fork/tan caches under `agent.promptCacheKey`,
-		// not its own session id — the clone must read that exact shard.
-		const harness = createContext({ parentPromptCacheKey: "grandparent-cache-key" });
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const { clone } = createCloneStub();
-		const createAgentSessionSpy = vi
-			.spyOn(sdkModule, "createAgentSession")
-			.mockResolvedValue({ session: clone } as unknown as CreateAgentSessionResult);
-		const controller = new TanCommandController(harness.ctx);
+	it.each([true, false])(
+		"forwards real extension factories and root policy with prepared factories %s",
+		async prepared => {
+			let roots: EffectiveExtensionRoots | undefined;
+			const tan = await dispatch("chase the tangent", {
+				context: {
+					setup: async dir => {
+						const file = dir.join("provider-extension.ts");
+						await Bun.write(file, "export default function (pi) { pi.on('session_start', () => {}); }\n");
+						const extensionRoots: EffectiveExtensionRoots = {
+							explicit: [file],
+							mode: "explicit-only",
+							configured: [],
+							configuredLevel: "user",
+						};
+						roots = extensionRoots;
+						return prepared
+							? { additionalExtensionPaths: [file], extensionRoots: () => extensionRoots }
+							: { preloadedPreparedExtensions: [], extensionRoots: () => extensionRoots };
+					},
+				},
+			});
+			await tan.run();
+			const opts = tan.created();
+			const parentPrepared = tan.harness.session.preparedExtensions;
+			if (prepared) expect(parentPrepared?.length).toBeGreaterThan(0);
+			else expect(parentPrepared).toEqual([]);
+			expect(opts?.preloadedPreparedExtensions).toBe(prepared ? parentPrepared : undefined);
+			expect(opts?.preloadedExtensionPaths).toEqual(
+				prepared ? [...(tan.harness.session.extensionPaths ?? [])] : undefined,
+			);
+			expect(opts?.extensionRoots?.()).toBe(roots);
+			expect(opts?.disableExtensionDiscovery).toBe(true);
+		},
+	);
 
-		await controller.start("follow the tangent");
-		const run = harness.capturedRun;
-		if (!run) throw new Error("run function was not captured");
-		await run({ jobId: "job-1", signal: new AbortController().signal, reportProgress: async () => {} });
+	it("aborts the real cloned agent when the background job signal aborts", async () => {
+		const started = Promise.withResolvers<void>();
+		const tan = await dispatch("follow the tangent", {
+			clone: {
+				mock: {
+					handler: async (_context, options) => {
+						const signal = options?.signal;
+						if (!signal) throw new Error("Expected the clone's provider abort signal");
+						const aborted = Promise.withResolvers<void>();
+						const cancel = () => aborted.resolve();
+						signal.addEventListener("abort", cancel, { once: true });
+						started.resolve();
+						try {
+							if (signal.aborted) aborted.resolve();
+							await aborted.promise;
+							return { content: [], stopReason: "aborted" };
+						} finally {
+							signal.removeEventListener("abort", cancel);
+						}
+					},
+				},
+			},
+		});
+		const abort = new AbortController();
+		const result = tan.run(abort.signal);
+		expect(await Promise.race([started.promise.then(() => "started"), result.then(() => "returned")])).toBe(
+			"started",
+		);
+		abort.abort();
+		expect((await result).agentOutputPublished).toBe(false);
+		expect(tan.clone.isDisposed).toBe(true);
+		expect(tan.mock.calls).toHaveLength(1);
+		expect(tan.events).toContainEqual(
+			expect.objectContaining({
+				type: "message_end",
+				message: expect.objectContaining({ role: "assistant", stopReason: "aborted" }),
+			}),
+		);
+		expect(tan.harness.lifecycleFrames.at(-1)).toMatchObject({
+			id: tan.harness.agentId,
+			scopeId: tan.harness.scopeId,
+			status: "aborted",
+		});
+	});
 
-		const opts = createAgentSessionSpy.mock.calls[0]?.[0];
+	it("parents the clone to the dispatching session identity and preserves its pinned cache key", async () => {
+		const tan = await dispatch("follow the tangent", {
+			context: { agentId: "FocusedParent", parentPromptCacheKey: "grandparent-cache-key" },
+		});
+		await tan.run();
+		const opts = tan.created();
+		expect(opts?.parentAgentId).toBe("FocusedParent");
+		expect(opts?.parentSessionKey).toBe(tan.harness.session.instanceKey);
+		expect(opts?.agentScopeId).toBe(tan.harness.scopeId);
+		expect(opts?.rootSessionId).toBe(tan.harness.parentLocalSessionId);
+		expect(opts?.parentTaskPrefix).toBe(tan.harness.agentId);
 		expect(opts?.providerPromptCacheKey).toBe("grandparent-cache-key");
 		expect(opts?.providerSessionId).toMatch(/^parent-session:tan:/);
+		expect(AgentRegistry.global().get(tan.harness.agentId)).toMatchObject({
+			parentId: "FocusedParent",
+			parentSessionKey: tan.harness.session.instanceKey,
+			scopeId: tan.harness.scopeId,
+			history: { rootSessionId: tan.harness.parentLocalSessionId },
+		});
 	});
 
-	it("parks the finished tan in the registry so it stays visible in the Agent Hub", async () => {
-		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const appendSessionInit = vi.fn();
-		const { clone } = createCloneStub({ sessionManager: { appendSessionInit } });
-		const createAgentSessionSpy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session: clone,
-		} as unknown as CreateAgentSessionResult);
-		const registry = AgentRegistry.global();
-		const setStatus = vi.spyOn(registry, "setStatus");
-		const detachSession = vi.spyOn(registry, "detachSession");
-		const unregister = vi.spyOn(registry, "unregister");
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("park me");
-		expect(harness.materializeDeferredSession).not.toHaveBeenCalled();
-		const run = harness.capturedRun;
-		if (!run) throw new Error("run function was not captured");
-		const result = await run({
-			jobId: "job-123",
-			signal: new AbortController().signal,
-			reportProgress: async () => {},
+	it("parks the finished tan as a persisted registry record without retaining its disposed session", async () => {
+		const tan = await dispatch("park me");
+		expect((await tan.run()).text).toBe("done");
+		expect(AgentRegistry.global().get(tan.harness.agentId)).toMatchObject({
+			status: "parked",
+			session: null,
+			sessionFile: tan.harness.cloneFile,
+			parentId: MAIN_AGENT_ID,
+			parentSessionKey: tan.harness.session.instanceKey,
+			scopeId: tan.harness.scopeId,
 		});
-
-		expect(result).toBe("done");
-		expect(appendSessionInit).toHaveBeenCalledWith({
+		expect(tan.clone.isDisposed).toBe(true);
+		expect(tan.created()?.providerPromptCacheKey).toBe("parent-session");
+		expect((await SessionManager.peekSessionInit(tan.harness.cloneFile))?.init).toMatchObject({
 			systemPrompt: ["system prompt"],
 			task: "park me",
 			tools: ["read", "bash"],
-			mountedXdevTools: [],
+			mountedTools: [],
 		});
-		expect(harness.materializeDeferredSession).toHaveBeenCalledTimes(1);
-		expect(createAgentSessionSpy.mock.invocationCallOrder[0]).toBeLessThan(
-			harness.materializeDeferredSession.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
-		);
-		expect(appendSessionInit.mock.invocationCallOrder[0]).toBeLessThan(
-			harness.materializeDeferredSession.mock.invocationCallOrder[0] ?? Number.POSITIVE_INFINITY,
-		);
-		// Parked (not unregistered) before dispose, then the disposed session is nulled
-		// out — the hub keeps the ref and reads its transcript from the session file.
-		expect(setStatus).toHaveBeenCalledWith(expect.stringMatching(/^Tan-/), "parked", "parent-scope");
-		expect(detachSession).toHaveBeenCalledWith(expect.stringMatching(/^Tan-/), "parent-scope");
-		expect(clone.dispose).toHaveBeenCalled();
-		expect(unregister).not.toHaveBeenCalled();
 	});
 
-	it("copies and persists the full enabled tool set", async () => {
-		const enabledToolNames = ["eval", "read", "bash"];
-		const harness = createContext({ activeToolNames: ["eval"], enabledToolNames });
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const appendSessionInit = vi.fn();
-		const { clone } = createCloneStub({
-			sessionManager: { appendSessionInit },
-			activeToolNames: ["eval"],
-			enabledToolNames,
+	it("reports its actual wait tool to subagent observers while blocking on its own work", async () => {
+		const release = Promise.withResolvers<string>();
+		const waiting = Promise.withResolvers<void>();
+		const tan = await dispatch("rebuild and reshoot", {
+			context: { toolNames: ["read", "bash", "wait"] },
+			clone: {
+				mock: {
+					responses: [
+						{ content: [{ type: "toolCall", id: "wait-build", name: "wait", arguments: { timeoutMs: 0 } }] },
+						{ content: ["done"] },
+					],
+				},
+				onCreate: (clone, manager) => {
+					manager.register(
+						"bash",
+						"build",
+						async ({ signal }) => {
+							const cancel = () => release.resolve("build cancelled");
+							signal.addEventListener("abort", cancel, { once: true });
+							try {
+								return await release.promise;
+							} finally {
+								signal.removeEventListener("abort", cancel);
+							}
+						},
+						{ id: "build-job", ownerId: clone.getAgentId(), scopeId: clone.getAgentScopeId(), holdsRun: true },
+					);
+				},
+			},
 		});
-		const createAgentSessionSpy = vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session: clone,
-		} as unknown as CreateAgentSessionResult);
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("preserve bridge tools");
-		const run = harness.capturedRun;
-		if (!run) throw new Error("run function was not captured");
-		await run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
-
-		expect(createAgentSessionSpy.mock.calls[0]?.[0]?.toolNames).toEqual(enabledToolNames);
-		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ tools: enabledToolNames }));
-	});
-
-	it("dispatches when the parent enables a tool the headless clone cannot host", async () => {
-		// A mounted ask has no top-level descriptor to preserve. The real factory
-		// omits it in a headless clone rather than installing a fake prompt tool.
-		const harness = createContext({
-			enabledToolNames: ["ask", "read", "bash"],
-			mountedXdevToolNames: ["ask"],
+		const unsubscribe = tan.harness.observers.onChange(() => {
+			const session = tan.harness.observers.getSession(tan.harness.agentId);
+			if (session?.status === "active" && isWaitingOnOwnWork(session.progress)) waiting.resolve();
 		});
-		using tempDir = harness.tempDir;
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const created = await createHeadlessClone(tempDir.path(), ["ask", "read", "bash"]);
-		const clone = created.session;
-		vi.spyOn(clone, "prompt").mockResolvedValue(true);
-		vi.spyOn(clone, "getLastAssistantMessage").mockReturnValue(assistantText("done"));
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(created);
+		const result = tan.run();
 		try {
-			await new TanCommandController(harness.ctx).start("check the deploy");
-			const run = harness.capturedRun;
-			if (!run) throw new Error("run function was not captured");
-			const result = await run({
-				jobId: "job-123",
-				signal: new AbortController().signal,
-				reportProgress: async () => {},
-			});
-
-			expect(result).toBe("done");
-			expect(clone.getEnabledToolNames()).toEqual(["read", "bash"]);
-			expect(clone.getMountedXdevToolNames()).toEqual([]);
-			expect(clone.getToolByName("ask")).toBeUndefined();
+			expect(await Promise.race([waiting.promise.then(() => "waiting"), result.then(() => "returned")])).toBe(
+				"waiting",
+			);
+			expect(tan.events).toContainEqual(
+				expect.objectContaining({ type: "tool_execution_start", toolCallId: "wait-build", toolName: "wait" }),
+			);
 		} finally {
-			if (!clone.isDisposed) await clone.dispose();
+			unsubscribe();
+			release.resolve("build complete");
 		}
+		expect((await result).text).toBe("done");
+		expect(tan.harness.observers.getSession(tan.harness.agentId)?.status).toBe("completed");
+	}, 30_000);
+
+	it("publishes its final report as the output agent:// serves", async () => {
+		const report = "Findings: the delivery queue drops results on retry.";
+		const tan = await dispatch("review the delivery queue", { clone: { mock: { handler: { content: [report] } } } });
+		expect(await tan.run()).toEqual({ text: report, agentOutputPublished: true });
+		expect(await Bun.file(path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`)).text()).toBe(
+			report,
+		);
 	});
 
-	it("refuses a clone that loses custom or MCP capabilities instead of classifying them as headless tools", async () => {
-		const toolNames = ["read", "bash", "deployment_status", "mcp__deploy_status"];
-		const harness = createContext({
-			enabledToolNames: toolNames,
-			mountedXdevToolNames: ["mcp__deploy_status"],
+	it("drops a stale structured sidecar when it publishes its report", async () => {
+		const tan = await dispatch("review the delivery queue", {
+			clone: { mock: { handler: { content: ["the report"] } } },
 		});
-		using tempDir = harness.tempDir;
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const created = await createHeadlessClone(tempDir.path(), toolNames);
-		const clone = created.session;
-		const promptSpy = vi.spyOn(clone, "prompt");
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue(created);
-
-		try {
-			await new TanCommandController(harness.ctx).start("check the deploy");
-			const run = harness.capturedRun;
-			if (!run) throw new Error("run function was not captured");
-			await expect(
-				run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} }),
-			).rejects.toThrow(/deployment_status, mcp__deploy_status/);
-			expect(promptSpy).not.toHaveBeenCalled();
-			expect(harness.materializeDeferredSession).not.toHaveBeenCalled();
-		} finally {
-			if (!clone.isDisposed) await clone.dispose();
-		}
+		const sidecar = path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.json`);
+		await Bun.write(sidecar, '{"verdict":"from another agent"}');
+		expect((await tan.run()).agentOutputPublished).toBe(true);
+		expect(await Bun.file(sidecar).exists()).toBe(false);
 	});
 
-	it("keeps MCP reloads within the inherited capability and mounted presentation", async () => {
-		using tempDir = TempDir.createSync("@omp-tan-mcp-");
-		const manager = new MCPManager(tempDir.path());
-		const mcpTool = (name: string): ReturnType<MCPManager["getTools"]>[number] => ({
-			name: `mcp__fixture_${name}`,
-			label: name,
-			description: name,
-			parameters: type({}),
-			mcpServerName: "fixture",
-			mcpToolName: name,
-			execute: async () => ({
-				content: [{ type: "text", text: name }],
-				details: { serverName: "fixture", mcpToolName: name },
-			}),
+	it("publishes nothing when its run ends on a provider error", async () => {
+		const tan = await dispatch("review the delivery queue", {
+			clone: {
+				mock: { handler: { content: ["the report"], stopReason: "error", errorMessage: "provider failed" } },
+			},
 		});
-		const inherited = mcpTool("status");
-		const ungranted = mcpTool("reset");
-		const discoveredLater = mcpTool("remove");
-		let sourceTools = [inherited, ungranted];
-		vi.spyOn(manager, "getTools").mockImplementation(() => sourceTools);
-		let toolsChanged: (() => void) | undefined;
-		const subscribe = manager.addToolsChangedListener.bind(manager);
-		vi.spyOn(manager, "addToolsChangedListener").mockImplementation(listener => {
-			toolsChanged = listener;
-			return subscribe(listener);
+		expect((await tan.run()).agentOutputPublished).toBe(false);
+		expect(await Bun.file(path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`)).exists()).toBe(
+			false,
+		);
+		expect(tan.harness.lifecycleFrames.at(-1)).toMatchObject({
+			id: tan.harness.agentId,
+			scopeId: tan.harness.scopeId,
+			status: "failed",
 		});
-		const toolNames = ["read", "write", "bash", inherited.name];
-		const harness = createContext({
-			mcpManager: manager,
-			enabledToolNames: toolNames,
-			mountedXdevToolNames: [inherited.name],
+	});
+
+	it("publishes nothing and reports cancellation provenance when cancelled during report writing", async () => {
+		const tan = await dispatch("review the delivery queue", {
+			clone: { mock: { handler: { content: ["the report"] } } },
 		});
-		using _parentDir = harness.tempDir;
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		let created: CreateAgentSessionResult | undefined;
-		vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
-			created = await createHeadlessClone(tempDir.path(), options?.toolNames ?? [], {
-				mcpTools: options?.mcpTools,
-				mountedToolNames: options?.mountedToolNames,
-				settings: Settings.isolated({ "tools.xdev": true, "marketplace.autoUpdate": "off" }),
+		const abort = new AbortController();
+		const write = artifacts.writeArtifact;
+		vi.spyOn(artifacts, "writeArtifact").mockImplementation(async (file, content) => {
+			const bytes = await write(file, content);
+			abort.abort();
+			return bytes;
+		});
+		expect(await tan.run(abort.signal)).toEqual({ text: "the report", agentOutputPublished: false });
+		expect(await Bun.file(path.join(tan.harness.parentArtifactsDir, `${tan.harness.agentId}.md`)).exists()).toBe(
+			false,
+		);
+		expect(tan.harness.lifecycleFrames.at(-1)).toMatchObject({
+			id: tan.harness.agentId,
+			agent: "tan",
+			agentSource: "user",
+			scopeId: tan.harness.scopeId,
+			status: "aborted",
+			sessionFile: tan.harness.cloneFile,
+			detached: true,
+		});
+	});
+
+	it("copies and persists the full enabled tool set including mounted tool commands", async () => {
+		const bridge: ExtensionFactory = pi => {
+			pi.registerTool({
+				name: "fixture_probe",
+				label: "Fixture probe",
+				description: "Read the fixture's probe value.",
+				parameters: type({}),
+				execute: async () => ({ content: [{ type: "text", text: "fixture probe" }] }),
 			});
-			const clone = created.session;
-			const refreshed = Promise.withResolvers<void>();
-			const refresh = clone.refreshMCPTools.bind(clone);
-			vi.spyOn(clone, "refreshMCPTools").mockImplementation(tools => {
-				const pending = refresh(tools);
-				pending.then(refreshed.resolve, refreshed.reject);
-				return pending;
+		};
+		const enabled = ["read", "bash", "fixture_probe"];
+		const tan = await dispatch("preserve bridge tools", {
+			context: {
+				toolNames: enabled,
+				mountedToolNames: ["fixture_probe"],
+				setup: async () => ({ extensions: [bridge] }),
+			},
+		});
+		expect(tan.harness.session.getEnabledToolNames().toSorted()).toEqual(enabled.toSorted());
+		expect(tan.harness.session.getActiveToolNames()).not.toContain("fixture_probe");
+		await tan.run();
+		expect(tan.created()?.toolNames).toEqual(tan.harness.session.getEnabledToolNames());
+		expect(tan.created()?.mountedToolNames).toEqual(["fixture_probe"]);
+		const init = (await SessionManager.peekSessionInit(tan.harness.cloneFile))?.init;
+		expect(init?.tools).toEqual(tan.harness.session.getEnabledToolNames());
+		expect(init?.mountedTools).toEqual(["fixture_probe"]);
+	});
+
+	describe("assignment todo", () => {
+		const parentTodos: TodoPhase[] = [{ name: "Parent", tasks: [{ content: "parent work", status: "in_progress" }] }];
+
+		it("replaces inherited parent todos with the assignment when the tan has the todo tool", async () => {
+			const tan = await dispatch("follow the tangent", {
+				context: { toolNames: ["read", "todo"], todoPhases: parentTodos },
 			});
-			vi.spyOn(clone, "prompt").mockImplementation(async () => {
-				expect(clone.getAllToolNames()).not.toContain(ungranted.name);
-				sourceTools = [inherited, ungranted, discoveredLater];
-				if (!toolsChanged) throw new Error("MCP tools-change listener was not registered");
-				toolsChanged();
-				await refreshed.promise;
-				expect(clone.getEnabledToolNames()).toEqual(toolNames);
-				expect(clone.getMountedXdevToolNames()).toEqual([inherited.name]);
-				expect(clone.getAllToolNames()).not.toContain(ungranted.name);
-				expect(clone.getAllToolNames()).not.toContain(discoveredLater.name);
-				return true;
+			await tan.run();
+			const entries = await loadEntriesFromFile(tan.harness.cloneFile);
+			const edits = entries.filter(
+				entry => entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE,
+			);
+			expect(edits.at(-1)).toMatchObject({
+				data: {
+					phases: [{ name: "Assignment", tasks: [{ content: "follow the tangent", status: "in_progress" }] }],
+				},
 			});
-			vi.spyOn(clone, "getLastAssistantMessage").mockReturnValue(assistantText("done"));
-			return created;
 		});
 
-		try {
-			await new TanCommandController(harness.ctx).start("check the deploy");
-			const run = harness.capturedRun;
-			if (!run) throw new Error("run function was not captured");
+		it("drops inherited parent todos without seeding an uncloseable assignment when todo is unavailable", async () => {
+			const tan = await dispatch("follow the tangent", { context: { todoPhases: parentTodos } });
+			await tan.run();
+			const entries = await loadEntriesFromFile(tan.harness.cloneFile);
+			const edits = entries.filter(
+				entry => entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE,
+			);
+			expect(edits.at(-1)).toMatchObject({ data: { phases: [] } });
+			expect((await SessionManager.peekSessionInit(tan.harness.cloneFile))?.init?.tools).not.toContain("todo");
+		});
+	});
+
+	describe("compaction", () => {
+		it("restores the notice and admitted request after real compaction summarizes the dispatched turn", async () => {
+			const tan = await compactingTan("follow the tangent");
+			await tan.run();
 			expect(
-				await run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} }),
-			).toBe("done");
-		} finally {
-			if (created && !created.session.isDisposed) await created.session.dispose();
-			await manager.disconnectAll();
-		}
-	});
+				tan.events.filter(event => event.type === "auto_compaction_end" && event.result && !event.aborted),
+			).toHaveLength(1);
+			const messages = tan.finalMessages();
+			const request = messages.findLastIndex(
+				message => message.role === "user" && textOf(message) === "follow the tangent",
+			);
+			expect(request).toBeGreaterThan(0);
+			expect(request).toBeGreaterThan(messages.findLastIndex(message => message.role === "assistant"));
+			expect(messages[request - 1]).toMatchObject({ role: "developer", attribution: "agent" });
+			expect(textOf(messages[request - 1]!)).toContain(tan.harness.agentId);
+			expect(requests(messages, "follow the tangent")).toHaveLength(1);
+			expect(tan.mock.calls).toHaveLength(1);
+		}, 30_000);
 
-	it("restores the request when compaction summarizes an already-dispatched turn", async () => {
-		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const compacted = Promise.withResolvers<void>();
-		const stub = createCloneStub({
-			prompt: async () => {
-				// The request has been dispatched (agent_start), then the summarizer
-				// erases both the fork notice and the request from history, so the
-				// controller must append both again in order.
-				stub.compactionListener?.({ type: "agent_start" });
-				stub.compactionListener?.({ type: "auto_compaction_end", result: {}, aborted: false });
-				compacted.resolve();
-			},
-		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session: stub.clone,
-		} as unknown as CreateAgentSessionResult);
-		const controller = new TanCommandController(harness.ctx);
+		it("preserves images and the admitted template-expanded request with its hidden source notice", async () => {
+			const screenshot: ImageContent = {
+				type: "image",
+				data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
+				mimeType: "image/png",
+			};
+			const expanded = "Review the block in this screenshot for layout bugs.";
+			const sourcePath = "/tmp/shot.png";
+			const tan = await compactingTan("/review-shot", {
+				images: [screenshot],
+				promptTemplates: [
+					{ name: "review-shot", description: "Review screenshot", content: expanded, source: "(test)" },
+				],
+				onCreate: async clone => {
+					await clone.sendCustomMessage(
+						{
+							customType: IMAGE_ATTACHMENT_TYPE,
+							content: `Source path: \`${sourcePath}\``,
+							display: false,
+							attribution: "user",
+						},
+						{ deliverAs: "nextTurn" },
+					);
+				},
+			});
+			await tan.run();
+			expect(
+				tan.events.filter(event => event.type === "auto_compaction_end" && event.result && !event.aborted),
+			).toHaveLength(1);
+			const admitted = tan.events.flatMap(event =>
+				event.type === "message_end" && event.message.role === "user" ? [event.message] : [],
+			)[0];
+			if (!admitted) throw new Error("The real clone did not admit its image request");
+			const admittedText = textOf(admitted);
+			expect(admittedText).toContain(expanded);
+			expect(admittedText).not.toContain("/review-shot");
+			expect(Array.isArray(admitted.content) && admitted.content.some(part => part.type === "image")).toBe(true);
+			const messages = tan.finalMessages();
+			expect(requests(messages, admittedText)).toEqual([
+				expect.objectContaining({ content: admitted.content, attribution: "user" }),
+			]);
+			expect(requests(messages, "/review-shot")).toHaveLength(0);
+			const request = messages.findLastIndex(message => message.role === "user" && textOf(message) === admittedText);
+			expect(request).toBeGreaterThan(messages.findLastIndex(message => message.role === "assistant"));
+			const sourceNotices = messages.filter(
+				message => message.role === "custom" && message.customType === IMAGE_ATTACHMENT_TYPE,
+			);
+			expect(sourceNotices).toEqual([expect.objectContaining({ display: false, attribution: "user" })]);
+			expect(textOf(sourceNotices[0]!)).toContain(sourcePath);
+			expect(
+				messages
+					.slice(0, request)
+					.filter(
+						message =>
+							message.role === "developer" &&
+							message.attribution === "agent" &&
+							textOf(message).includes(tan.harness.agentId),
+					),
+			).toHaveLength(1);
+			expect(tan.mock.calls).toHaveLength(1);
+		}, 30_000);
 
-		await controller.start("follow the tangent");
-		const run = harness.capturedRun;
-		if (!run) throw new Error("run function was not captured");
-		await run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
-		await compacted.promise;
+		it("restores only the notice before initial dispatch without submitting the request twice", async () => {
+			const tan = await compactingTan("follow the tangent", { beforeDispatch: true });
+			await tan.run();
+			expect(
+				tan.events.filter(event => event.type === "auto_compaction_end" && event.result && !event.aborted),
+			).toHaveLength(1);
+			const compaction = tan.events.findIndex(event => event.type === "auto_compaction_end" && event.result);
+			const start = tan.events.findIndex(event => event.type === "agent_start");
+			expect(compaction).toBeLessThan(start);
+			expect(requests(tan.finalMessages(), "follow the tangent")).toHaveLength(1);
+			expect(
+				tan
+					.finalMessages()
+					.filter(message => message.role === "developer" && textOf(message).includes(tan.harness.agentId)),
+			).toHaveLength(1);
+			expect(tan.mock.calls).toHaveLength(1);
+		}, 30_000);
 
-		// Inherited parent todos are wiped both in-memory and in the persisted
-		// session so reloads agree; otherwise todo reminders drag the tan back
-		// onto the parent's task.
-		expect(stub.clone.setTodoPhases).toHaveBeenCalledWith([]);
-		expect(harness.cloneManager.appendCustomEntry).toHaveBeenCalledWith("user_todo_edit", { phases: [] });
-		// Initial dispatch places the fork notice before prompt(); after a
-		// post-dispatch compaction, the listener restores both messages in order
-		// so the notice's "request below" contract holds.
-		expect(stub.appendMessage.mock.calls.map(([message]) => message.role)).toEqual([
-			"developer",
-			"developer",
-			"user",
-		]);
-		expect(stub.appendMessage.mock.calls[2]?.[0]).toEqual(
-			expect.objectContaining({
-				role: "user",
-				content: [{ type: "text", text: "follow the tangent" }],
-				attribution: "user",
-			}),
-		);
-		// The compaction listener is released once the tan finishes.
-		expect(stub.compactionListener).toBeUndefined();
-	});
-
-	it("does not duplicate the request when compaction runs before the initial dispatch", async () => {
-		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const compacted = Promise.withResolvers<void>();
-		const stub = createCloneStub({
-			prompt: async () => {
-				// Pre-prompt compaction on the inherited context fires before the
-				// pending request is dispatched (no agent_start yet). The dispatch
-				// appends the request itself, so the listener must restore only the
-				// notice here — appending the request would send it twice.
-				stub.compactionListener?.({ type: "auto_compaction_end", result: {}, aborted: false });
-				compacted.resolve();
-			},
-		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session: stub.clone,
-		} as unknown as CreateAgentSessionResult);
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("follow the tangent");
-		const run = harness.capturedRun;
-		if (!run) throw new Error("run function was not captured");
-		await run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
-		await compacted.promise;
-
-		// Only the two fork notices are re-appended (dispatch + pre-prompt
-		// restore); the request is left for the real dispatch, never duplicated.
-		expect(stub.appendMessage.mock.calls.map(([message]) => message.role)).toEqual(["developer", "developer"]);
-	});
-
-	it("does not re-append the request when compaction keeps it in context", async () => {
-		const harness = createContext();
-		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
-		const compacted = Promise.withResolvers<void>();
-		const stub = createCloneStub({
-			prompt: async () => {
-				// Model the real dispatch appending the request, then a post-dispatch
-				// compaction that keeps the recent turn: the request survives in the
-				// rebuilt context, so the listener must not append it a second time.
-				stub.compactionListener?.({ type: "agent_start" });
-				stub.clone.agent.appendMessage({
-					role: "user",
-					content: [{ type: "text", text: "follow the tangent" }],
-					attribution: "user",
-					timestamp: Date.now(),
-				});
-				stub.compactionListener?.({ type: "auto_compaction_end", result: {}, aborted: false });
-				compacted.resolve();
-			},
-		});
-		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
-			session: stub.clone,
-		} as unknown as CreateAgentSessionResult);
-		const controller = new TanCommandController(harness.ctx);
-
-		await controller.start("follow the tangent");
-		const run = harness.capturedRun;
-		if (!run) throw new Error("run function was not captured");
-		await run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
-		await compacted.promise;
-
-		// Only the initial-dispatch fork notice and the dispatched request are
-		// appended; the retained request is left in place, not duplicated.
-		expect(stub.appendMessage.mock.calls.map(([message]) => message.role)).toEqual(["developer", "user"]);
-		const requestCount = stub.messages.filter(
-			message =>
-				message.role === "user" &&
-				Array.isArray(message.content) &&
-				message.content.some(part => part.type === "text" && part.text === "follow the tangent"),
-		).length;
-		expect(requestCount).toBe(1);
+		it("does not re-append or replay a request that compaction keeps in context", async () => {
+			const tan = await compactingTan("follow the tangent", { keepRequest: true });
+			await tan.run();
+			expect(
+				tan.events.filter(event => event.type === "auto_compaction_end" && event.result && !event.aborted),
+			).toHaveLength(1);
+			expect(requests(tan.finalMessages(), "follow the tangent")).toHaveLength(1);
+			expect(tan.mock.calls).toHaveLength(1);
+		}, 30_000);
 	});
 });

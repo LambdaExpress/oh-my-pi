@@ -87,7 +87,11 @@ async function trackedFilesWithoutSubmodules(
 		repo.lsTree(headSha, []),
 		repo.lsFiles(false, false),
 	]);
-	return uniqueSorted([...basePaths, ...headPaths, ...indexPaths]).filter(relativePath => !excluded.has(relativePath));
+	return uniqueSorted([
+		...basePaths.map(entry => entry.path),
+		...headPaths.map(entry => entry.path),
+		...indexPaths,
+	]).filter(relativePath => !excluded.has(relativePath));
 }
 
 async function diffTreeOrEmpty(repo: VcsGitRepo, base: string, head: string, files?: string[]): Promise<string> {

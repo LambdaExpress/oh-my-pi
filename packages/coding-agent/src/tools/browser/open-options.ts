@@ -19,8 +19,14 @@ export async function resolveInitScriptSources(entries: readonly string[] | unde
 	);
 }
 
-/** Keep the certificate override's CDP session alive until the owning tab worker closes it. */
-export async function applyIgnoreHttpsErrors(page: Page): Promise<CDPSession> {
+/**
+ * Enable invalid-certificate navigation for the page through CDP.
+ *
+ * Chromium drops the override when the session that set it detaches, so the
+ * returned session must stay attached for as long as the tab honors
+ * `insecure`; the tab worker detaches it on close.
+ */
+export async function applyInsecure(page: Page): Promise<CDPSession> {
 	const session = await page.createCDPSession();
 	try {
 		await session.send("Security.setIgnoreCertificateErrors", { ignore: true });

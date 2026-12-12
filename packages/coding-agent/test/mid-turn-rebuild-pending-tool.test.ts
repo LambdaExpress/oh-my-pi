@@ -1,44 +1,26 @@
-/**
- * A transcript rebuild while a tool is still executing (subagent focus
- * attach/unfocus, overlay close) must not hide the in-flight call: the
- * assistant turn is persisted at message_end but its toolResult is not, so a
- * rebuild used to strip the dangling toolCall and the agent looked idle while
- * still waiting on the tool.
- *
- * Contracts under test:
- *  - renderSessionContext renders a dangling toolCall as a pending block and,
- *    while the viewed session streams, keeps it tracked in `pendingTools` so
- *    the live event stream lands the result in the SAME component.
- *  - Idle rebuilds seal leftover danglers instead of pinning the transcript
- *    live region with a spinner that can never resolve.
- */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { RegisteredTool } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
-import { wrapRegisteredTool } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { type } from "@oh-my-pi/omptype";
+import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
-import { webSearchCustomTool } from "@oh-my-pi/pi-coding-agent/web/search";
-import { TERMINAL } from "@oh-my-pi/pi-tui";
-import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
-import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
-
-// Exercise grouped reads with visible images and unfolded tool cards, regardless of project settings.
-const transcriptSettings = {
-	"terminal.showImages": true,
-	"read.toolResultPreview": false,
-	"display.hideToolActivity": false,
-	"display.foldToolRows": false,
-};
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { buildSessionContext, type SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { isSettled, jsx } from "@oh-my-pi/pi-tui";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import type { TranscriptBlock } from "../src/ui/shell";
+import type { ToolResult } from "../src/ui/tools/contract";
+import { initTheme } from "../src/ui/theme/service";
+import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { createModeTerminal, renderRows, transcriptText } from "./helpers/mode-terminal";
 
 const usage = {
 	input: 1,
@@ -49,78 +31,108 @@ const usage = {
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-/** Assistant turn persisted mid-execution: toolCall present, no toolResult. */
-const danglingAssistant = {
-	role: "assistant",
-	content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "sleep 60" } }],
-	api: "anthropic-messages",
-	provider: "anthropic",
-	model: "claude-sonnet-4-5",
-	stopReason: "toolUse",
-	usage,
-	timestamp: Date.now(),
-} as unknown as AgentMessage;
-
-function createBridgedWebSearchTool() {
-	const definition = customToolToDefinition(webSearchCustomTool);
-	return wrapRegisteredTool(
-		{ definition, extensionPath: "<sdk>" } as RegisteredTool,
-		{ createContext: () => ({}) } as unknown as ExtensionRunner,
-	);
+function toolUseTurn(content: AssistantMessage["content"]): AssistantMessage {
+	return {
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-sonnet-4-5",
+		stopReason: "toolUse",
+		usage,
+		timestamp: 2,
+	};
 }
 
-function createFixture(opts: {
-	isStreaming: boolean;
-	tools?: Record<string, ReturnType<typeof createBridgedWebSearchTool>>;
-}) {
+function call(name: string, args: ToolCall["arguments"], id = "call-1"): ToolCall {
+	return { type: "toolCall", id, name, arguments: args };
+}
+
+function toolResult(tool: ToolCall, text: string, details?: unknown): ToolResultMessage {
+	return {
+		role: "toolResult",
+		toolCallId: tool.id,
+		toolName: tool.name,
+		content: [{ type: "text", text }],
+		isError: false,
+		details,
+		timestamp: 3,
+	};
+}
+
+const danglingAssistant = toolUseTurn([call("bash", { command: "sleep 60" })]);
+
+function createFixture(opts: { isStreaming: boolean; tools?: Record<string, AgentTool> }) {
 	const ctx = createInteractiveModeContext({
-		settings: Settings.isolated(transcriptSettings),
 		session: {
 			isStreaming: opts.isStreaming,
 			getToolByName: name => opts.tools?.[name],
+			hasBuiltInTool: name => opts.tools?.[name] === undefined,
 		},
 	});
 	const helpers = new UiHelpers(ctx);
 	ctx.addMessageToChat = helpers.addMessageToChat.bind(helpers);
 	const controller = new EventController(ctx);
 	ctx.eventController = controller;
-	return { ctx, helpers, controller, chatContainer: ctx.chatContainer };
+	return { ctx, helpers, controller };
 }
 
-function pendingComponents(chatContainer: TranscriptContainer): ToolExecutionComponent[] {
-	return chatContainer.children.filter(
-		(child): child is ToolExecutionComponent => child instanceof ToolExecutionComponent,
-	);
+const SearchArgs = type({ query: "string" });
+function bridgedSearchTool(): AgentTool {
+	return {
+		name: "web_search",
+		label: "Web Search",
+		parameters: SearchArgs,
+		mergeCallAndResult: true,
+		renderCall: (args: never) => {
+			const input = SearchArgs.assert(args);
+			return jsx("text", { text: `MERGED_PENDING ${input.query}` });
+		},
+		renderResult: (result: never, _options: unknown, _theme: unknown, args: never) => {
+			const input = SearchArgs.assert(args);
+			// The legacy hook erases the type of the fixture's in-process tool result.
+			const response = result as ToolResult<{ response: { answer: string } }>;
+			return jsx("text", {
+				text: response.isError
+					? `Error: ${response.content[0]!.text}`
+					: `Query: ${input.query}\nAnswer: ${response.details!.response.answer}`,
+			});
+		},
+	} as unknown as AgentTool;
 }
+
+const imageMarks = (ctx: InteractiveModeContext) =>
+	renderTranscript(ctx)
+		.join("\n")
+		.match(/\[Image: image\/png\]/g);
 
 describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
-	const created: ToolExecutionComponent[] = [];
-	let settingsState: SettingsTestState | undefined;
+	const created: PendingTool[] = [];
 
-	beforeEach(async () => {
-		settingsState = beginSettingsTest();
-		await Settings.init({ inMemory: true, overrides: transcriptSettings });
-		await initTheme();
+	beforeAll(async () => {
+		resetSettingsForTest();
+		await Settings.init({ inMemory: true });
 	});
 
 	afterEach(() => {
-		for (const component of created.splice(0)) component.seal();
-		restoreSettingsTestState(settingsState);
-		settingsState = undefined;
+		for (const tool of created.splice(0)) tool.seal();
+		vi.restoreAllMocks();
 	});
 
 	it("renders a dangling toolCall as pending, tracks it, and routes the live result into it", async () => {
-		const { ctx, helpers, controller, chatContainer } = createFixture({ isStreaming: true });
+		const { ctx, helpers, controller } = createFixture({ isStreaming: true });
 
-		helpers.renderSessionContext({ messages: [danglingAssistant] } as SessionContext);
+		helpers.renderSessionContext({
+			messages: [danglingAssistant],
+		} as SessionContext);
 
-		const [component] = pendingComponents(chatContainer);
+		// Still awaiting its result: the block stays live and the map keeps
+		// routing events into it after the rebuild.
+		const component = ctx.pendingTools.get("call-1")!;
 		expect(component).toBeDefined();
 		created.push(component);
-		// Still awaiting its result: the block stays in the live region and the
-		// map keeps routing events into it after the rebuild.
-		expect(component.isTranscriptBlockFinalized()).toBe(false);
-		expect(ctx.pendingTools.get("call-1")).toBe(component);
+		expect(ctx.shell.transcript.blocks()).toContain(component.block);
+		expect(isSettled(component.block.node)).toBe(false);
 
 		// The tool finishes after the rebuild: the result must land in the same
 		// rebuilt component instead of being dropped.
@@ -132,33 +144,22 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 			isError: false,
 		});
 
-		expect(component.isTranscriptBlockFinalized()).toBe(true);
+		expect(isSettled(component.block.node)).toBe(true);
 		expect(ctx.pendingTools.size).toBe(0);
+		expect(renderTranscript(ctx).join("\n")).toContain("done");
 	});
 
 	for (const arrival of ["buffered", "live", "persisted", "during-replay"] as const) {
 		it(`keeps replayed read images visible after ${arrival} completion`, async () => {
-			const protocol = Object.getOwnPropertyDescriptor(TERMINAL, "imageProtocol")!;
-			Object.defineProperty(TERMINAL, "imageProtocol", { value: null });
-			const { ctx, helpers, controller, chatContainer } = createFixture({ isStreaming: true });
-			// A terminal without graphics shows the image MIME in a localized fallback.
-			const visibleImages = () =>
-				stripVTControlCharacters(chatContainer.render(120).join("\n")).match(/image\/png/g) ?? [];
+			const { ctx, helpers, controller } = createFixture({ isStreaming: true });
+			const showImages = cfgTerminalShowImages.get(ctx.settings);
+			cfgTerminalShowImages.set(ctx.settings, true);
 			try {
-				const assistant: AssistantMessage = {
-					role: "assistant",
-					content: [
-						{ type: "text", text: "Inspecting the image." },
-						{ type: "toolCall", id: "image-read", name: "read", arguments: { path: "pixel.png" } },
-						{ type: "text", text: "Continuing after the read." },
-					],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: "claude-sonnet-4-5",
-					stopReason: "toolUse",
-					usage,
-					timestamp: 1,
-				};
+				const assistant = toolUseTurn([
+					{ type: "text", text: "Inspecting the image." },
+					call("read", { path: "pixel.png" }, "image-read"),
+					{ type: "text", text: "Continuing after the read." },
+				]);
 				const result: ToolResultMessage = {
 					role: "toolResult",
 					toolCallId: "image-read",
@@ -179,7 +180,11 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 					let completion: Promise<void> | undefined;
 					const messages: AgentMessage[] = [assistant];
 					for (let i = 0; i < 100; i++) {
-						messages.push({ role: "user", content: `Replay message ${i}`, timestamp: i + 3 });
+						messages.push({
+							role: "user",
+							content: `Replay message ${i}`,
+							timestamp: i + 3,
+						});
 					}
 					await helpers.renderSessionContextIncrementally({ messages } as SessionContext, {}, () => {
 						completion ??= controller.handleEvent({
@@ -197,11 +202,8 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 					} as SessionContext);
 				}
 				controller.restorePendingToolResults();
-				if (arrival === "live") {
-					expect(visibleImages()).toHaveLength(0);
-					expect(ctx.pendingTools.has(result.toolCallId)).toBe(true);
-				} else {
-					expect(visibleImages()).toHaveLength(1);
+				if (arrival !== "live") {
+					expect(imageMarks(ctx)).toHaveLength(1);
 					expect(ctx.pendingTools.size).toBe(0);
 				}
 				await controller.handleEvent({
@@ -211,74 +213,311 @@ describe("mid-turn transcript rebuild keeps in-flight tool calls", () => {
 					result: { content: result.content },
 					isError: false,
 				});
-				expect(visibleImages()).toHaveLength(1);
+				expect(imageMarks(ctx)).toHaveLength(1);
 				expect(ctx.pendingTools.size).toBe(0);
 			} finally {
-				Object.defineProperty(TERMINAL, "imageProtocol", protocol);
+				cfgTerminalShowImages.set(ctx.settings, showImages);
 			}
 		});
 	}
 
-	it("seals dangling toolCalls on idle rebuilds instead of leaving a live spinner", () => {
-		const { ctx, helpers, chatContainer } = createFixture({ isStreaming: false });
+	it("seals dangling toolCalls on idle rebuilds instead of leaving a live spinner", async () => {
+		const { ctx, helpers } = createFixture({ isStreaming: false });
 
-		helpers.renderSessionContext({ messages: [danglingAssistant] } as SessionContext);
+		helpers.renderSessionContext({
+			messages: [danglingAssistant],
+		} as SessionContext);
+		await Promise.resolve();
 
-		const [component] = pendingComponents(chatContainer);
-		expect(component).toBeDefined();
-		created.push(component);
 		// No result is coming: the block freezes as history and live tracking
 		// stays empty so historical components never receive live events.
-		expect(component.isTranscriptBlockFinalized()).toBe(true);
+		expect(renderTranscript(ctx).join("\n")).toContain("sleep 60");
+		expect(ctx.shell.transcript.blocks().every(block => isSettled(block.node))).toBe(true);
 		expect(ctx.pendingTools.size).toBe(0);
 	});
 
-	it("rebuilds a persisted adapted Web Search call and result into one completed query-and-answer card", () => {
-		const toolCallId = "web-search-rebuild";
-		const query = "PERSISTED WEB SEARCH QUERY";
-		const answer = "PERSISTED WEB SEARCH ANSWER";
-		const assistant = {
-			role: "assistant",
-			content: [{ type: "toolCall", id: toolCallId, name: "web_search", arguments: { query } }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "toolUse",
-			usage,
-			timestamp: Date.now(),
-		} as unknown as AgentMessage;
-		const result = {
-			role: "toolResult",
-			toolCallId,
-			toolName: "web_search",
-			content: [{ type: "text", text: answer }],
-			details: {
-				response: {
-					provider: "tavily",
-					answer,
-					sources: [{ title: "Persisted source", url: "https://example.com/persisted" }],
-				},
+	it.each([false, true])(
+		"replaces an adapted search pending preview with one terminal card (error: %p)",
+		async isError => {
+			const bridge = bridgedSearchTool();
+			const { ctx, controller } = createFixture({ isStreaming: true, tools: { web_search: bridge } });
+			const search = call("web_search", { query: "PERSISTED_SEARCH_QUERY" }, "search");
+			try {
+				await controller.handleEvent({ type: "message_start", message: toolUseTurn([]) });
+				await controller.handleEvent({
+					type: "message_update",
+					message: toolUseTurn([search]),
+				} as AgentSessionEvent);
+				expect(renderTranscript(ctx).join("\n")).toContain("MERGED_PENDING");
+				const card = ctx.pendingTools.get(search.id)!;
+				expect(card).toBeDefined();
+				await controller.handleEvent({
+					type: "tool_execution_end",
+					toolCallId: search.id,
+					toolName: search.name,
+					result: {
+						content: [{ type: "text", text: isError ? "Provider unavailable" : "PERSISTED_SEARCH_ANSWER" }],
+						details: isError ? undefined : { response: { answer: "PERSISTED_SEARCH_ANSWER", sources: [] } },
+						isError,
+					},
+					isError,
+				});
+				const rendered = renderTranscript(ctx).join("\n");
+				expect(ctx.shell.transcript.blocks().filter(block => ctx.transcriptEntry(block)?.kind === "tool")).toEqual([
+					card.block,
+				]);
+				expect(isSettled(card.block.node)).toBe(true);
+				expect(ctx.pendingTools.has(search.id)).toBe(false);
+				expect(rendered).not.toContain("MERGED_PENDING");
+				if (isError) expect(rendered).toContain("Error: Provider unavailable");
+				else {
+					expect(rendered).toContain("Query: PERSISTED_SEARCH_QUERY");
+					expect(rendered).toContain("PERSISTED_SEARCH_ANSWER");
+				}
+			} finally {
+				controller.dispose();
+				ctx.shell.transcript.clear();
+			}
+		},
+	);
+
+	it("rebuilds an adapted search call and result into one completed query-and-answer node", () => {
+		const bridge = bridgedSearchTool();
+		const { ctx, helpers, controller } = createFixture({ isStreaming: false, tools: { web_search: bridge } });
+		const search = call("web_search", { query: "REPLAY_SEARCH_QUERY" }, "replay-search");
+		const result = toolResult(search, "REPLAY_SEARCH_ANSWER", {
+			response: {
+				provider: "tavily",
+				answer: "REPLAY_SEARCH_ANSWER",
+				sources: [{ title: "Saved source", url: "https://example.com/saved" }],
 			},
-			isError: false,
-			timestamp: Date.now(),
-		} as unknown as AgentMessage;
-		const { ctx, helpers, chatContainer } = createFixture({
-			isStreaming: false,
-			tools: { web_search: createBridgedWebSearchTool() },
 		});
+		try {
+			helpers.renderSessionContext({ messages: [toolUseTurn([search]), result] } as SessionContext);
+			const cards = ctx.shell.transcript.blocks().filter(block => ctx.transcriptEntry(block)?.kind === "tool");
+			expect(cards).toHaveLength(1);
+			expect(cards.every(block => isSettled(block.node))).toBe(true);
+			expect(ctx.pendingTools.size).toBe(0);
+			const rendered = renderTranscript(ctx).join("\n");
+			expect(rendered).toContain("Query: REPLAY_SEARCH_QUERY");
+			expect(rendered).toContain("REPLAY_SEARCH_ANSWER");
+			expect(rendered).not.toContain("MERGED_PENDING");
+		} finally {
+			controller.dispose();
+			ctx.shell.transcript.clear();
+		}
+	});
+});
 
-		helpers.renderSessionContext({ messages: [assistant, result] } as SessionContext);
+describe("InteractiveMode rebuild renders each tool call once", () => {
+	const CMD = "mvn -q -pl module -Dmaven.gitcommitid.skip=true -DskipTests clean compile";
 
-		const components = pendingComponents(chatContainer);
-		expect(components).toHaveLength(1);
-		const [component] = components;
-		expect(component).toBeDefined();
-		created.push(component);
-		expect(component.isTranscriptBlockFinalized()).toBe(true);
-		expect(ctx.pendingTools.size).toBe(0);
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
+	let mode: InteractiveMode;
+	let session: AgentSession;
+	let tempDir: TempDir;
+	let settingsDir: TempDir;
 
-		const rebuilt = stripVTControlCharacters(chatContainer.render(100).join("\n"));
-		expect(rebuilt).toContain(query);
-		expect(rebuilt).toContain(answer);
+	beforeAll(async () => {
+		initTheme();
+		resetSettingsForTest();
+		settingsDir = TempDir.createSync("pi-rebuild-tool-once-settings-");
+		await Settings.init({ inMemory: true, cwd: settingsDir.path() });
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage);
+	});
+
+	beforeEach(() => {
+		tempDir = TempDir.createSync("pi-rebuild-tool-once-");
+		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
+
+		session = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings: Settings.isolated(),
+			modelRegistry,
+		});
+		mode = new InteractiveMode(
+			session,
+			"test",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			createModeTerminal().frame,
+		);
+	});
+
+	afterEach(async () => {
+		mode?.stop();
+		vi.restoreAllMocks();
+		await session?.dispose();
+		tempDir?.removeSync();
+	});
+
+	afterAll(() => {
+		authStorage.close();
+		settingsDir.removeSync();
+		resetSettingsForTest();
+	});
+
+	function countCommand(): number {
+		return transcriptText(mode.shell).split(CMD).length - 1;
+	}
+
+	function presentLive(tool: ToolCall): PendingTool {
+		const pending = mode.presentToolCall({
+			name: tool.name,
+			args: tool.arguments,
+			tool: undefined,
+			id: tool.id,
+			cwd: tempDir.path(),
+		});
+		mode.pendingTools.set(tool.id, pending);
+		return pending;
+	}
+
+	function mockReplay(calls: ToolCall[], ...results: ToolResultMessage[]) {
+		const messages: AgentMessage[] = [
+			{ role: "user", content: [{ type: "text", text: "run it" }], timestamp: 1 },
+			toolUseTurn(calls),
+			...results,
+		];
+		const entries = messages.map((message, index): SessionEntry => ({
+			type: "message",
+			id: `m${index}`,
+			parentId: index ? `m${index - 1}` : null,
+			timestamp: new Date(message.timestamp).toISOString(),
+			message,
+		}));
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+		vi.spyOn(session, "buildTranscriptSessionContext").mockReturnValue(
+			buildSessionContext(entries, undefined, undefined, { transcript: true }),
+		);
+	}
+
+	/** The transcript's tool entries (cards and read groups). */
+	function toolEntries(): PendingTool[] {
+		return mode.shell.transcript.blocks().flatMap(block => {
+			const entry = mode.transcriptEntry(block);
+			return entry?.kind === "tool" ? [entry.tool] : [];
+		});
+	}
+
+	/** Transcript blocks whose painted rows contain `text`. */
+	function blocksShowing(text: string): TranscriptBlock[] {
+		return mode.shell.transcript.blocks().filter(block =>
+			renderRows(() => block.node)
+				.join("\n")
+				.includes(text),
+		);
+	}
+
+	it.each([false, true])("shows one bash call after rebuilding (completed: %s)", completed => {
+		const bash = call("bash", { command: CMD });
+		mockReplay([bash], ...(completed ? [toolResult(bash, "")] : []));
+		const live = presentLive(bash);
+
+		mode.rebuildChatFromMessages();
+
+		expect(countCommand()).toBe(1);
+		expect(mode.pendingTools.get(bash.id)).toBe(completed ? undefined : live);
+	});
+
+	it("keeps a still-running background task's live handle across a rebuild", () => {
+		const task = call("task", { description: "run", prompt: "go" });
+		const running = toolResult(task, "running…", { async: { state: "running", jobId: "job-1", type: "task" } });
+		mockReplay([task], running);
+		const live = presentLive(task);
+		live.updateResult(running, true, task.id);
+
+		mode.rebuildChatFromMessages();
+
+		expect(mode.pendingTools.get(task.id)).toBe(live);
+		expect(toolEntries()).toHaveLength(1);
+	});
+
+	it("keeps a shared read group attached while a sibling read is still in flight", () => {
+		const first = call("read", { path: "a.txt" });
+		const second = call("read", { path: "b.txt" }, "call-2");
+		mockReplay([first, second], toolResult(first, "contents of a"));
+		// One group component shared by both read ids, exactly as the live path
+		// wires it (ui-helpers sets the same ReadToolGroupComponent per read id).
+		const group = mode.presentReadGroup();
+		group.updateArgs({ path: "a.txt" }, "call-1");
+		group.updateArgs({ path: "b.txt" }, "call-2");
+		mode.pendingTools.set("call-1", group);
+		mode.pendingTools.set("call-2", group);
+
+		mode.rebuildChatFromMessages();
+
+		// The shared group must stay the sole on-screen owner for both the completed
+		// call-1 and pending call-2 — splicing it would detach the pending read's
+		// display, while replaying call-1 would duplicate the group.
+		expect(mode.pendingTools.get("call-1")).toBeUndefined();
+		expect(mode.pendingTools.get("call-2")).toBe(group);
+		expect(mode.shell.transcript.blocks().includes(group.block)).toBe(true);
+		expect(toolEntries().filter(tool => tool.group !== undefined)).toHaveLength(1);
+	});
+
+	it("keeps a successful internal read single when replay beats its live completion", async () => {
+		// The session has no tools; read is a built-in in real sessions, so
+		// provenance-gated rendering must treat it as one here.
+		vi.spyOn(session, "hasBuiltInTool").mockReturnValue(true);
+		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => true });
+		const ec = mode.eventController;
+		const memoryPath = "memory://root/rollout_summaries/successful-read";
+		const readCall: ToolCall = {
+			type: "toolCall",
+			id: "read-success",
+			name: "read",
+			arguments: { path: memoryPath, i: "Read successful memory" },
+		};
+		await ec.handleEvent({ type: "agent_start" } as Extract<AgentSessionEvent, { type: "agent_start" }>);
+		await ec.handleEvent({ type: "message_start", message: toolUseTurn([]) } as Extract<
+			AgentSessionEvent,
+			{ type: "message_start" }
+		>);
+		await ec.handleEvent({
+			type: "message_update",
+			message: toolUseTurn([readCall]),
+			assistantMessageEvent: {
+				type: "toolcall_end",
+				contentIndex: 0,
+				toolCall: readCall,
+				partial: toolUseTurn([readCall]),
+			},
+		} as Extract<AgentSessionEvent, { type: "message_update" }>);
+		await ec.handleEvent({
+			type: "message_end",
+			message: toolUseTurn([readCall]),
+		} as Extract<AgentSessionEvent, { type: "message_end" }>);
+		await ec.handleEvent({
+			type: "tool_execution_start",
+			toolCallId: readCall.id,
+			toolName: readCall.name,
+			args: readCall.arguments,
+		} as Extract<AgentSessionEvent, { type: "tool_execution_start" }>);
+
+		mockReplay([readCall], toolResult(readCall, "successful memory contents"));
+		mode.rebuildChatFromMessages();
+
+		expect(blocksShowing(memoryPath)).toHaveLength(1);
+		const replayChildCount = mode.shell.transcript.blocks().length;
+
+		// Persistence/replay won the race; the delayed live completion must not
+		// create a fallback read group beside the completed replay card.
+		await ec.handleEvent({
+			type: "tool_execution_end",
+			toolCallId: readCall.id,
+			toolName: readCall.name,
+			result: { content: [{ type: "text", text: "successful memory contents" }] },
+			isError: false,
+		} as Extract<AgentSessionEvent, { type: "tool_execution_end" }>);
+
+		expect(blocksShowing(memoryPath)).toHaveLength(1);
+		expect(mode.shell.transcript.blocks()).toHaveLength(replayChildCount);
 	});
 });

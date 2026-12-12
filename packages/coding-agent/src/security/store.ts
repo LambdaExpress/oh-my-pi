@@ -308,16 +308,6 @@ export class SecurityStore {
 		}
 	}
 
-	async listPlans(): Promise<SecurityScanPlan[]> {
-		const index = await this.#readIndex();
-		const plans: SecurityScanPlan[] = [];
-		for (const planId of [...index.planIds].reverse()) {
-			const plan = await this.getPlan(planId);
-			if (plan) plans.push(plan);
-		}
-		return plans;
-	}
-
 	async getScan(scanId: string): Promise<SecurityScan | null> {
 		try {
 			return parseSecurityScan(await readJsonFile(path.join(this.#scanDirectory(scanId), "scan.json")));
@@ -433,10 +423,5 @@ export class SecurityStore {
 		if (!before) throw new Error(t("Unknown security scan: {scanId}", { scanId: beforeScanId }));
 		if (!after) throw new Error(t("Unknown security scan: {scanId}", { scanId: afterScanId }));
 		return compareSecurityLineage(before, after);
-	}
-
-	async storeDigest(): Promise<string> {
-		const index = await this.#readIndex();
-		return Bun.SHA256.hash(JSON.stringify(index), "hex");
 	}
 }

@@ -1,19 +1,30 @@
 import { describe, expect, it } from "bun:test";
-import { isFullyQualifiedPath, stripWindowsExtendedLengthPathPrefix, windowsPathToWslMount } from "../src/path";
+import { stripWindowsExtendedLengthPrefix } from "../src/dirs";
+import { isFullyQualifiedPath, windowsPathToWslMount } from "../src/path";
 
-describe("stripWindowsExtendedLengthPathPrefix", () => {
+describe("stripWindowsExtendedLengthPrefix", () => {
 	it("removes drive and UNC extended-length prefixes on Windows", () => {
-		expect(stripWindowsExtendedLengthPathPrefix("\\\\?\\C:\\Users\\Shi Xin\\omp.exe", "win32")).toBe(
+		expect(stripWindowsExtendedLengthPrefix("\\\\?\\C:\\Users\\Shi Xin\\omp.exe", "win32")).toBe(
 			"C:\\Users\\Shi Xin\\omp.exe",
 		);
-		expect(stripWindowsExtendedLengthPathPrefix("\\\\?\\UNC\\server\\share\\omp.exe", "win32")).toBe(
+		expect(stripWindowsExtendedLengthPrefix("\\\\?\\UNC\\server\\share\\omp.exe", "win32")).toBe(
 			"\\\\server\\share\\omp.exe",
 		);
 	});
 
+	it.each([
+		["\\\\??\\C:\\omp\\bin.exe", "C:\\omp\\bin.exe"],
+		["\\\\??\\UNC\\server\\share\\bin.exe", "\\\\server\\share\\bin.exe"],
+		["//?/C:/omp/bin.exe", "C:/omp/bin.exe"],
+		["//?/UNC/server/share/bin.exe", "//server/share/bin.exe"],
+		["\\\\?\\Volume{123}\\bin.exe", "\\\\?\\Volume{123}\\bin.exe"],
+	])("normalizes only portable Windows device spelling %s", (input, expected) => {
+		expect(stripWindowsExtendedLengthPrefix(input, "win32")).toBe(expected);
+	});
+
 	it("leaves non-Windows paths unchanged", () => {
 		const path = "\\\\?\\C:\\Users\\Shi Xin\\omp.exe";
-		expect(stripWindowsExtendedLengthPathPrefix(path, "linux")).toBe(path);
+		expect(stripWindowsExtendedLengthPrefix(path, "linux")).toBe(path);
 	});
 });
 

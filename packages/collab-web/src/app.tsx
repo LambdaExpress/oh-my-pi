@@ -23,7 +23,7 @@ const NAME_KEY = "omp.collab.name";
 const CONTROL_KEY = "omp.collab.control";
 
 /**
- * `control`: joined a core-mode control room (session sidebar). The control
+ * `control`: joined a desktop control room (session sidebar). The control
  * client lives in state so the sidebar keeps receiving `ctrl-sessions`
  * broadcasts while a session is open. `sessionId` is the authoritative id
  * supplied by that session's directed `ctrl-session` reply.
@@ -93,6 +93,27 @@ export function App(): ReactNode {
 	const [connectError, setConnectError] = useState<string | null>(null);
 	const credsRef = useRef<Creds | null>(null);
 	const [controlFlow] = useState(() => new ControlSessionFlow());
+	const stateRef = useRef<AppState>(null);
+	const replaceState = useCallback((next: AppState): void => {
+		const previous = stateRef.current;
+		stateRef.current = next;
+		if (previous?.kind === "control") {
+			const nextSession = next?.kind === "control" ? next.session : null;
+			if (previous.session !== nextSession) previous.session?.close();
+		}
+		if (previous?.client !== next?.client) previous?.client.close();
+		setAppState(next);
+	}, []);
+	useEffect(
+		() => () => {
+			controlFlow.deactivate()?.close();
+			const current = stateRef.current;
+			stateRef.current = null;
+			current?.client.close();
+			if (current?.kind === "control") current.session?.close();
+		},
+		[controlFlow],
+	);
 
 	/** Open a session room from the control sidebar; the control client stays connected. */
 	const openSessionLink = useCallback(
@@ -111,13 +132,9 @@ export function App(): ReactNode {
 			if (initialPrompt) sendInitialPromptWhenLive(next, initialPrompt);
 			credsRef.current = { link, name: storedName() };
 			window.location.hash = link;
-			setAppState(prev => {
-				if (prev?.kind === "session") prev.client.close();
-				if (prev?.kind === "control") prev.session?.close();
-				return { kind: "control", client: ctrl, session: next, sessionId };
-			});
+			replaceState({ kind: "control", client: ctrl, session: next, sessionId });
 		},
-		[controlFlow],
+		[controlFlow, replaceState],
 	);
 
 	/** Directed `ctrl-session` reply: honored only when it matches a pending op. */
@@ -164,11 +181,7 @@ export function App(): ReactNode {
 				window.location.hash = link;
 				controlFlow.activate(ctrl)?.close();
 				setControlPending(false);
-				setAppState(prev => {
-					if (prev?.kind === "session") prev.client.close();
-					if (prev?.kind === "control") prev.session?.close();
-					return { kind: "control", client: ctrl, session: null, sessionId: null };
-				});
+				replaceState({ kind: "control", client: ctrl, session: null, sessionId: null });
 				return;
 			}
 
@@ -189,26 +202,18 @@ export function App(): ReactNode {
 			// A plain session deep link replaces any active control room.
 			controlFlow.deactivate()?.close();
 			setControlPending(false);
-			setAppState(prev => {
-				if (prev?.kind === "session") prev.client.close();
-				if (prev?.kind === "control") prev.session?.close();
-				return { kind: "session", client: next };
-			});
+			replaceState({ kind: "session", client: next });
 		},
-		[controlFlow, handleCtrlSession],
+		[controlFlow, handleCtrlSession, replaceState],
 	);
 
 	const leave = useCallback((): void => {
 		const control = controlFlow.deactivate();
 		setControlPending(false);
-		setAppState(prev => {
-			prev?.client.close();
-			if (prev?.kind === "control") prev.session?.close();
-			return null;
-		});
+		replaceState(null);
 		control?.close();
 		history.replaceState(null, "", window.location.pathname + window.location.search);
-	}, [controlFlow]);
+	}, [controlFlow, replaceState]);
 
 	/** Control mode: return from a session view to the sidebar. */
 	const backToSessions = useCallback((): void => {
@@ -220,12 +225,8 @@ export function App(): ReactNode {
 			return;
 		}
 		ctrl.sendList();
-		setAppState(prev => {
-			if (prev?.kind === "session") prev.client.close();
-			if (prev?.kind === "control") prev.session?.close();
-			return { kind: "control", client: ctrl, session: null, sessionId: null };
-		});
-	}, [controlFlow, leave]);
+		replaceState({ kind: "control", client: ctrl, session: null, sessionId: null });
+	}, [controlFlow, leave, replaceState]);
 
 	const rejoin = useCallback((): void => {
 		const creds = credsRef.current;
@@ -498,6 +499,7 @@ function Session({ client, onLeave, onRejoin, onBack }: SessionProps): ReactNode
 							streamDone={snap.streamDone}
 							activeTools={snap.activeTools}
 							working={snap.working}
+							runActive={snap.runActive}
 							host={toolHost}
 							phase={snap.phase}
 						/>

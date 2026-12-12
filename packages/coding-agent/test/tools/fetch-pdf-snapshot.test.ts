@@ -7,7 +7,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { fetchReadUrl, materializeReadUrlToFile } from "@oh-my-pi/pi-coding-agent/tools/fetch";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { loadPage } from "@oh-my-pi/pi-coding-agent/web/scrapers/types";
+import * as webRead from "@oh-my-pi/pi-coding-agent/web/read";
 import * as scraperUtils from "@oh-my-pi/pi-coding-agent/web/scrapers/utils";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -22,9 +22,9 @@ function makeSession(cwd: string): ToolSession {
 		getSessionFile: () => path.join(cwd, "session.jsonl"),
 		getSessionSpawns: () => null,
 		getArtifactsDir: () => artifactsDir,
-		allocateOutputArtifact: async tool => {
+		allocateOutputArtifact: async () => {
 			const id = String(nextArtifact++);
-			return { id, path: path.join(artifactsDir, `${id}.${tool}.log`) };
+			return { id, path: path.join(artifactsDir, `${id}.read.log`) };
 		},
 		settings: Settings.isolated({ "fetch.enabled": true }),
 	};
@@ -155,13 +155,15 @@ describe("remote PDF response snapshots", () => {
 
 	it("rejects a successful HTML error response at a PDF URL and allows a later valid response", async () => {
 		let valid = false;
-		const base = serve(() =>
-			valid
+		let requests = 0;
+		const base = serve(() => {
+			requests++;
+			return valid
 				? new Response(PDF_BYTES, { headers: { "content-type": "application/pdf" } })
 				: new Response("<html><body>upstream unavailable</body></html>", {
 						headers: { "content-type": "text/html" },
-					}),
-		);
+					});
+		});
 		const convert = vi
 			.spyOn(scraperUtils, "convertWithMarkit")
 			.mockResolvedValue({ ok: true, content: "Valid PDF text" });
@@ -171,9 +173,12 @@ describe("remote PDF response snapshots", () => {
 		await expect(tool.execute("pdf-html-failure", { path: `${base}/book.pdf:5000-5010` })).rejects.toThrow(
 			"PDF header",
 		);
+		expect(requests).toBe(1);
 		expect(convert).not.toHaveBeenCalled();
 		valid = true;
 		expect((await fetchReadUrl(session, { path: `${base}/book.pdf` })).content).toBe("Valid PDF text");
+		expect(requests).toBe(2);
+		expect(convert).toHaveBeenCalledTimes(1);
 	});
 
 	it("does not cache extraction errors or replace a successful snapshot with later failures", async () => {
@@ -230,25 +235,48 @@ describe("remote PDF response snapshots", () => {
 		expect(requests).toBe(2);
 	});
 
-	it("reports a PDF response without content instead of indexing its metadata", async () => {
-		const base = serve(() => new Response(null, { status: 204 }));
-		const tool = new ReadTool(makeSession(testDir));
+	it("reports a PDF response without content and allows a later valid response", async () => {
+		let valid = false;
+		let requests = 0;
+		const base = serve(() => {
+			requests++;
+			return valid
+				? new Response(PDF_BYTES, { headers: { "content-type": "application/pdf" } })
+				: new Response(null, { status: 204 });
+		});
+		const convert = vi
+			.spyOn(scraperUtils, "convertWithMarkit")
+			.mockResolvedValue({ ok: true, content: "Recovered PDF text" });
+		const session = makeSession(testDir);
+		const tool = new ReadTool(session);
 
 		await expect(tool.execute("pdf-no-content", { path: `${base}/empty.pdf:5000-5010` })).rejects.toThrow(
 			"HTTP 204 No Content",
 		);
+		expect(requests).toBe(1);
+		expect(convert).not.toHaveBeenCalled();
+		valid = true;
+		expect((await fetchReadUrl(session, { path: `${base}/empty.pdf` })).content).toBe("Recovered PDF text");
+		expect(requests).toBe(2);
+		expect(convert).toHaveBeenCalledTimes(1);
 	});
 
 	it("does not expose capped binary bytes as a successful PDF response", async () => {
 		const base = serve(() => new Response(PDF_BYTES, { headers: { "content-type": "application/pdf" } }));
-		const response = await loadPage(`${base}/capped.pdf`, {
+		const response = await webRead.readUrl(`${base}/capped.pdf`, {
+			raw: true,
+			browser: false,
 			maxBytes: 8,
-			binaryBodyForContentType: mime => mime === "application/pdf",
 		});
 
-		expect(response.ok).toBe(false);
-		expect(response.error).toBe("Response body exceeds 8 bytes");
-		expect(response.binary).toBeUndefined();
+		expect(response.truncated).toBe(true);
+		expect(Buffer.from(response.bytes ?? [])).toEqual(PDF_BYTES.subarray(0, 8));
+		vi.spyOn(webRead, "readUrl").mockResolvedValue(response);
+		const convert = vi.spyOn(scraperUtils, "convertWithMarkit");
+		await expect(fetchReadUrl(makeSession(testDir), { path: `${base}/capped.pdf`, raw: true })).rejects.toThrow(
+			/exceeds|incomplete|truncated/i,
+		);
+		expect(convert).not.toHaveBeenCalled();
 	});
 
 	it("evicts old PDF snapshots instead of retaining unbounded session content", async () => {

@@ -15,11 +15,11 @@ import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
 const powershellBefore = await fs.readFile(
-	new URL("../../../crates/pi-edit/tests/fixtures/syntax/powershell-before.ps1", import.meta.url),
+	new URL("../../../crates/edit/tests/fixtures/syntax/powershell-before.ps1", import.meta.url),
 	"utf8",
 );
 const powershellAfter = await fs.readFile(
-	new URL("../../../crates/pi-edit/tests/fixtures/syntax/powershell-after.ps1", import.meta.url),
+	new URL("../../../crates/edit/tests/fixtures/syntax/powershell-after.ps1", import.meta.url),
 	"utf8",
 );
 

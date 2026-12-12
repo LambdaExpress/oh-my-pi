@@ -1,10 +1,10 @@
-import { afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import { loadCapability, reset as resetCapabilities } from "@oh-my-pi/pi-coding-agent/capability";
 import { type SSHHost, sshCapability } from "@oh-my-pi/pi-coding-agent/capability/ssh";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import "@oh-my-pi/pi-coding-agent/tools/local-renderers";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
+import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { SessionSshConfig, SessionSshConfigMutation } from "@oh-my-pi/pi-coding-agent/session/session-ssh-config";
 import { addSSHHost, updateSSHHost } from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
 import { loadEffectiveSshHosts } from "@oh-my-pi/pi-coding-agent/ssh/host-registry";
@@ -13,14 +13,18 @@ import {
 	type SshSessionParams,
 	type SshSessionToolDetails,
 	SshSessionTool,
-	sshSessionToolRenderer,
 } from "@oh-my-pi/pi-coding-agent/tools/ssh-session";
-import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { TUI } from "@oh-my-pi/pi-tui";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { quotePosixArgument } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { getSSHConfigPath, TempDir } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../tui/test/virtual-terminal";
+import { printRows } from "../src/ui/print-rows";
+import { ToolBlock, type ToolCall } from "../src/ui/transcript/tool-block";
+import { toolCall, toolCallText } from "./helpers/tool-text";
 
 const SENTINEL = "session-ssh-password-sentinel";
+const originalTheme = currentTheme();
+const commandCwds = new Set<string>();
+const calls = new Set<ToolCall>();
 
 interface Harness {
 	configs: Map<string, SessionSshConfig>;
@@ -38,7 +42,9 @@ function createHarness(cwd: string): Harness {
 		hasUI: false,
 		settings: Settings.isolated({ "compaction.enabled": false }),
 		getSessionFile: () => null,
+		getSessionId: () => cwd,
 		getSessionSpawns: () => "*",
+		timedPromotion: false,
 		getSessionSshConfigs: () => configs,
 		mutateSessionSshConfig: async mutation => {
 			mutations.push(structuredClone(mutation));
@@ -59,44 +65,51 @@ async function execute(harness: Harness, params: SshSessionParams) {
 	return harness.tool.execute(crypto.randomUUID(), params);
 }
 
-function createDeviceWriter(harness: Harness): WriteTool {
+function createCommandHost(harness: Harness): BashTool {
 	const { session, tool } = harness;
-	session.xdev = {
+	session.toolCommands = {
 		tools: new Map([[tool.name, tool]]),
 		mountedNames: new Set([tool.name]),
 		builtInNames: new Set([tool.name]),
 		isActive: () => false,
 	};
-	return new WriteTool(session);
+	session.isToolActive = name => name === "bash";
+	commandCwds.add(session.cwd);
+	return new BashTool(session);
 }
 
-async function executeDevice(writer: WriteTool, params: SshSessionParams) {
-	const result = await writer.execute(crypto.randomUUID(), {
-		path: "xd://ssh_session",
-		content: JSON.stringify(params),
+async function executeCommand(host: BashTool, params: SshSessionParams) {
+	const result = await host.execute(crypto.randomUUID(), {
+		command: `ssh_session --json ${quotePosixArgument(JSON.stringify(params))}`,
+		timeout: 0,
 	});
-	expect(result.isError).toBeUndefined();
+	expect(result.isError).not.toBe(true);
+	const dispatch = result.details?.toolCommands?.find(dispatch => dispatch.tool === "ssh_session");
+	expect(dispatch?.exitCode).toBe(0);
 	return {
 		content: result.content,
-		details: result.details?.xdev?.inner as SshSessionToolDetails | undefined,
+		details: dispatch?.inner as SshSessionToolDetails | undefined,
 	};
 }
 
-beforeAll(async () => {
-	await initTheme(false);
-});
+beforeAll(() => initTheme());
+afterAll(() => setCurrentTheme(originalTheme));
 
 afterEach(() => {
+	for (const call of calls) call.dispose();
+	calls.clear();
+	for (const cwd of commandCwds) releaseShellSessions(cwd);
+	commandCwds.clear();
 	resetCapabilities();
 });
 
 describe("ssh_session tool", () => {
-	it("treats nullable create fields as omitted through the write device path", async () => {
+	it("treats nullable create fields as omitted through the mounted command", async () => {
 		const tempDir = TempDir.createSync("@pi-ssh-session-device-null-create-");
 		try {
 			const harness = createHarness(tempDir.path());
-			const writer = createDeviceWriter(harness);
-			const empty = await executeDevice(writer, {
+			const writer = createCommandHost(harness);
+			const empty = await executeCommand(writer, {
 				op: "create",
 				name: "empty",
 				host: "203.0.113.10",
@@ -112,7 +125,7 @@ describe("ssh_session tool", () => {
 			expect(empty.details?.host).toEqual({ name: "empty", host: "203.0.113.10", hasPassword: false });
 			expect(empty.details?.changedFields).toEqual(["host"]);
 
-			const created = await executeDevice(writer, {
+			const created = await executeCommand(writer, {
 				op: "create",
 				name: "direct",
 				host: "203.0.113.11",
@@ -133,8 +146,8 @@ describe("ssh_session tool", () => {
 			});
 			expect(created.details?.changedFields).not.toContain("proxy_jump");
 
-			await executeDevice(writer, { op: "update", name: "direct", proxy_jump: "relay.example" });
-			await executeDevice(writer, { op: "update", name: "direct", port: null, proxy_jump: null });
+			await executeCommand(writer, { op: "update", name: "direct", proxy_jump: "relay.example" });
+			await executeCommand(writer, { op: "update", name: "direct", port: null, proxy_jump: null });
 			expect(harness.configs.get("direct")?.config).toEqual({
 				host: "203.0.113.11",
 				username: "deploy",
@@ -147,12 +160,12 @@ describe("ssh_session tool", () => {
 		}
 	});
 
-	it("clears a device-stored password while setting a key and preserves omitted fields", async () => {
+	it("clears a command-stored password while setting a key and preserves omitted fields", async () => {
 		const tempDir = TempDir.createSync("@pi-ssh-session-device-password-");
 		try {
 			const harness = createHarness(tempDir.path());
-			const writer = createDeviceWriter(harness);
-			await executeDevice(writer, {
+			const writer = createCommandHost(harness);
+			await executeCommand(writer, {
 				op: "create",
 				name: "prod",
 				host: "203.0.113.10",
@@ -160,12 +173,12 @@ describe("ssh_session tool", () => {
 				port: 2222,
 				description: "production",
 			});
-			const passwordSet = await executeDevice(writer, { op: "update", name: "prod", password: SENTINEL });
+			const passwordSet = await executeCommand(writer, { op: "update", name: "prod", password: SENTINEL });
 			expect(passwordSet.details?.host?.hasPassword).toBe(true);
 			expect(JSON.stringify(passwordSet)).not.toContain(SENTINEL);
 
-			await executeDevice(writer, { op: "update", name: "prod", username: "ops" });
-			const keyOnly = await executeDevice(writer, { op: "update", name: "prod", key_path: "C:/keys/previous" });
+			await executeCommand(writer, { op: "update", name: "prod", username: "ops" });
+			const keyOnly = await executeCommand(writer, { op: "update", name: "prod", key_path: "C:/keys/previous" });
 			expect(keyOnly.details?.host?.hasPassword).toBe(true);
 			expect(harness.configs.get("prod")?.config).toEqual({
 				host: "203.0.113.10",
@@ -176,7 +189,7 @@ describe("ssh_session tool", () => {
 				keyPath: "C:/keys/previous",
 			});
 
-			const cleared = await executeDevice(writer, {
+			const cleared = await executeCommand(writer, {
 				op: "update",
 				name: "prod",
 				password: null,
@@ -203,7 +216,7 @@ describe("ssh_session tool", () => {
 			});
 			expect(cleared.details?.changedFields).toEqual(["key_path", "password"]);
 
-			const listed = await executeDevice(writer, { op: "list" });
+			const listed = await executeCommand(writer, { op: "list" });
 			expect(listed.details?.hosts).toEqual([clearedHost]);
 			expect(JSON.stringify(listed)).not.toContain(SENTINEL);
 		} finally {
@@ -211,12 +224,12 @@ describe("ssh_session tool", () => {
 		}
 	});
 
-	it("clears every declared nullable SSH field through the write device path", async () => {
+	it("clears every declared nullable SSH field through the mounted command", async () => {
 		const tempDir = TempDir.createSync("@pi-ssh-session-device-clear-");
 		try {
 			const harness = createHarness(tempDir.path());
-			const writer = createDeviceWriter(harness);
-			await executeDevice(writer, {
+			const writer = createCommandHost(harness);
+			await executeCommand(writer, {
 				op: "create",
 				name: "prod",
 				host: "203.0.113.10",
@@ -227,7 +240,7 @@ describe("ssh_session tool", () => {
 				compat: true,
 				proxy_jump: "relay.example",
 			});
-			const cleared = await executeDevice(writer, {
+			const cleared = await executeCommand(writer, {
 				op: "update",
 				name: "prod",
 				username: null,
@@ -240,7 +253,7 @@ describe("ssh_session tool", () => {
 			});
 			expect(harness.configs.get("prod")?.config).toEqual({ host: "203.0.113.10" });
 			expect(cleared.details?.host).toEqual({ name: "prod", host: "203.0.113.10", hasPassword: false });
-			const listed = await executeDevice(writer, { op: "list" });
+			const listed = await executeCommand(writer, { op: "list" });
 			expect(listed.details?.hosts).toEqual([{ name: "prod", host: "203.0.113.10", hasPassword: false }]);
 		} finally {
 			tempDir.removeSync();
@@ -555,7 +568,7 @@ describe("ssh_session tool", () => {
 		}
 	});
 
-	it("replaces the pending create row with one completed result row", async () => {
+	it("merges pending and completed create presentations into one password-free card", async () => {
 		const tempDir = TempDir.createSync("@pi-ssh-session-render-");
 		try {
 			const harness = createHarness(tempDir.path());
@@ -567,24 +580,26 @@ describe("ssh_session tool", () => {
 				port: 24314,
 				password: SENTINEL,
 			} satisfies SshSessionParams;
-			const component = new ToolExecutionComponent(
-				"ssh_session",
-				args,
-				{},
-				undefined,
-				new TUI(new VirtualTerminal(300, 10)),
+			const call = toolCall({ name: "ssh_session", args });
+			calls.add(call);
+			const pendingRows = printRows(() => ToolBlock({ call }), 300).filter(
+				row => Bun.stripANSI(row).trim().length > 0,
 			);
-
-			const pendingRows = component.render(300).filter(row => Bun.stripANSI(row).trim().length > 0);
-			expect(pendingRows).toHaveLength(1);
-			component.updateResult(await execute(harness, args), false);
-			const completedRows = component.render(300).filter(row => Bun.stripANSI(row).trim().length > 0);
+			const endpoint = `${args.username}@${args.host}:${args.port}`;
+			const pending = Bun.stripANSI(pendingRows.join("\n"));
+			expect(pendingRows.filter(row => row.includes(harness.tool.label))).toHaveLength(1);
+			expect(pending.split(endpoint)).toHaveLength(2);
+			expect(pending).not.toContain(SENTINEL);
+			call.updateResult(await execute(harness, args), false);
+			const completedRows = printRows(() => ToolBlock({ call }), 300).filter(
+				row => Bun.stripANSI(row).trim().length > 0,
+			);
 			const rendered = Bun.stripANSI(completedRows.join("\n"));
 
-			expect(completedRows).toHaveLength(1);
+			expect(completedRows.filter(row => row.includes(harness.tool.label))).toHaveLength(1);
 			expect(completedRows).not.toEqual(pendingRows);
 			expect(rendered).toContain(args.name);
-			expect(rendered).toContain(`${args.username}@${args.host}:${args.port}`);
+			expect(rendered.split(endpoint)).toHaveLength(2);
 			expect(rendered).not.toContain(SENTINEL);
 		} finally {
 			tempDir.removeSync();
@@ -603,12 +618,13 @@ describe("ssh_session tool", () => {
 			};
 			const approvalDetails = JSON.stringify(harness.tool.formatApprovalDetails?.(args));
 			expect(approvalDetails).not.toContain(SENTINEL);
-			const callRows = sshSessionToolRenderer.renderCall(args, {} as never, theme).render(100);
-			const renderedCall = Bun.stripANSI(callRows.join("\n"));
+			const call = toolCall({ name: "ssh_session", args });
+			calls.add(call);
+			const renderedCall = toolCallText(call, 100);
 			expect(renderedCall).not.toContain(SENTINEL);
 			const result = await execute(harness, args);
-			const resultRows = sshSessionToolRenderer.renderResult(result, {} as never, theme).render(100);
-			const renderedResult = Bun.stripANSI(resultRows.join("\n"));
+			call.updateResult(result, false);
+			const renderedResult = toolCallText(call, 100);
 			expect(renderedResult).not.toContain(SENTINEL);
 			expect(JSON.stringify(result)).not.toContain(SENTINEL);
 			let errorText = "";
@@ -618,6 +634,13 @@ describe("ssh_session tool", () => {
 				errorText = error instanceof Error ? error.message : String(error);
 			}
 			expect(errorText).not.toContain(SENTINEL);
+			const errorCall = toolCall({
+				name: "ssh_session",
+				args,
+				result: { content: [{ type: "text", text: errorText }], isError: true },
+			});
+			calls.add(errorCall);
+			expect(toolCallText(errorCall, 100)).not.toContain(SENTINEL);
 
 			const proxyArgs: SshSessionParams = {
 				op: "create",
@@ -628,11 +651,13 @@ describe("ssh_session tool", () => {
 			expect(JSON.stringify(harness.tool.formatApprovalDetails?.(proxyArgs))).toContain(
 				"bastion@jump.example:2200,backup.example",
 			);
-			const proxyCallRows = sshSessionToolRenderer.renderCall(proxyArgs, {} as never, theme).render(100);
-			expect(Bun.stripANSI(proxyCallRows.join("\n"))).toContain("bastion@jump.example:2200,backup.example");
+			const proxyCall = toolCall({ name: "ssh_session", args: proxyArgs });
+			calls.add(proxyCall);
+			expect(toolCallText(proxyCall, 100)).toContain(`${proxyArgs.name}: ${proxyArgs.host}`);
 			const proxyResult = await execute(harness, proxyArgs);
-			const proxyResultRows = sshSessionToolRenderer.renderResult(proxyResult, {} as never, theme).render(100);
-			expect(Bun.stripANSI(proxyResultRows.join("\n"))).toContain("bastion@jump.example:2200,backup.example");
+			expect(proxyResult.details?.host?.proxyJump).toBe(proxyArgs.proxy_jump ?? undefined);
+			proxyCall.updateResult(proxyResult, false);
+			expect(toolCallText(proxyCall, 100)).toContain(`${proxyArgs.name}: ${proxyArgs.host}`);
 		} finally {
 			tempDir.removeSync();
 		}

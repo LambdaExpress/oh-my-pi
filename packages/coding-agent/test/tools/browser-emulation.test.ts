@@ -1,55 +1,29 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
-import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
-import { freezeTabsForOwner, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import { freezeTabsForOwner } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { chromiumAvailable } from "./chromium-probe";
+import { browserInvoker, browserValue, cleanUpBrowser, managedChromiumSession } from "../helpers/ucodingagen7";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 const OWNER_ID = "browser-emulation-test-owner";
-const session: ToolSession = {
-	cwd: process.cwd(),
-	hasUI: false,
-	getSessionFile: () => null,
-	getSessionSpawns: () => "*",
-	getSessionId: () => OWNER_ID,
-	settings: Settings.isolated({
-		"browser.enabled": true,
-		"browser.headless": true,
-		"browser.cmux": false,
-		"browser.tern": false,
-		"tools.maxTimeout": 0,
-	}),
-};
-const prelude = createBrowserPrelude(session);
-const context = { session, toolCallId: "browser-emulation-test" };
+const session: ToolSession = managedChromiumSession(process.cwd(), { getEvalKernelOwnerId: () => OWNER_ID });
+const invoke = browserInvoker(session, "browser-emulation");
 let server: Bun.Server<undefined>;
 let pageUrl = "";
 
-async function invoke(parameters: unknown) {
-	return await prelude.invoke(parameters, context);
-}
-
-function valueFrom(result: { details?: Record<string, unknown> }): unknown {
-	return result.details?.value;
-}
-
 async function call(method: string, args: unknown[] = []): Promise<unknown> {
-	const result = await invoke({ action: "call", name: "emulation", chain: [{ method, args }] });
-	return valueFrom(result as { details?: Record<string, unknown> });
+	return browserValue(await invoke({ action: "call", name: "emulation", chain: [{ method, args }] }));
 }
 
 async function run(code: string): Promise<unknown> {
 	const result = await invoke({ action: "run", name: "emulation", code });
-	return valueFrom(result as { details?: Record<string, unknown> });
+	return browserValue(result);
 }
 
-beforeAll(async () => {
+beforeAll(() => {
 	server = Bun.serve({
 		hostname: "127.0.0.1",
-		port: await findFreeCdpPort(),
+		port: 0,
 		fetch(request) {
 			const url = new URL(request.url);
 			if (url.pathname === "/headers") {
@@ -81,19 +55,14 @@ beforeAll(async () => {
 
 afterAll(async () => {
 	server?.stop(true);
-	await releaseAllTabs({ kill: true });
-	await disposeAllVmContexts();
+	await cleanUpBrowser();
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser device, network, media, and clipboard emulation", () => {
 	it("preserves mobile viewport options on open and reuse while retaining the scale alias", async () => {
 		const name = `mobile-open-${crypto.randomUUID()}`;
 		const evaluate = async (code: string) =>
-			valueFrom(
-				(await invoke({ action: "call", name, chain: [{ method: "evaluate", args: [code] }] })) as {
-					details?: Record<string, unknown>;
-				},
-			);
+			browserValue(await invoke({ action: "call", name, chain: [{ method: "evaluate", args: [code] }] }));
 		const dimensions =
 			"({ width:innerWidth, height:innerHeight, ratio:devicePixelRatio, touch:navigator.maxTouchPoints > 0 })";
 		await invoke({

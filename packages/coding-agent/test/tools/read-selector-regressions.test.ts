@@ -5,10 +5,9 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -31,8 +30,8 @@ function createSession(root: string): ToolSession {
 		localProtocolOptions: { getArtifactsDir: () => artifactsDir, getSessionId: () => "read-selectors" },
 		allocateOutputArtifact: async () => {
 			const id = String(artifactId++);
-			await fs.mkdir(artifactsDir, { recursive: true });
-			return { id, path: path.join(artifactsDir, `${id}.read.log`) };
+			await fs.mkdir(path.join(artifactsDir, "local"), { recursive: true });
+			return { id, path: path.join(artifactsDir, "local", `${id}.log`) };
 		},
 		settings: Settings.isolated({ "read.summarize.enabled": false }),
 	};
@@ -68,14 +67,16 @@ describe("read selector resource boundaries", () => {
 		expect(textOf(selected)).not.toContain("after");
 		expect(textOf(selected)).not.toMatch(/\d+:\d+:/);
 		expect(selected.details?.totalLines).toBe(block.length);
-		const expected = `${block[1]}\n\n…\n\n${block.at(-1)}`;
+		const expected = `${block[1]}\n${block.at(-1)}\n`;
 		for (const selector of ["raw:2-2,-1", "2-2,-1:raw"]) {
 			expect(textOf(await tool.execute(selector, { path: `conflict://1:${selector}` }))).toBe(expected);
 		}
 		const scoped = await tool.execute("conflict-scoped-tail", { path: "conflict://1/ours:raw:-1" });
-		expect(textOf(scoped)).toBe("ours-two");
+		expect(textOf(scoped)).toBe("ours-two\n");
 		expect(scoped.details?.displayContent?.lineNumbers).toEqual([5]);
-		expect(textOf(await tool.execute("conflict-bare-raw", { path: "conflict://1:raw" }))).toBe(block.join("\n"));
+		expect(textOf(await tool.execute("conflict-bare-raw", { path: "conflict://1:raw" }))).toBe(
+			`${block.join("\n")}\n`,
+		);
 		await expect(tool.execute("conflict-invalid-range", { path: "conflict://1:raw:-3-1" })).rejects.toThrow(
 			"Invalid selector",
 		);
@@ -97,13 +98,13 @@ describe("read selector resource boundaries", () => {
 				const absolute = await tool.execute(`absolute-${member}`, { path: `${archivePath}:${member}` });
 				expect(located.content).toEqual(absolute.content);
 				expect(located.details?.isDirectory).toBe(absolute.details?.isDirectory);
-				expect(located.details?.resolvedPath).toBe(archivePath);
+				expect(located.details?.resolvedPath).toBe(absolute.details?.resolvedPath);
 			}
 			const directory = await tool.execute("local-archive-directory", { path: `${url}:project/package/` });
 			expect(textOf(directory)).toContain("setup.py");
 			for (const selector of ["raw:2-2,-1", "2-2,-1:raw"]) {
 				const result = await tool.execute(`local-${selector}`, { path: `${url}:project/tasks.py:${selector}` });
-				expect(textOf(result)).toBe("first()\r\n\n…\n\nlast()\r\n");
+				expect(textOf(result)).toBe("first()\r\nlast()\r\n");
 				expect(result.details?.meta?.source).toEqual({ type: "internal", value: `${url}:project/tasks.py` });
 			}
 		},
@@ -124,7 +125,7 @@ describe("read selector resource boundaries", () => {
 		const tool = wrapToolWithMetaNotice(new ReadTool(session));
 		for (let index = 0; index < 4; index++) {
 			const result = await tool.execute(`raw-exact-${index}`, { path: "notes.md:2-2:raw" });
-			expect(textOf(result)).toBe("second\r");
+			expect(textOf(result)).toBe("second\r\n");
 			expect(result.details?.meta?.truncation).toBeUndefined();
 			expect(result.details?.totalLines).toBe(lines.length);
 		}
@@ -151,29 +152,15 @@ describe("read selector resource boundaries", () => {
 		},
 	);
 
-	it("ranges actual mounted xd:// docs without treating selectors as tool names", async () => {
-		const read = new ReadTool(session);
-		const mounted = new EvalTool(session);
-		session.xdev = {
-			tools: new Map<string, Tool>([[mounted.name, mounted]]),
-			mountedNames: new Set([mounted.name]),
-			builtInNames: new Set([mounted.name]),
-			isActive: () => false,
-		};
-		const tool = wrapToolWithMetaNotice(read);
-		const whole = await tool.execute("read-device-docs", { path: "xd://eval:raw" });
+	it("ranges real help:// docs without treating a selector as a topic", async () => {
+		const tool = wrapToolWithMetaNotice(new ReadTool(session));
+		const registeredTool: Tool = tool;
+		session.getToolByName = name => (name === "read" ? registeredTool : undefined);
+		const whole = await tool.execute("docs", { path: "help://read/sources:raw" });
 		const docs = textOf(whole);
 		const lines = docs.split("\n");
-		expect(docs).toContain("# eval");
-		expect(docs).toContain("type Args");
-		const expected = `${lines.slice(0, 3).join("\n")}\n\n…\n\n${lines.slice(-2).join("\n")}`;
-		for (const selector of ["raw:1-3,-2", "1-3,-2:raw"]) {
-			expect(textOf(await tool.execute(selector, { path: `xd://eval:${selector}` }))).toBe(expected);
-		}
-		const range = await tool.execute("device-doc-range", { path: "xd://eval:2-4" });
-		expect(range.details?.displayContent?.text).toBe(lines.slice(1, 4).join("\n"));
-		expect(range.details?.totalLines).toBe(lines.length);
-		expect(session.editStore).toBeUndefined();
+		const expected = lines.slice(0, 3).join("\n") + "\n";
+		expect(textOf(await tool.execute("doc-range", { path: "help://read/sources:raw:1-3" }))).toBe(expected);
 	});
 
 	it("preserves a compact oversized JSON query in an artifact and returns a nonempty byte-capped preview", async () => {
@@ -189,9 +176,9 @@ describe("read selector resource boundaries", () => {
 		expect(preview).not.toContain("\uFFFD");
 		const artifactId = result.details?.meta?.truncation?.artifactId;
 		expect(artifactId).toBeDefined();
-		expect(textOf(result)).toContain(`artifact://${artifactId}`);
-		expect(await Bun.file(path.join(root, "artifacts", `${artifactId}.read.log`)).text()).toBe(expected);
-		const recovered = await tool.execute("recover-compact-query", { path: `artifact://${artifactId}:raw:1-3000` });
+		expect(textOf(result)).toContain(`local://${artifactId}.log`);
+		expect(await Bun.file(path.join(root, "artifacts", "local", `${artifactId}.log`)).text()).toBe(expected);
+		const recovered = await tool.execute("recover-compact-query", { path: `local://${artifactId}.log:raw:1-3000` });
 		expect(textOf(recovered)).toBe(expected);
 		expect(result.details?.meta?.truncation?.outputBytes).toBe(Buffer.byteLength(preview, "utf-8"));
 	});

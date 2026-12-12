@@ -4,13 +4,16 @@
  * Handles `omp q`/`omp web-search` subcommands for testing web search models.
  */
 
-import { APP_NAME, getProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Settings } from "../config/settings";
 import { t } from "../i18n";
-import { initTheme, theme } from "@oh-my-pi/pi-tui/theme";
-import { renderSearchResult } from "@oh-my-pi/pi-tui/tools/web-search";
 import { runSearchQuery, type SearchQueryParams } from "../web/search/index";
+import { initTheme } from "../ui/theme/service";
+import { printRows } from "../ui/print-rows";
+import "../ui/styles/tools";
+import "../ui/tools";
+import { ToolBlock, ToolCall } from "../ui/transcript/tool-block";
 
 export interface SearchCommandArgs {
 	query: string;
@@ -21,46 +24,6 @@ export interface SearchCommandArgs {
 }
 
 const RECENCY_OPTIONS: SearchCommandArgs["recency"][] = ["day", "week", "month", "year"];
-
-/**
- * Parse web search subcommand arguments.
- * Returns undefined if not a web search command.
- */
-export function parseSearchArgs(args: string[]): SearchCommandArgs | undefined {
-	if (args.length === 0 || (args[0] !== "q" && args[0] !== "web-search")) {
-		return undefined;
-	}
-
-	const result: SearchCommandArgs = {
-		query: "",
-		expanded: true,
-	};
-
-	const positional: string[] = [];
-
-	for (let i = 1; i < args.length; i++) {
-		const arg = args[i];
-		if (arg === "--model") {
-			result.model = args[++i];
-		} else if (arg.startsWith("--model=")) {
-			result.model = arg.slice("--model=".length);
-		} else if (arg === "--recency") {
-			result.recency = args[++i] as SearchCommandArgs["recency"];
-		} else if (arg === "--limit" || arg === "-l") {
-			result.limit = Number.parseInt(args[++i], 10);
-		} else if (arg === "--compact") {
-			result.expanded = false;
-		} else if (!arg.startsWith("-")) {
-			positional.push(arg);
-		}
-	}
-
-	if (positional.length > 0) {
-		result.query = positional.join(" ");
-	}
-
-	return result;
-}
 
 export async function runSearchCommand(cmd: SearchCommandArgs): Promise<void> {
 	if (!cmd.query) {
@@ -83,7 +46,7 @@ export async function runSearchCommand(cmd: SearchCommandArgs): Promise<void> {
 
 	await Settings.init({ cwd: getProjectDir() });
 
-	await initTheme();
+	initTheme();
 
 	const params: SearchQueryParams = {
 		query: cmd.query,
@@ -93,44 +56,16 @@ export async function runSearchCommand(cmd: SearchCommandArgs): Promise<void> {
 	};
 
 	const result = await runSearchQuery(params);
-	const component = renderSearchResult(result, { expanded: cmd.expanded, isPartial: false }, theme, {
-		query: cmd.query,
-		maxAnswerLines: cmd.expanded ? undefined : 6,
-	});
+	const call = new ToolCall({ id: "web-search", name: "web_search", args: params });
+	call.setExpanded(cmd.expanded);
+	call.setExecutionStarted();
+	call.updateResult(result, false);
+	call.seal();
 
 	const width = Math.max(60, process.stdout.columns ?? 100);
-	process.stdout.write(`${component.render(width).join("\n")}\n`);
+	process.stdout.write(`${printRows(() => ToolBlock({ call }), width).join("\n")}\n`);
 
 	if (result.details?.error) {
 		process.exitCode = 1;
 	}
-}
-
-export function printSearchHelp(): void {
-	process.stdout.write(`${chalk.bold(`${APP_NAME} q`)} - ${t("Test web search models")}
-
-${chalk.bold(t("Usage:"))}
-  ${APP_NAME} q [options] <query>
-  ${APP_NAME} web-search [options] <query>
-
-${chalk.bold(t("Arguments:"))}
-  query      ${t("Search query text")}
-
-${chalk.bold(t("Options:"))}
-  --model <selector>  ${t("Catalog model selector (for example, web/duckduckgo)")}
-  --recency <value>   ${t("Recency filter (when supported): {values}", { values: RECENCY_OPTIONS.join(", ") })}
-  -l, --limit <n>     ${t("Max results to return")}
-  --compact           ${t("Render condensed output")}
-  -h, --help          ${t("Show this help")}
-
-${chalk.bold(t("Query directives:"))}
-  site:/-site:  after:/before: (YYYY-MM-DD)  inurl:  intitle:  filetype:
-  "exact phrase"  -term  OR
-  ${t("Mapped to native provider filters where available, otherwise applied as a\n  lenient post-filter (a constraint matching nothing is relaxed, not fatal).")}
-
-${chalk.bold(t("Examples:"))}
-  ${APP_NAME} q --model=web/duckduckgo "what's the color of the sky"
-  ${APP_NAME} q --model=openrouter/google/gemini-2.5-flash --recency=week "latest TypeScript changes"
-  ${APP_NAME} q 'transformer scaling site:arxiv.org after:2024 -site:reddit.com'
-`);
 }

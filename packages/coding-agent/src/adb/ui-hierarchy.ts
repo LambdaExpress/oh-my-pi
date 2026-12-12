@@ -1,5 +1,5 @@
-import { XMLParser } from "@oh-my-pi/pi-utils/xml";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { parseXml, type XmlElement } from "@oh-my-pi/pi-utils/docx/xml";
+import { ToolError } from "../tools/tool-errors";
 import type { AdbUiBounds, AdbUiElement, AdbUiHierarchy, AdbUiSelector } from "./ui-types";
 
 const MAX_XML_BYTES = 4 * 1024 * 1024;
@@ -8,7 +8,6 @@ const MAX_DEPTH = 128;
 const XML_SPACE = /^[\t\n\r ]*$/;
 const INVALID_XML_CHARACTER = /[^\u0009\u000A\u000D\u0020-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]/u;
 const ENTITY = /&(?:amp|apos|gt|lt|quot|#[0-9]+|#x[0-9a-fA-F]+);/y;
-const STANDARD_ENTITIES: Record<string, string> = { amp: "&", apos: "'", gt: ">", lt: "<", quot: '"' };
 const STRING_SELECTOR_FIELDS = [
 	"text",
 	"textContains",
@@ -19,26 +18,14 @@ const STRING_SELECTOR_FIELDS = [
 ] as const;
 const BOOLEAN_SELECTOR_FIELDS = ["enabled", "checked", "focused", "selected"] as const;
 const SELECTOR_FIELDS = new Set<string>([...STRING_SELECTOR_FIELDS, ...BOOLEAN_SELECTOR_FIELDS]);
-const EMPTY_CHILDREN: readonly unknown[] = [];
-
-const parser = new XMLParser({
-	ignoreAttributes: false,
-	attributeNamePrefix: "@_",
-	trimValues: false,
-	parseTagValue: false,
-	parseAttributeValue: false,
-	// Decode once below: the shared parser does not decode numeric character references.
-	processEntities: false,
-	isArray: (name, _path, _leaf, attribute) => name === "node" && !attribute,
-});
 
 function invalidXml(reason: string): never {
 	throw new ToolError(`Invalid Android UI hierarchy XML: ${reason}`);
 }
 
-function entityValue(entity: string): string {
+function validateEntity(entity: string): void {
 	const name = entity.slice(1, -1);
-	if (!name.startsWith("#")) return STANDARD_ENTITIES[name]!;
+	if (!name.startsWith("#")) return;
 	const codePoint = name.startsWith("#x") ? Number.parseInt(name.slice(2), 16) : Number(name.slice(1));
 	if (
 		!Number.isInteger(codePoint) ||
@@ -53,7 +40,6 @@ function entityValue(entity: string): string {
 	) {
 		invalidXml("invalid character reference");
 	}
-	return String.fromCodePoint(codePoint);
 }
 
 function validateEntities(value: string): void {
@@ -62,7 +48,7 @@ function validateEntities(value: string): void {
 		ENTITY.lastIndex = position;
 		const match = ENTITY.exec(value);
 		if (!match) invalidXml("invalid or unsupported entity");
-		entityValue(match[0]);
+		validateEntity(match[0]);
 		position = value.indexOf("&", ENTITY.lastIndex);
 	}
 }
@@ -87,7 +73,7 @@ function validateAttributes(attributes: string): void {
 }
 
 /**
- * The shared XML parser intentionally tolerates incomplete documents. Validate the
+ * The shared XML parser accepts a wider grammar. Validate the
  * bounded UIAutomator grammar first, without constructing a second parsed tree.
  */
 function validateDocument(xml: string): void {
@@ -148,22 +134,8 @@ function validateDocument(xml: string): void {
 	if (!rootSeen || stack.length !== 0) invalidXml("missing or unclosed hierarchy root");
 }
 
-function record(value: unknown): Record<string, unknown> {
-	if (value === null || typeof value !== "object" || Array.isArray(value)) {
-		invalidXml("invalid hierarchy element");
-	}
-	return value as Record<string, unknown>;
-}
-
-function attribute(node: Record<string, unknown>, name: string): string | undefined {
-	const value = node[`@_${name}`];
-	if (value === undefined) return undefined;
-	if (typeof value !== "string") invalidXml("invalid attribute value");
-	return value.includes("&") ? value.replace(/&(?:amp|apos|gt|lt|quot|#[0-9]+|#x[0-9a-fA-F]+);/g, entityValue) : value;
-}
-
-function flag(node: Record<string, unknown>, name: string, fallback = false): boolean {
-	const value = attribute(node, name);
+function flag(node: XmlElement, name: string, fallback = false): boolean {
+	const value = node.attributes.get(name);
 	if (value === undefined) return fallback;
 	if (value !== "true" && value !== "false") invalidXml(`invalid ${name} boolean`);
 	return value === "true";
@@ -177,8 +149,8 @@ function coordinate(value: string): number {
 	return result;
 }
 
-function boundsOf(node: Record<string, unknown>): AdbUiBounds {
-	const value = attribute(node, "bounds");
+function boundsOf(node: XmlElement): AdbUiBounds {
+	const value = node.attributes.get("bounds");
 	const match = value?.match(/^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/);
 	if (!match) invalidXml("missing or invalid bounds");
 	const left = coordinate(match[1]!);
@@ -190,15 +162,8 @@ function boundsOf(node: Record<string, unknown>): AdbUiBounds {
 	return { left, top, right, bottom };
 }
 
-function childrenOf(node: Record<string, unknown>): readonly unknown[] {
-	const children = node.node;
-	if (children === undefined) return EMPTY_CHILDREN;
-	if (!Array.isArray(children)) invalidXml("invalid node list");
-	return children;
-}
-
 interface NodeFrame {
-	node: unknown;
+	node: XmlElement;
 	parentIndex?: number;
 	depth: number;
 	clip?: AdbUiBounds;
@@ -207,25 +172,24 @@ interface NodeFrame {
 
 export function parseUiHierarchy(xml: string, snapshot: string): AdbUiHierarchy {
 	validateDocument(xml);
-	let document: unknown;
+	let root: XmlElement;
 	try {
-		document = parser.parse(xml);
+		root = parseXml(xml);
 	} catch {
 		invalidXml("XML parser rejected the document");
 	}
-	const root = record(record(document).hierarchy);
-	const rotationValue = attribute(root, "rotation");
+	const rotationValue = root.attributes.get("rotation");
 	if (rotationValue === undefined || !/^[0-3]$/.test(rotationValue))
 		invalidXml("rotation must be an integer from 0 to 3");
 	const elements: AdbUiElement[] = [];
 	const stack: NodeFrame[] = [];
-	const roots = childrenOf(root);
-	for (let index = roots.length - 1; index >= 0; index--) {
-		stack.push({ node: roots[index], depth: 0, visible: true });
+	for (let index = root.children.length - 1; index >= 0; index--) {
+		const node = root.children[index]!;
+		if (node.kind === "element") stack.push({ node, depth: 0, visible: true });
 	}
 	while (stack.length > 0) {
 		const frame = stack.pop()!;
-		const node = record(frame.node);
+		const node = frame.node;
 		const bounds = boundsOf(node);
 		const clip = frame.clip
 			? {
@@ -249,11 +213,11 @@ export function parseUiHierarchy(xml: string, snapshot: string): AdbUiHierarchy 
 			ref: `${snapshot}:${index}`,
 			parentIndex: frame.parentIndex,
 			depth: frame.depth,
-			text: password ? "" : (attribute(node, "text") ?? ""),
-			resourceId: attribute(node, "resource-id") ?? "",
-			description: password ? "" : (attribute(node, "content-desc") ?? ""),
-			className: attribute(node, "class") ?? "",
-			packageName: attribute(node, "package") ?? "",
+			text: password ? "" : (node.attributes.get("text") ?? ""),
+			resourceId: node.attributes.get("resource-id") ?? "",
+			description: password ? "" : (node.attributes.get("content-desc") ?? ""),
+			className: node.attributes.get("class") ?? "",
+			packageName: node.attributes.get("package") ?? "",
 			bounds,
 			visible,
 			enabled: flag(node, "enabled"),
@@ -268,9 +232,11 @@ export function parseUiHierarchy(xml: string, snapshot: string): AdbUiHierarchy 
 			password,
 		};
 		elements.push(element);
-		const children = childrenOf(node);
-		for (let child = children.length - 1; child >= 0; child--) {
-			stack.push({ node: children[child], parentIndex: index, depth: frame.depth + 1, clip, visible });
+		for (let child = node.children.length - 1; child >= 0; child--) {
+			const descendant = node.children[child]!;
+			if (descendant.kind === "element") {
+				stack.push({ node: descendant, parentIndex: index, depth: frame.depth + 1, clip, visible });
+			}
 		}
 	}
 	return { rotation: Number(rotationValue), elements };

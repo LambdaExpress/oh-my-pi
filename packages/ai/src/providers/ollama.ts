@@ -27,6 +27,7 @@ import {
 	getOpenAIStreamIdleTimeoutMs,
 } from "../utils/idle-iterator";
 import { sanitizeSchemaForOllama, toolWireSchema } from "../utils/schema";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import {
 	escapeHealedJsonString,
 	getStreamMarkupHealingPattern,
@@ -36,6 +37,7 @@ import {
 } from "../utils/stream-markup-healing";
 import { transformMessages } from "./transform-messages";
 import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
+import { failStream } from "./assistant-stream";
 
 export interface OllamaChatOptions extends StreamOptions {
 	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
@@ -69,6 +71,7 @@ type OllamaMessage = {
 };
 
 type OllamaChatChunk = {
+	error?: string;
 	message?: {
 		role?: string;
 		content?: string;
@@ -245,6 +248,17 @@ function convertMessage(
 	};
 }
 
+/** Whether Ollama chat removes assistant thinking from replayed history. */
+export function ollamaChatDropsOwnThinking(
+	model: { api?: string; compat?: Model["compat"] } | null | undefined,
+): boolean {
+	if (model?.api !== "ollama-chat") return false;
+	const compat = model.compat;
+	// Cached model rows without compat predate this guard; strip for safe replay.
+	if (!compat || !("stripThinkingHistory" in compat)) return true;
+	return compat.stripThinkingHistory ?? true;
+}
+
 function convertMessages(model: Model<"ollama-chat">, context: Context): OllamaMessage[] {
 	const systemPrompts = normalizeSystemPrompts(context.systemPrompt);
 	const systemMessages: Message[] = systemPrompts.map(systemPrompt => ({
@@ -253,10 +267,7 @@ function convertMessages(model: Model<"ollama-chat">, context: Context): OllamaM
 		timestamp: Date.now(),
 	}));
 	const messages: Message[] = [...systemMessages, ...context.messages];
-	// Model rows cached or bundled before Ollama had a compat record carry none;
-	// stripping is the replay-safe answer for them until they are rebuilt.
-	const compat: Partial<typeof model.compat> | undefined = model.compat;
-	const stripThinkingHistory = compat?.stripThinkingHistory ?? true;
+	const stripThinkingHistory = ollamaChatDropsOwnThinking(model);
 	const supportsImages = model.input.includes("image");
 	const converted = transformMessages(messages, model).map((msg, index) => {
 		// Real `systemPrompt` entries (always emitted first) stay on Ollama's
@@ -314,7 +325,7 @@ function createChatBody(model: Model<"ollama-chat">, context: Context, options: 
 	const toolChoice = mapToolChoice(options?.toolChoice);
 	const selectedTools = selectToolsForToolChoice(context.tools, options?.toolChoice);
 	const tools = convertTools(selectedTools);
-	const runtimeOptions: { num_predict?: number; temperature?: number; top_p?: number } = {};
+	const runtimeOptions: { num_predict?: number; temperature?: number; top_p?: number; top_k?: number } = {};
 	let hasRuntimeOptions = false;
 	if (options?.maxTokens !== undefined && !model.omitMaxOutputTokens) {
 		// Ollama Cloud rejects `num_predict` above 65536 with HTTP 400 uniformly
@@ -326,13 +337,19 @@ function createChatBody(model: Model<"ollama-chat">, context: Context, options: 
 			model.provider === "ollama-cloud" ? Math.min(options.maxTokens, 65_536) : options.maxTokens;
 		hasRuntimeOptions = true;
 	}
-	if (options?.temperature !== undefined) {
-		runtimeOptions.temperature = options.temperature;
-		hasRuntimeOptions = true;
-	}
-	if (options?.topP !== undefined) {
-		runtimeOptions.top_p = options.topP;
-		hasRuntimeOptions = true;
+	if (model.compat.supportsSamplingParams !== false) {
+		if (options?.temperature !== undefined) {
+			runtimeOptions.temperature = options.temperature;
+			hasRuntimeOptions = true;
+		}
+		if (options?.topP !== undefined) {
+			runtimeOptions.top_p = options.topP;
+			hasRuntimeOptions = true;
+		}
+		if (options?.topK !== undefined) {
+			runtimeOptions.top_k = options.topK;
+			hasRuntimeOptions = true;
+		}
 	}
 	return {
 		model: model.id,
@@ -688,6 +705,7 @@ const streamOllamaOnce = (
 			try {
 				response = await fetchWithRetry(`${baseUrl}/api/chat`, {
 					method: "POST",
+					onRetry: retry => notifyProviderRetry(options, model, retry),
 					headers: {
 						...model.headers,
 						...options.headers,
@@ -717,27 +735,16 @@ const streamOllamaOnce = (
 			}
 			stream.push({ type: "start", partial: output });
 			for await (const chunk of readJsonl<OllamaChatChunk>(response.body)) {
+				// Once HTTP 200 has started, Ollama reports failures as NDJSON error records.
+				if (chunk.error) {
+					throw new AIError.ProviderResponseError(`Ollama stream error: ${chunk.error}`, {
+						provider: model.provider,
+						kind: "runtime",
+					});
+				}
 				if (chunk.message?.thinking) {
 					suppressHealedThinking = true;
-					endActiveTextBlock();
-					if (activeThinkingIndex === undefined) {
-						output.content.push({ type: "thinking", thinking: "" });
-						activeThinkingIndex = output.content.length - 1;
-						stream.push({ type: "thinking_start", contentIndex: activeThinkingIndex, partial: output });
-					}
-					const block = output.content[activeThinkingIndex];
-					if (block?.type === "thinking") {
-						block.thinking += chunk.message.thinking;
-						stream.push({
-							type: "thinking_delta",
-							contentIndex: activeThinkingIndex,
-							delta: chunk.message.thinking,
-							partial: output,
-						});
-					}
-					if (!firstTokenTime) {
-						firstTokenTime = performance.now();
-					}
+					appendVisibleThinking(chunk.message.thinking);
 				}
 				const chunkContent = chunk.message?.content;
 				const structuredCalls = chunk.message?.tool_calls?.length ? chunk.message.tool_calls : undefined;
@@ -865,16 +872,7 @@ const streamOllamaOnce = (
 				rawRequestDump,
 				capturedErrorResponse,
 			});
-			output.stopReason = result.stopReason;
-			output.errorStatus = result.status;
-			output.errorId = result.id;
-			output.errorMessage = result.message;
-			output.duration = performance.now() - startTime;
-			if (firstTokenTime) {
-				output.ttft = firstTokenTime - startTime;
-			}
-			stream.push({ type: "error", reason: output.stopReason, error: output });
-			stream.end();
+			failStream(stream, output, result, startTime, firstTokenTime);
 		}
 	})();
 	return stream;

@@ -86,6 +86,7 @@ export {
 	piReadPath,
 	piReadPathHasRange,
 	piTimeout,
+	shellDeadlineSeconds,
 	shellTimeoutSeconds,
 } from "../cursor-pi-args";
 
@@ -299,18 +300,11 @@ export function buildPiGrepResult(toolResult: ToolResultMessage): PiGrepExecResu
 }
 
 /**
- * The one grep cap that reaches Cursor through no other field.
+ * Report grep clipping that has no byte/line truncation or per-file cap record.
  *
- * `GrepTool` folds every cap into the flat `details.truncated`, but only
- * populates `details.truncation` when the output text itself was trimmed and
- * `perFileLimitReached` when a per-file or explicit total cap fired. Its native
- * backend's own ceiling (`INTERNAL_TOTAL_CAP`) sets neither, so a search that
- * hit it answered as an unqualified success over incomplete results — the one
- * failure mode a caller cannot detect and cannot retry around.
- *
- * Only consulted once the specific signals came back empty, so a cap that did
- * report itself is never restated. `totalLines` stays 0: the flat flag says
- * that results were dropped, not how many there were.
+ * Total-match, file-page and native collection caps set `details.truncated`;
+ * only the per-file cap sets `perFileLimitReached`. Specific signals take
+ * precedence. `totalLines` stays 0 because the flat flag gives no dropped count.
  */
 function grepInternalCapTruncation(
 	toolResult: ToolResultMessage,

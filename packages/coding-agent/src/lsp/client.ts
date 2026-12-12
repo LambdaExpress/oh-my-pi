@@ -1,43 +1,97 @@
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
+import { glob } from "@oh-my-pi/pi-natives";
 import {
 	isEnoent,
 	isRecord,
 	logger,
 	normalizePathForComparison,
+	pathIsWithinLexical,
 	postmortem,
 	ptree,
 	stableStringifyJson,
 	untilAborted,
 } from "@oh-my-pi/pi-utils";
-import { encodeMessageFrame, MessageFramer } from "../jsonrpc/message-framing";
+import { encodeMessageFrame, readFramedMessages } from "../jsonrpc/message-framing";
+import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
+import { resolveSyscallTarget } from "../tools/path-utils";
+import { findRepoRoot } from "../capability/fs";
+import { DEFAULT_IDLE_TIMEOUT_MS, getIdleTimeoutMs } from "./config";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
-import { resolveStdioSpawnCommand, type StdioSpawnCommand } from "../mcp/transports/stdio";
-import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
-import { getConfig } from "./config";
+import { resolveStdioSpawnCommand, usesVerbatimStdioArguments } from "../mcp/host/stdio-upstream";
 import { applyWorkspaceEdit, type ExecutedWorkspaceChange } from "./edits";
 import { getLspmuxCommand, isLspmuxSupported } from "./lspmux";
-import { connectSharedLspTransport } from "./mux/daemon";
-import { MUX_SERVER_EXIT_METHOD, type MuxServerExitParams } from "./mux/protocol";
-import type {
-	LspClient,
-	LspJsonRpcId,
-	LspJsonRpcNotification,
-	LspJsonRpcRequest,
-	LspJsonRpcResponse,
-	LspTransport,
-	LspWriteSink,
-	OpenFile,
-	PublishDiagnosticsParams,
-	ServerConfig,
-	WorkspaceEdit,
+import { daemonClient } from "../daemon/client";
+import type { DaemonTunnel } from "../daemon/protocol";
+import { workerEnvFromParent } from "../subprocess/worker-client";
+
+import {
+	LSP_ACQUIRE_METHOD,
+	LSP_MODULE_KIND,
+	LSP_MODULE_VERSION,
+	LSP_STARTUP_MAX_MS,
+	LSP_UNRESERVE_METHOD,
+	type LspAcquireResult,
+	type LspIdentitySplit,
+	type LspUnitParams,
+	MUX_RESTART_METHOD,
+	MUX_SERVER_EXIT_STDERR_BYTES,
+	MUX_SERVER_EXITED_METHOD,
+	type MuxServerExit,
+	parseMuxServerExit,
+} from "./mux/protocol";
+import {
+	type DocumentBuildStatus,
+	FileChangeType,
+	type LspClient,
+	type LspJsonRpcId,
+	type LspJsonRpcNotification,
+	type LspJsonRpcRequest,
+	type LspJsonRpcResponse,
+	type LspTransport,
+	type LspWorkProgress,
+	type LspWriteSink,
+	type PublishDiagnosticsParams,
+	type ServerConfig,
+	type WorkspaceEdit,
 } from "./types";
-import { detectLanguageId, EquivalentUriMap, fileToUri, readTextFromDisk, uriToFile } from "./utils";
+import { detectLanguageId, mergeDiagnosticLists, readTextFromDisk } from "./utils";
+import { EquivalentUriMap, fileToUri, uriToFile } from "./uri";
+import { WATCHED_FILES_METHOD, WatchedFilesForwarder } from "./watched-files";
+
+/**
+ * A JSON-RPC error response to one of our requests. The message keeps the code, so
+ * substring checks such as `isMethodNotFoundError` still match.
+ */
+export class LspResponseError extends Error {
+	constructor(
+		readonly code: number | undefined,
+		readonly data: unknown,
+		message: string,
+	) {
+		super(`LSP error${code === undefined ? "" : ` ${code}`}: ${message}`);
+		this.name = "LspResponseError";
+	}
+}
+
+/** A request the server did not answer within its timeout; it may still be computing the answer. */
+export class LspRequestTimeoutError extends Error {
+	constructor(
+		readonly method: string,
+		readonly timeoutMs: number,
+	) {
+		super(`LSP request ${method} timed out after ${timeoutMs}ms`);
+		this.name = "LspRequestTimeoutError";
+	}
+}
 
 // =============================================================================
 // Client State
 // =============================================================================
 
 const clients = new Map<string, LspClient>();
+const clientExitErrors = new WeakMap<LspClient, Error>();
 interface PendingClient {
 	key: string;
 	promise: Promise<LspClient>;
@@ -332,23 +386,214 @@ export function getLspClientKey(config: ServerConfig, cwd: string): string {
 	return clientKey(config, normalizePathForComparison(cwd));
 }
 
-// Keep unused language-server indexes from accumulating across long-lived workspaces.
-const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000;
 let idleTimeoutMs: number | null = null;
 let idleCheckInterval: NodeJS.Timeout | null = null;
 const IDLE_CHECK_INTERVAL_MS = 60 * 1000;
 
-// Broker-shared server mode: language servers hosted by the per-project LSP mux
-// daemon, one per connection; a released server lingers for reuse while the mux runs.
-// Off by default so embedders and tests that drive getOrCreateClient directly
-// never touch the daemon broker; the SDK sets it from the `lsp.shared` setting at
-// session creation and on every later change. Only consulted at cold-start, so
-// running clients keep their transport.
-let sharedLspEnabled = false;
+// Shared server mode: language servers hosted by the omp daemon's `lsp` module, one
+// per attached client; a released server lingers for reuse until its idle policy stops it.
+// The newest hold decides; with none it is off, so embedders and tests that drive
+// getOrCreateClient directly never touch the daemon. Each process-binding SDK
+// session holds it from its `lsp.shared` setting until disposed, then hands it back to
+// the previous holder. Only consulted at cold-start, so running clients keep their transport.
+interface SharedLspHold {
+	enabled: boolean;
+}
+const sharedLspHolds: SharedLspHold[] = [];
+const sharedLspListeners = new Set<(enabled: boolean) => void>();
 
-/** Enable or disable attaching to broker-shared language servers. */
-export function setSharedLspEnabled(enabled: boolean): void {
-	sharedLspEnabled = enabled;
+/** Whether a client cold start attaches to a daemon-shared language server. */
+export function isSharedLspEnabled(): boolean {
+	return sharedLspHolds.at(-1)?.enabled ?? false;
+}
+
+/** Hold the shared-LSP mode at `enabled` until released; `set` follows later setting changes. */
+export function holdSharedLsp(enabled: boolean): { set(enabled: boolean): void; release(): void } {
+	const hold: SharedLspHold = { enabled };
+	updateSharedLspHolds(() => sharedLspHolds.push(hold));
+	return {
+		set(next) {
+			updateSharedLspHolds(() => {
+				hold.enabled = next;
+			});
+		},
+		release() {
+			updateSharedLspHolds(() => {
+				const index = sharedLspHolds.indexOf(hold);
+				if (index !== -1) sharedLspHolds.splice(index, 1);
+			});
+		},
+	};
+}
+
+/**
+ * Call `listener` with the new value whenever {@link isSharedLspEnabled} changes
+ * (subagent worker threads follow the main thread's mode); returns the unsubscribe.
+ */
+export function onSharedLspChange(listener: (enabled: boolean) => void): () => void {
+	sharedLspListeners.add(listener);
+	return () => {
+		sharedLspListeners.delete(listener);
+	};
+}
+
+/** Apply `mutate` to the hold stack and notify change listeners when the effective mode flipped. */
+function updateSharedLspHolds(mutate: () => void): void {
+	if (sharedLspListeners.size === 0) {
+		mutate();
+		return;
+	}
+	const before = isSharedLspEnabled();
+	mutate();
+	const after = isSharedLspEnabled();
+	if (before === after) return;
+	for (const listener of sharedLspListeners) {
+		try {
+			listener(after);
+		} catch (error) {
+			logger.warn("Shared LSP mode listener threw", { error });
+		}
+	}
+}
+
+/** Final tunnel bytes kept to find the daemon's server-exit frame; well above its size. */
+const EXIT_TAIL_BYTES = 4 * MUX_SERVER_EXIT_STDERR_BYTES;
+
+/**
+ * Wrap an attached `lsp` unit tunnel as an {@link LspTransport}. Tunnel close
+ * maps to a "process exit" so the crash-recovery path treats a dead daemon
+ * exactly like a dead server: with the server's real exit code and stderr
+ * when the final frame reports them, else code 0 (the daemon went away).
+ * `release` drops the unit lease once the tunnel is gone.
+ */
+function tunnelTransport(
+	tunnel: DaemonTunnel,
+	release: () => void,
+	identitySplit: LspIdentitySplit | undefined,
+): LspTransport {
+	const exited = Promise.withResolvers<number>();
+	let exitCode: number | null = null;
+	let serverExit: MuxServerExit | undefined;
+	let needDrain = false;
+	let closed = false;
+	const tail: Uint8Array[] = [];
+	let tailBytes = 0;
+	const stdout = new ReadableStream<Uint8Array>({
+		start(controller) {
+			tunnel.start(
+				chunk => {
+					controller.enqueue(chunk);
+					tail.push(chunk);
+					tailBytes += chunk.byteLength;
+					while (tail.length > 1 && tailBytes - tail[0]!.byteLength >= EXIT_TAIL_BYTES) {
+						tailBytes -= tail.shift()!.byteLength;
+					}
+				},
+				() => {
+					closed = true;
+					try {
+						controller.close();
+					} catch {
+						// already errored/closed
+					}
+					serverExit = parseMuxServerExit(Buffer.concat(tail).toString("utf-8")) ?? serverExit;
+					tail.length = 0;
+					release();
+					exitCode = serverExit?.code ?? 0;
+					exited.resolve(exitCode);
+				},
+			);
+		},
+	});
+	const stdin: LspWriteSink = {
+		write(data) {
+			needDrain = !tunnel.send(data);
+			return typeof data === "string" ? Buffer.byteLength(data, "utf-8") : data.byteLength;
+		},
+		flush() {
+			if (!needDrain || closed) return;
+			return tunnel.drained().then(() => {
+				needDrain = false;
+			});
+		},
+	};
+	return {
+		stdin,
+		stdout,
+		exited: exited.promise,
+		get exitCode() {
+			return exitCode;
+		},
+		pid: tunnel.unit.pids[0],
+		sharedMux: true,
+		identitySplit,
+		kill() {
+			tunnel.close();
+		},
+		peekStderr() {
+			return serverExit?.stderr ?? "";
+		},
+		recordExit(code, stderr) {
+			serverExit = { code, stderr };
+		},
+	};
+}
+
+/**
+ * Attach to a daemon-shared language server: reserve a free instance of the
+ * server identity, open (find-or-start) its unit, and tunnel to it. Returns
+ * null (after a debug log) when the daemon is unavailable or lacks the `lsp`
+ * module, so the caller falls back to a process-local spawn.
+ */
+async function connectSharedLspTransport(opts: {
+	command: string;
+	args: string[];
+	cwd: string;
+	env?: Record<string, string>;
+	initializationOptions: unknown;
+	signal?: AbortSignal;
+}): Promise<LspTransport | null> {
+	try {
+		const daemon = await daemonClient();
+		if (daemon.welcome.caps[LSP_MODULE_KIND] !== LSP_MODULE_VERSION) return null;
+		const params: LspUnitParams = {
+			command: opts.command,
+			args: opts.args,
+			cwd: opts.cwd,
+			env: opts.env,
+			initializationOptions: opts.initializationOptions,
+			spawnEnv: workerEnvFromParent(opts.env),
+		};
+		// `acquire` and `open` are quick and not abortable: an abandoned answer would leave a
+		// reservation or lease this process can never drop. Abort is checked between steps.
+		const reservation = await daemon.call<LspAcquireResult>(LSP_MODULE_KIND, LSP_ACQUIRE_METHOD, params);
+		const { scope, key, token, identitySplit } = reservation;
+		let lease: string | undefined;
+		const release = () => {
+			if (lease) void daemon.release(lease).catch(() => {});
+			lease = undefined;
+		};
+		try {
+			opts.signal?.throwIfAborted();
+			const opened = await daemon.open({ kind: LSP_MODULE_KIND, scope, key, params });
+			lease = opened.lease;
+			opts.signal?.throwIfAborted();
+			return tunnelTransport(await daemon.attach(opened.unit.id, token, opts.signal), release, identitySplit);
+		} catch (error) {
+			release();
+			// Without this the instance stays reserved and the next acquire starts a duplicate server.
+			void daemon.call(LSP_MODULE_KIND, LSP_UNRESERVE_METHOD, reservation).catch(() => {});
+			throw error;
+		}
+	} catch (error) {
+		if (opts.signal?.aborted) throw error;
+		logger.debug("Shared LSP transport unavailable; falling back to local spawn", {
+			command: opts.command,
+			cwd: opts.cwd,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return null;
+	}
 }
 
 /**
@@ -381,7 +626,7 @@ export function isIdleClient(client: LspClient, now: number, timeoutMs: number):
 }
 
 function getClientIdleTimeout(client: LspClient): number {
-	return idleTimeoutMs ?? getConfig(client.cwd).idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+	return idleTimeoutMs ?? getIdleTimeoutMs(client.cwd) ?? DEFAULT_IDLE_TIMEOUT_MS;
 }
 
 function hasConfiguredIdleTimeout(client?: LspClient): boolean {
@@ -398,14 +643,6 @@ function maybeStartIdleChecker(client?: LspClient): void {
 	if (hasConfiguredIdleTimeout(client)) {
 		startIdleChecker();
 	}
-}
-
-/**
- * Whether the background idle checker interval is currently active.
- * Exported for tests.
- */
-export function isIdleCheckerRunning(): boolean {
-	return idleCheckInterval !== null;
 }
 
 /**
@@ -444,9 +681,11 @@ export async function checkIdleClients(): Promise<void> {
 
 function startIdleChecker(): void {
 	if (idleCheckInterval) return;
-	idleCheckInterval = setInterval(() => {
-		void checkIdleClients();
-	}, IDLE_CHECK_INTERVAL_MS);
+	idleCheckInterval = logger.withoutContext(() =>
+		setInterval(() => {
+			void checkIdleClients();
+		}, IDLE_CHECK_INTERVAL_MS),
+	);
 }
 
 function stopIdleChecker(): void {
@@ -568,12 +807,20 @@ const CLIENT_CAPABILITIES = {
 	},
 };
 
-/** LSP `FileChangeType` values for workspace/didChangeWatchedFiles notifications. */
-export enum FileChangeType {
-	Created = 1,
-	Changed = 2,
-	Deleted = 3,
-}
+/**
+ * Capabilities for servers that hand file watching to the client (every server
+ * unless configured with `watchFiles: false`): the client watches the files
+ * they register (see watched-files.ts) instead of their own watcher, which can
+ * fail in ways the client cannot contain (tsgo re-arms in a tight loop on SMB
+ * drives, and does not watch at all on Linux).
+ */
+const WATCHING_CLIENT_CAPABILITIES = {
+	...CLIENT_CAPABILITIES,
+	workspace: {
+		...CLIENT_CAPABILITIES.workspace,
+		didChangeWatchedFiles: { dynamicRegistration: true, relativePatternSupport: true },
+	},
+};
 
 /** Filesystem change authored by the harness and announced to active LSP clients. */
 export interface WatchedFileChange {
@@ -604,11 +851,14 @@ async function writeMessage(
 	if (signal?.aborted) {
 		throw abortReason(signal);
 	}
-	const write = Promise.resolve(sink.write(encodeMessageFrame(message)));
+	const written = sink.write(encodeMessageFrame(message));
 	// Attach before flush(): it may throw synchronously after write() returned a
 	// rejected Promise, and leaving that rejection unobserved kills the host.
-	void write.catch(() => {});
-	const drain = Promise.all([write, Promise.resolve(sink.flush())]).then(() => {});
+	if (typeof written !== "number") void written.catch(() => {});
+	const flushed = sink.flush();
+	// Synchronous sink completion leaves no parked drain for a later request cancellation to tear down.
+	if (typeof written === "number" && (flushed === undefined || typeof flushed === "number")) return;
+	const drain = Promise.all([written, flushed]).then(() => {});
 	if (!signal) {
 		await drain;
 		return;
@@ -654,12 +904,31 @@ function teardownWedgedClient(client: LspClient): void {
 	}
 }
 
+/** Drain budget for a message written after its caller aborted (see {@link queueWriteMessage}). */
+const DELIVER_QUEUED_TIMEOUT_MS = 2_000;
+
+/**
+ * Queue `message` behind earlier writes. A `signal` aborted while the message is
+ * still queued skips its write, unless `deliverQueued` is set: then the message is
+ * written anyway, bounded by {@link DELIVER_QUEUED_TIMEOUT_MS} instead of `signal`,
+ * so writes queued after it never overtake it and a server that stops reading stdin
+ * is still torn down.
+ */
 function queueWriteMessage(
 	client: LspClient,
 	message: LspJsonRpcRequest | LspJsonRpcNotification | LspJsonRpcResponse,
 	signal?: AbortSignal,
+	deliverQueued = false,
 ): Promise<void> {
-	const write = client.writeQueue.catch(() => {}).then(() => writeMessage(client.proc.stdin, message, signal));
+	const write = client.writeQueue
+		.catch(() => {})
+		.then(() =>
+			writeMessage(
+				client.proc.stdin,
+				message,
+				deliverQueued && signal?.aborted ? AbortSignal.timeout(DELIVER_QUEUED_TIMEOUT_MS) : signal,
+			),
+		);
 	const result = write.catch((err: unknown) => {
 		if (err instanceof LspDrainAbortError) {
 			// Only an abort that raced this write's in-flight drain leaves
@@ -692,112 +961,147 @@ async function startMessageReader(client: LspClient): Promise<void> {
 
 	const reader = (client.proc.stdout as ReadableStream<Uint8Array>).getReader();
 
-	const framer = new MessageFramer(Buffer.alloc(0));
-
 	let readerFailed = false;
 	try {
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
+		for await (const messageText of readFramedMessages(reader, headerText => {
+			// Non-protocol bytes on stdout (e.g. a wrapper script printing).
+			// Drop past the bogus terminator and resync instead of stalling
+			// on the same junk header forever.
+			logger.warn("LSP framing resync: header block without Content-Length", {
+				server: client.name,
+				header: headerText.slice(0, 200),
+			});
+		})) {
+			// A malformed message or a throwing server-request handler must not
+			// kill the reader — later messages are still well-framed.
+			try {
+				const message: LspJsonRpcResponse | LspJsonRpcNotification = JSON.parse(messageText);
 
-			framer.push(value);
-
-			// Drain every complete message currently buffered.
-			for (const messageText of framer.drain(headerText => {
-				// Non-protocol bytes on stdout (e.g. a wrapper script printing).
-				// Drop past the bogus terminator and resync instead of stalling
-				// on the same junk header forever.
-				logger.warn("LSP framing resync: header block without Content-Length", {
-					server: client.name,
-					header: headerText.slice(0, 200),
-				});
-			})) {
-				// A malformed message or a throwing server-request handler must not
-				// kill the reader — later messages are still well-framed.
-				try {
-					const message: LspJsonRpcResponse | LspJsonRpcNotification = JSON.parse(messageText);
-
-					// Route message. A JSON-RPC message carrying a `method` is always
-					// server-originated: a request when it also has an `id`, a
-					// notification otherwise. A message with only an `id` is a response
-					// to one of our requests. Disambiguate on `method` FIRST: a
-					// server's request ids live in its own id space and routinely
-					// collide with our in-flight client request ids (e.g. a
-					// basedpyright `workspace/configuration` pull arriving while a
-					// `documentSymbol` request with the same id is pending). Matching
-					// pending requests first would swallow that pull as a bogus
-					// response -- dropping the config answer the server blocks on and
-					// resolving our request with `undefined`, wedging the lazy
-					// cold-start handshake (#3001).
-					if ("method" in message) {
-						if ("id" in message && message.id !== undefined) {
-							// Server-initiated request: must be answered.
-							await handleServerRequest(client, message as LspJsonRpcRequest);
-						} else {
-							// Server notification
-							captureTypeScriptServerInfo(client, message.method, message.params);
-							if (message.method === MUX_SERVER_EXIT_METHOD && message.params) {
-								const params = message.params as MuxServerExitParams;
-								if (typeof params.exitCode === "number" && typeof params.stderr === "string") {
-									client.proc.recordExit?.(params.exitCode, params.stderr);
-								}
-							} else if (message.method === "textDocument/publishDiagnostics" && message.params) {
-								const params = message.params as PublishDiagnosticsParams;
-								client.diagnostics.set(params.uri, {
-									diagnostics: params.diagnostics,
-									version: params.version ?? null,
-								});
-								client.diagnosticsVersion += 1;
-							} else if (message.method === "$/progress" && message.params) {
-								const params = message.params as { token: string | number; value?: { kind?: string } };
-								client.lastActivity = Date.now();
-								if (params.value?.kind === "begin") {
-									client.activeProgressTokens.add(params.token);
-									rustAnalyzerReadyClients.delete(client);
-									// A fresh loading cycle after the previous one settled: re-arm the
-									// project-loaded promise so waitForProjectLoaded covers this cycle
-									// too (on-demand project loads, post-reload reloads).
-									client.rearmProjectLoaded?.();
-								} else if (params.value?.kind === "end") {
-									client.activeProgressTokens.delete(params.token);
-									if (client.activeProgressTokens.size === 0) {
-										client.resolveProjectLoaded();
-									}
-								}
-							} else if (message.method === "experimental/serverStatus" && message.params) {
-								const params = message.params as { quiescent?: unknown };
-								if (typeof params.quiescent === "boolean") {
-									rustAnalyzerQuiescence.set(client, params.quiescent);
-									if (!params.quiescent) rustAnalyzerReadyClients.delete(client);
-								}
+				// Route message. A JSON-RPC message carrying a `method` is always
+				// server-originated: a request when it also has an `id`, a
+				// notification otherwise. A message with only an `id` is a response
+				// to one of our requests. Disambiguate on `method` FIRST: a
+				// server's request ids live in its own id space and routinely
+				// collide with our in-flight client request ids (e.g. a
+				// basedpyright `workspace/configuration` pull arriving while a
+				// `documentSymbol` request with the same id is pending). Matching
+				// pending requests first would swallow that pull as a bogus
+				// response -- dropping the config answer the server blocks on and
+				// resolving our request with `undefined`, wedging the lazy
+				// cold-start handshake (#3001).
+				if ("method" in message) {
+					if ("id" in message && message.id !== undefined) {
+						// Server-initiated request: must be answered.
+						await handleServerRequest(client, message as LspJsonRpcRequest);
+					} else {
+						// Server notification
+						captureTypeScriptServerInfo(client, message.method, message.params);
+						if (message.method === MUX_SERVER_EXITED_METHOD && isRecord(message.params)) {
+							const { code, stderr } = message.params;
+							if (typeof code === "number" && typeof stderr === "string") {
+								client.proc.recordExit?.(code, stderr);
 							}
 						}
-					} else if ("id" in message && message.id !== undefined) {
-						// Response to one of our requests.
-						const pending = client.pendingRequests.get(message.id);
-						if (pending) {
-							client.pendingRequests.delete(message.id);
-							if ("error" in message && message.error) {
-								// Include the JSON-RPC error code: `isMethodNotFoundError` matches
-								// `-32601` by substring, so method-not-found is recognized even when
-								// the server's message text is nonstandard (e.g. "Unknown request").
-								const code = message.error.code;
-								pending.reject(
-									new Error(
-										`LSP error${typeof code === "number" ? ` ${code}` : ""}: ${message.error.message}`,
-									),
-								);
+						if (message.method === "textDocument/publishDiagnostics" && message.params) {
+							const params = message.params as PublishDiagnosticsParams;
+							const record = {
+								diagnostics: params.diagnostics,
+								version: params.version ?? null,
+							};
+							client.publishedDiagnostics.set(params.uri, record);
+							if (supportsDocumentDiagnostics(client)) {
+								const pulled = client.pulledDiagnostics.get(params.uri)?.diagnostics ?? [];
+								const combined = mergeDiagnosticLists(pulled, params.diagnostics);
+								client.diagnostics.set(params.uri, {
+									diagnostics: combined,
+									version: record.version,
+								});
 							} else {
-								pending.resolve(message.result);
+								client.diagnostics.set(params.uri, record);
+							}
+							client.diagnosticsVersion += 1;
+							if (typeof params.version === "number") client.publishesDocumentVersions = true;
+						} else if (message.method === "$/progress" && message.params) {
+							const params = message.params as {
+								token: string | number;
+								value?: { kind?: string; title?: unknown; message?: unknown; percentage?: unknown };
+							};
+							client.lastActivity = Date.now();
+							if (params.value?.kind === "begin") {
+								progressReportingClients.add(client);
+								rustAnalyzerReadyClients.delete(client);
+								restartProjectLoad(client);
+								const progress: LspWorkProgress = {
+									title: typeof params.value.title === "string" ? params.value.title : "",
+								};
+								updateWorkProgress(progress, params.value);
+								client.activeProgressTokens.set(params.token, progress);
+								clearTimeout(projectQuietTimers.get(client));
+								countFolderLoad(client, -1);
+							} else if (params.value?.kind === "report") {
+								const progress = client.activeProgressTokens.get(params.token);
+								if (progress) updateWorkProgress(progress, params.value);
+							} else if (params.value?.kind === "end") {
+								client.activeProgressTokens.delete(params.token);
+								if (client.activeProgressTokens.size === 0) settleProjectLoadWhenQuiet(client);
+							}
+						} else if (message.method === "experimental/serverStatus" && isRecord(message.params)) {
+							const { quiescent } = message.params;
+							if (typeof quiescent === "boolean") {
+								rustAnalyzerQuiescence.set(client, quiescent);
+								if (!quiescent) rustAnalyzerReadyClients.delete(client);
+							}
+						} else if (message.method === "textDocument/clangd.fileStatus" && message.params) {
+							const params = message.params as { uri: string; state?: string };
+							const buildStatus = (client.buildStatus ??= new EquivalentUriMap<DocumentBuildStatus>());
+							const status = buildStatus.get(params.uri) ?? { busySeq: 0, idleSeq: 0 };
+							const seq = (client.buildStatusSeq ?? 0) + 1;
+							client.buildStatusSeq = seq;
+							if (params.state === "idle") status.idleSeq = seq;
+							else status.busySeq = seq;
+							buildStatus.set(params.uri, status);
+						} else if (message.method === "window/logMessage" && isTypeScriptLanguageServerClient(client)) {
+							const params = message.params;
+							// The wrapper may stay alive and return empty success after tsserver exits.
+							// Its error notification distinguishes that from a healthy empty response.
+							if (
+								isRecord(params) &&
+								params.type === 1 &&
+								typeof params.message === "string" &&
+								TSSERVER_EXIT_LOG.test(params.message)
+							) {
+								client.status = "error";
+								recordClientExit(
+									client,
+									new Error(`${params.message} Run lsp reload to restart TypeScript analysis.`),
+								);
+								client.resolveProjectLoaded();
 							}
 						}
 					}
-				} catch (err) {
-					logger.warn("LSP message handling failed", {
-						server: client.name,
-						error: err instanceof Error ? err.message : String(err),
-					});
+				} else if ("id" in message && message.id !== undefined) {
+					// Response to one of our requests.
+					const pending = client.pendingRequests.get(message.id);
+					if (pending) {
+						client.pendingRequests.delete(message.id);
+						if ("error" in message && message.error) {
+							// Include the JSON-RPC error code: `isMethodNotFoundError` matches
+							// `-32601` by substring, so method-not-found is recognized even when
+							// the server's message text is nonstandard (e.g. "Unknown request").
+							const { code, data } = message.error;
+							pending.reject(
+								new LspResponseError(typeof code === "number" ? code : undefined, data, message.error.message),
+							);
+						} else {
+							pending.resolve(message.result);
+						}
+					}
 				}
+			} catch (err) {
+				logger.warn("LSP message handling failed", {
+					server: client.name,
+					error: err instanceof Error ? err.message : String(err),
+				});
 			}
 		}
 	} catch (err) {
@@ -833,12 +1137,253 @@ async function startMessageReader(client: LspClient): Promise<void> {
 	}
 }
 
+function updateWorkProgress(progress: LspWorkProgress, value: { message?: unknown; percentage?: unknown }): void {
+	if (typeof value.message === "string") progress.message = value.message;
+	if (typeof value.percentage === "number") progress.percentage = value.percentage;
+}
+
 /**
- * Build the workspace folder list advertised to the server. Identical shape
- * for `initialize` params and `workspace/workspaceFolders` server requests.
+ * Describe the server's open work-done progress (project import, indexing), e.g.
+ * `importing Gradle project (45%)`; `undefined` when the server reports none.
+ */
+export function describeActiveProgress(client: LspClient): string | undefined {
+	if (client.activeProgressTokens.size === 0) return undefined;
+	const parts: string[] = [];
+	for (const { title, message, percentage } of client.activeProgressTokens.values()) {
+		let text = [title, message].filter(Boolean).join(": ") || "working";
+		if (percentage !== undefined) text += ` (${Math.round(percentage)}%)`;
+		parts.push(text);
+	}
+	return parts.join("; ");
+}
+
+/** Workspace folders a client gained after `initialize`. */
+interface WorkspaceFolderState {
+	/**
+	 * Checkouts added to the workspace, as symlink-resolved paths, each with its
+	 * `didChangeWorkspaceFolders` delivery. A failed delivery removes its entry.
+	 */
+	added: Map<string, Promise<void>>;
+	/**
+	 * Folder-add notifications whose load has not begun: each progress `begin` after an
+	 * add starts one, and the project load stays pending while any is left.
+	 */
+	pendingLoads: number;
+	/** The last folder delivery; the next waits for it to settle. */
+	lastDelivery: Promise<void>;
+}
+
+const workspaceFolderStates = new WeakMap<LspClient, WorkspaceFolderState>();
+
+function workspaceFolder(folder: string): { uri: string; name: string } {
+	return { uri: fileToUri(folder), name: path.basename(folder) || "workspace" };
+}
+
+/**
+ * Build the workspace folder list advertised to the server: the client's root,
+ * then every checkout added since. Identical shape for `initialize` params and
+ * `workspace/workspaceFolders` server requests.
  */
 function currentWorkspaceFolders(client: LspClient): Array<{ uri: string; name: string }> {
-	return [{ uri: fileToUri(client.cwd), name: path.basename(client.cwd) || "workspace" }];
+	return [client.cwd, ...(workspaceFolderStates.get(client)?.added.keys() ?? [])].map(workspaceFolder);
+}
+
+/**
+ * How long a server must report no progress after its last task ends before its
+ * project load counts as done. Indexers run in phases (rust-analyzer: fetching,
+ * loading, indexing; clangd: background index) with gaps between them, and
+ * the first gap is not the end of the load.
+ */
+const PROJECT_LOAD_QUIET_MS = 500;
+const projectQuietTimers = new WeakMap<LspClient, NodeJS.Timeout>();
+
+function settleProjectLoadWhenQuiet(client: LspClient): void {
+	clearTimeout(projectQuietTimers.get(client));
+	const timer = setTimeout(() => {
+		projectQuietTimers.delete(client);
+		// After a folder add, only progress that began since ends the load.
+		if (client.activeProgressTokens.size === 0 && !workspaceFolderStates.get(client)?.pendingLoads) {
+			client.resolveProjectLoaded();
+		}
+	}, PROJECT_LOAD_QUIET_MS);
+	timer.unref?.();
+	projectQuietTimers.set(client, timer);
+}
+
+/**
+ * How long a server may stay silent after its first opened document (or a folder add)
+ * before its project load counts as done. Servers that report loads begin `$/progress`
+ * almost at once after that trigger (measured: gopls 0 ms, rust-analyzer 14 ms,
+ * `tsc --lsp` ~270 ms after its first open). pyright, ty, ruff, and
+ * typescript-language-server never report it, so without this every first project-aware
+ * wait on them ran into the 15 s fallback below, pushing the first edit's diagnostics
+ * past its inline budget and timing out `lsp diagnostics`.
+ *
+ * The window deliberately does not start at `initialized`: warmed-up clients are
+ * initialized long before the first tool call, and servers such as `tsc --lsp` and
+ * clangd only begin loading once a file is open, so an `initialized`-anchored window
+ * would end their load before it started.
+ */
+const PROJECT_LOAD_NO_PROGRESS_MS = 2_000;
+/** Clients that have begun at least one `$/progress`; their loads end only through progress. */
+const progressReportingClients = new WeakSet<LspClient>();
+/** Clients whose first document open already started the silent window. */
+const silentLoadOpenedClients = new WeakSet<LspClient>();
+const silentLoadTimers = new WeakMap<LspClient, NodeJS.Timeout>();
+
+function settleProjectLoadWithoutProgress(client: LspClient): void {
+	clearTimeout(silentLoadTimers.get(client));
+	const timer = setTimeout(() => {
+		silentLoadTimers.delete(client);
+		// A server that ever reported progress may be between load phases; its own
+		// progress (or the fallback) ends the load. Folder adds count as pending loads
+		// only until progress begins, which a silent server never sends.
+		if (!progressReportingClients.has(client)) client.resolveProjectLoaded();
+	}, PROJECT_LOAD_NO_PROGRESS_MS);
+	timer.unref?.();
+	silentLoadTimers.set(client, timer);
+}
+
+function countFolderLoad(client: LspClient, delta: number): void {
+	const state = workspaceFolderStates.get(client);
+	if (state) state.pendingLoads = Math.max(0, state.pendingLoads + delta);
+}
+
+/** `filePath` with symlinks resolved, a missing tail kept; lexical when it cannot be resolved. */
+export async function realPathOf(filePath: string): Promise<string> {
+	return (await resolveSyscallTarget(filePath, true)) ?? path.resolve(filePath);
+}
+
+/**
+ * The checkout to add to `client`'s workspace before it opens `filePath`: the one holding
+ * the file (symlinks resolved), when it is not the checkout holding the client's root.
+ * Some servers do not load another checkout on their own (rust-analyzer finds no
+ * references there), nested worktrees and checkouts included. Only servers that
+ * accept `workspace/didChangeWorkspaceFolders` get one.
+ */
+async function workspaceFolderToAdd(
+	client: LspClient,
+	filePath: string,
+	canonical = false,
+): Promise<string | undefined> {
+	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
+	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
+}
+
+/**
+ * The checkout holding `filePath` when the server cannot be told about it: it is
+ * not the checkout of the client's root and the server does not accept
+ * `workspace/didChangeWorkspaceFolders`. The server may still discover the
+ * checkout's project when it opens the file.
+ */
+export async function unservedCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
+	if (client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
+	return foreignCheckout(client, filePath);
+}
+
+/** The checkout holding `filePath` when it differs from the one holding the client's root. */
+export async function foreignCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
+	return foreignCheckoutForRealPath(client.cwd, await realPathOf(filePath));
+}
+
+async function foreignCheckoutForRealPath(cwd: string, realFilePath: string): Promise<string | undefined> {
+	const checkout = await findRepoRoot(path.dirname(realFilePath));
+	if (!checkout || checkout === (await findRepoRoot(await realPathOf(cwd)))) return undefined;
+	// A repository at or above the home directory (a dotfiles checkout) would have the
+	// server index everything under it.
+	if (isPathInsideWorkspace(await realPathOf(os.homedir()), checkout)) return undefined;
+	return checkout;
+}
+
+/** Resolve foreign checkout aliases; spell owned documents relative to the initialized workspace. */
+export async function workspaceDocumentPath(cwd: string, filePath: string): Promise<string> {
+	const resolved = await realPathOf(filePath);
+	if (resolved !== filePath && (await foreignCheckoutForRealPath(cwd, resolved))) return resolved;
+	if (!isPathInsideWorkspace(filePath, path.resolve(cwd))) {
+		const workspace = await realPathOf(cwd);
+		if (isPathInsideWorkspace(resolved, workspace)) return path.join(cwd, path.relative(workspace, resolved));
+	}
+	return filePath;
+}
+
+/**
+ * Add the checkouts holding `filePaths` to `client`'s workspace where the server would
+ * otherwise not load them ({@link workspaceFolderToAdd}), in one notification, and return
+ * once the server has them. Concurrent callers for one checkout share its delivery, which
+ * a caller's abort does not cancel. The server re-indexes, so the client's project-load
+ * wait covers that load too.
+ */
+export async function ensureWorkspaceFolders(
+	client: LspClient,
+	filePaths: readonly string[],
+	signal?: AbortSignal,
+	options?: { canonical?: boolean },
+): Promise<void> {
+	const wanted = new Set<string>();
+	for (const filePath of filePaths) {
+		throwIfAborted(signal);
+		const folder = await workspaceFolderToAdd(client, filePath, options?.canonical);
+		if (folder) wanted.add(folder);
+	}
+	if (wanted.size === 0) return;
+	throwIfAborted(signal);
+	let state = workspaceFolderStates.get(client);
+	if (!state) {
+		state = { added: new Map(), pendingLoads: 0, lastDelivery: Promise.resolve() };
+		workspaceFolderStates.set(client, state);
+	}
+	const folders = state.added;
+	const missing = [...wanted].filter(folder => !folders.has(folder));
+	if (missing.length > 0) {
+		// One delivery at a time, so a failed write rolls back only its own add's load.
+		const current = state;
+		const delivery = current.lastDelivery.catch(() => {}).then(() => addWorkspaceFolders(client, missing, current));
+		delivery.catch(() => {});
+		current.lastDelivery = delivery;
+		for (const folder of missing) folders.set(folder, delivery);
+	}
+	await untilAborted(signal, Promise.all([...wanted].map(folder => folders.get(folder))));
+}
+
+/** {@link ensureWorkspaceFolders} for one file. */
+export function ensureWorkspaceFolder(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
+	return ensureWorkspaceFolders(client, [filePath], signal);
+}
+
+async function addWorkspaceFolders(
+	client: LspClient,
+	added: readonly string[],
+	state: WorkspaceFolderState,
+): Promise<void> {
+	const undoLoad = restartProjectLoad(client);
+	// Progress already running when the add arrives says nothing about the new folders.
+	state.pendingLoads++;
+	try {
+		await sendNotification(
+			client,
+			"workspace/didChangeWorkspaceFolders",
+			{ event: { added: added.map(workspaceFolder), removed: [] } },
+			AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS),
+		);
+	} catch (err) {
+		for (const folder of added) state.added.delete(folder);
+		countFolderLoad(client, -1);
+		undoLoad();
+		throw err;
+	}
+	void client.watchedFiles?.refresh();
+	settleProjectLoadWithoutProgress(client);
+	rustAnalyzerReadyClients.delete(client);
+}
+
+/** Whether a change to `filePath` concerns `client`: inside its root or a checkout added to it. */
+async function clientServesPath(client: LspClient, filePath: string): Promise<boolean> {
+	if (isPathInsideWorkspace(filePath, path.resolve(client.cwd))) return true;
+	const file = await realPathOf(filePath);
+	if (isPathInsideWorkspace(file, await realPathOf(client.cwd))) return true;
+	const folders = workspaceFolderStates.get(client)?.added;
+	if (!folders?.size) return false;
+	return [...folders.keys()].some(folder => isPathInsideWorkspace(file, folder));
 }
 
 /**
@@ -944,9 +1489,7 @@ async function reconcileExecutedChanges(
 				}
 			}
 			if (!deleted) continue;
-			await sendNotification(activeClient, "textDocument/didClose", { textDocument: { uri } }, signal);
-			activeClient.openFiles.delete(uri);
-			activeClient.diagnostics.delete(uri);
+			await closeDocument(activeClient, uri, signal);
 		}
 		for (const uri of finalUris) {
 			if (!activeClient.openFiles.has(uri)) continue;
@@ -992,12 +1535,37 @@ export async function applyWorkspaceEditWithLsp(
 interface DynamicCapabilityRegistration {
 	id?: unknown;
 	method?: unknown;
+	registerOptions?: unknown;
 }
 
 interface DynamicCapabilityParams {
 	registrations?: DynamicCapabilityRegistration[];
 	unregisterations?: DynamicCapabilityRegistration[];
 	unregistrations?: DynamicCapabilityRegistration[];
+}
+
+/**
+ * The watcher of a server this client spawned and asked to hand watching over
+ * (`watchFiles`). A mux-shared server's watcher belongs to the mux, which
+ * outlives and is shared by every attached client.
+ */
+function ownWatchedFiles(client: LspClient): WatchedFilesForwarder | undefined {
+	// `watchFiles` is on unless configured `false`.
+	if (client.proc.sharedMux || client.config.watchFiles === false) return undefined;
+	client.watchedFiles ??= new WatchedFilesForwarder({
+		roots: () => currentWorkspaceFolders(client).map(folder => uriToFile(folder.uri)),
+		// Changes made by other processes keep the server current but are not use
+		// of it: stamping `lastActivity` here would let any busy workspace pin an
+		// otherwise idle server past `idleTimeoutMs` (issue #20451).
+		send: changes =>
+			writeNotification(
+				client,
+				WATCHED_FILES_METHOD,
+				{ changes },
+				AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS),
+			),
+	});
+	return client.watchedFiles;
 }
 
 function updateDynamicCapabilities(client: LspClient, message: LspJsonRpcRequest): void {
@@ -1012,6 +1580,9 @@ function updateDynamicCapabilities(client: LspClient, message: LspJsonRpcRequest
 		for (const registration of params.registrations) {
 			if (typeof registration.id === "string" && typeof registration.method === "string") {
 				registrations.set(registration.id, registration.method);
+				if (registration.method === WATCHED_FILES_METHOD) {
+					void ownWatchedFiles(client)?.register(registration.id, registration.registerOptions);
+				}
 			}
 		}
 		return;
@@ -1024,30 +1595,28 @@ function updateDynamicCapabilities(client: LspClient, message: LspJsonRpcRequest
 	for (const registration of unregistrations) {
 		if (typeof registration.id === "string") {
 			registrations.delete(registration.id);
+			void client.watchedFiles?.unregister(registration.id);
 		}
 	}
 }
 
-/** Whether the server advertised LSP 3.17 document diagnostic pulls statically or through registration. */
-export function supportsDocumentDiagnostics(client: LspClient): boolean {
-	const staticProvider = client.serverCapabilities?.diagnosticProvider;
-	if (staticProvider) return true;
-
+/**
+ * Whether the server handles `method`: its `capability` provider is set in the
+ * initialize result, or it registered the method dynamically.
+ */
+export function supportsMethod(client: LspClient, capability: string, method: string): boolean {
+	if (client.serverCapabilities?.[capability]) return true;
 	const registrations = client.dynamicCapabilityRegistrations;
 	if (!registrations) return false;
-	for (const method of registrations.values()) {
-		if (method === "textDocument/diagnostic") return true;
+	for (const registered of registrations.values()) {
+		if (registered === method) return true;
 	}
 	return false;
 }
 
-/** Workspace symbols can be advertised during initialize or registered after project loading. */
-export function supportsWorkspaceSymbols(client: LspClient): boolean {
-	if (client.serverCapabilities?.workspaceSymbolProvider) return true;
-	for (const method of client.dynamicCapabilityRegistrations?.values() ?? []) {
-		if (method === "workspace/symbol") return true;
-	}
-	return false;
+/** Whether the server advertised LSP 3.17 document diagnostic pulls statically or through registration. */
+export function supportsDocumentDiagnostics(client: LspClient): boolean {
+	return supportsMethod(client, "diagnosticProvider", "textDocument/diagnostic");
 }
 
 /**
@@ -1158,6 +1727,18 @@ function commandBasename(command: string): string {
  * binary. Callers use it to gate rust-analyzer-only requests such as
  * `rust-analyzer/reloadWorkspace` (see {@link reloadServer}).
  */
+/**
+ * The `Cargo.toml` files rust-analyzer can discover under `root`, sorted and joined, so a reload
+ * can tell whether the crate set changed since initialize (gitignored dirs such as `target/` skipped).
+ */
+export async function listCargoManifests(root: string, signal?: AbortSignal): Promise<string> {
+	const { matches } = await glob({ pattern: "**/Cargo.toml", path: root, gitignore: true, cache: false, signal });
+	return matches
+		.map(match => match.path)
+		.sort()
+		.join("\n");
+}
+
 export function isRustAnalyzerClient(client: LspClient): boolean {
 	return (
 		commandBasename(client.config.command) === "rust-analyzer" ||
@@ -1165,8 +1746,35 @@ export function isRustAnalyzerClient(client: LspClient): boolean {
 	);
 }
 
-function isRustAnalyzerStatusTimeout(err: unknown): boolean {
-	return err instanceof Error && err.message.startsWith("LSP request rust-analyzer/analyzerStatus timed out after ");
+const TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE = /^typescript-language-server(?:\.cmd|\.exe)?$/i;
+
+/** `typescript-language-server`'s error log line when its tsserver child exits. */
+const TSSERVER_EXIT_LOG = /^\[tsclient\] \[tsserver\] Exited(?:\. Code: | with error\. )/;
+
+export function isTypeScriptLanguageServerClient(client: LspClient): boolean {
+	const { command, resolvedCommand } = client.config;
+	return (
+		TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE.test(commandBasename(command)) ||
+		(resolvedCommand !== undefined && TYPESCRIPT_LANGUAGE_SERVER_BASENAME_RE.test(commandBasename(resolvedCommand)))
+	);
+}
+
+function recordClientExit(client: LspClient, error: Error): void {
+	const failure = clientExitErrors.get(client) ?? error;
+	clientExitErrors.set(client, failure);
+	for (const pending of client.pendingRequests.values()) {
+		pending.reject(failure);
+	}
+	client.pendingRequests.clear();
+}
+
+const CLANGD_BASENAME_RE = /^clangd(?:-\d+)?(?:\.exe)?$/i;
+
+/** True when the configured or resolved binary is clangd (`clangd`, `clangd-18`, `clangd.exe`). */
+function isClangdConfig(config: ServerConfig): boolean {
+	return [config.command, config.resolvedCommand].some(
+		command => command !== undefined && CLANGD_BASENAME_RE.test(commandBasename(command)),
+	);
 }
 
 async function waitForRustAnalyzerWorkspace(client: LspClient, signal?: AbortSignal): Promise<void> {
@@ -1187,7 +1795,7 @@ async function waitForRustAnalyzerWorkspace(client: LspClient, signal?: AbortSig
 			status = await sendRequest(client, "rust-analyzer/analyzerStatus", {}, signal, statusRequestTimeoutMs);
 		} catch (err) {
 			throwIfAborted(signal);
-			if (!isRustAnalyzerStatusTimeout(err)) {
+			if (!(err instanceof LspRequestTimeoutError) || Date.now() >= deadline) {
 				if (rustAnalyzerQuiescence.get(client) === false || client.activeProgressTokens.size > 0) {
 					throw new Error("rust-analyzer indexing is incomplete; retry after background loading finishes.");
 				}
@@ -1217,6 +1825,66 @@ async function waitForRustAnalyzerWorkspace(client: LspClient, signal?: AbortSig
 }
 
 const PROJECT_LOAD_TIMEOUT_MS = 15_000;
+
+/**
+ * Extends a client's pending project-load wait for another load and returns the undo, or
+ * `undefined` once the wait has ended.
+ */
+const projectLoadExtenders = new WeakMap<LspClient, () => (() => void) | undefined>();
+
+/** A project-load wait that the server's progress, its exit, or {@link PROJECT_LOAD_TIMEOUT_MS} ends. */
+function createProjectLoad(): {
+	signal: Pick<LspClient, "projectLoaded" | "resolveProjectLoaded">;
+	extend: () => (() => void) | undefined;
+} {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	let settled = false;
+	const finish = () => {
+		clearTimeout(timeout);
+		settled = true;
+		resolve();
+	};
+	// Auto-resolve after timeout in case server doesn't use progress tokens
+	let deadline = Date.now() + PROJECT_LOAD_TIMEOUT_MS;
+	let timeout = setTimeout(finish, PROJECT_LOAD_TIMEOUT_MS);
+	const rearm = (at: number) => {
+		clearTimeout(timeout);
+		deadline = at;
+		timeout = setTimeout(finish, Math.max(0, at - Date.now()));
+	};
+	const extend = () => {
+		if (settled) return undefined;
+		const previous = deadline;
+		rearm(Date.now() + PROJECT_LOAD_TIMEOUT_MS);
+		return () => {
+			if (!settled) rearm(previous);
+		};
+	};
+	return { signal: { projectLoaded: promise, resolveProjectLoaded: finish }, extend };
+}
+
+/**
+ * Make `client`'s project-load wait cover a load the server just started: a wait still
+ * pending keeps its promise (callers already awaiting it see the new load end), an ended
+ * one is replaced. Returns the undo for a load that never started.
+ */
+function restartProjectLoad(client: LspClient): () => void {
+	const undo = projectLoadExtenders.get(client)?.() ?? startProjectLoad(client);
+	// However the load ends (its progress, the fallback timer, process exit), adds still
+	// counted as unstarted belong to it and must not hold up the next one.
+	client.projectLoaded.then(() => {
+		const state = workspaceFolderStates.get(client);
+		if (state) state.pendingLoads = 0;
+	});
+	return undo;
+}
+
+function startProjectLoad(client: LspClient): () => void {
+	const next = createProjectLoad();
+	Object.assign(client, next.signal);
+	projectLoadExtenders.set(client, next.extend);
+	return next.signal.resolveProjectLoaded;
+}
 
 /** Max time to wait for graceful LSP shutdown and process exit. */
 const SHUTDOWN_TIMEOUT_MS = 5_000;
@@ -1296,7 +1964,7 @@ export function shutdownStaleClients(
 		const stale = Array.from(clients.values()).filter(
 			client => normalizePathForComparison(client.cwd) === resolvedCwd && !fresh.has(client.name),
 		);
-		const results = await Promise.all(stale.map(client => shutdownClientInstance(client)));
+		const results = await Promise.all(stale.map(client => shutdownClientServer(client)));
 		const failed = stale.filter((_client, index) => results[index] !== true);
 		if (failed.length > 0) {
 			throw new Error(
@@ -1319,6 +1987,21 @@ export function shutdownStaleClients(
 /** Allow an explicit user reload to retry a matching initialization failure immediately. */
 export function clearInitializationFailure(config: ServerConfig, cwd: string): void {
 	initFailures.delete(getLspClientKey(config, cwd));
+}
+
+/**
+ * Environment that activates the Python virtual environment in `dir` (`.venv` or
+ * `venv`), as `source <venv>/bin/activate` would. Python servers analyze against the
+ * interpreter they find on PATH; pyright does not look for a project venv on its own.
+ */
+async function virtualEnvOverlay(dir: string): Promise<Record<string, string> | undefined> {
+	for (const name of [".venv", "venv"]) {
+		const venv = path.join(dir, name);
+		if (!(await Bun.file(path.join(venv, "pyvenv.cfg")).exists())) continue;
+		const bin = path.join(venv, process.platform === "win32" ? "Scripts" : "bin");
+		return { VIRTUAL_ENV: venv, PATH: [bin, Bun.env.PATH].filter(Boolean).join(path.delimiter) };
+	}
+	return undefined;
 }
 
 /**
@@ -1406,103 +2089,74 @@ export async function getOrCreateClient(
 	const lockToken = Symbol();
 	const initializationController = new AbortController();
 	const initializationSignal = initializationController.signal;
+	const startupTimer = setTimeout(
+		() => initializationController.abort(new LspRequestTimeoutError("initialize", LSP_STARTUP_MAX_MS)),
+		LSP_STARTUP_MAX_MS,
+	);
 	const clientPromise = (async () => {
 		let cleanInitializationExitRetries = 0;
 		while (true) {
+			throwIfAborted(initializationSignal);
 			const baseCommand = config.resolvedCommand ?? config.command;
 			const baseArgs = config.args ?? [];
-			// Sent in both the mux handshake and `initialize`: a reused shared server
-			// answers `initialize` from cache, so the mux keys servers on these options.
-			const initializationOptions = config.initOptions ?? {};
-
-			// Wrap with lspmux if available and supported
-			const { command, args, env } = isLspmuxSupported(baseCommand)
+			// The daemon's identity and initialize must agree, including clangd's build-status opt-in.
+			const initializationOptions = isClangdConfig(config)
+				? { clangdFileStatus: true, ...config.initOptions }
+				: (config.initOptions ?? {});
+			const wrapped = isLspmuxSupported(baseCommand)
 				? await getLspmuxCommand(baseCommand, baseArgs)
 				: { command: baseCommand, args: baseArgs };
-
-			// Prefer the broker-shared server unless an external lspmux wrapper is
-			// already multiplexing this command. Any shared-path failure falls back
-			// to a private spawn so LSP never regresses on broker trouble.
-			let proc: LspTransport | null = null;
-			if (sharedLspEnabled && command === baseCommand) {
-				proc = await connectSharedLspTransport({
-					command,
-					args,
-					cwd,
-					env,
-					initializationOptions,
-					signal: initializationSignal,
-				});
-			}
+			const { command, args } = wrapped;
+			const venvEnv = await virtualEnvOverlay(cwd);
+			const env = venvEnv ? { ...wrapped.env, ...venvEnv } : wrapped.env;
+			let proc: LspTransport | null =
+				isSharedLspEnabled() && command === baseCommand
+					? await connectSharedLspTransport({
+							command,
+							args,
+							cwd,
+							env,
+							initializationOptions,
+							signal: initializationSignal,
+						})
+					: null;
 			throwIfAborted(initializationSignal);
 			if (!proc) {
 				const spawnEnv = env ? { ...Bun.env, ...env } : Bun.env;
-				const spawnCommand: StdioSpawnCommand =
-					process.platform === "win32" && /\.(?:cmd|bat)$/i.test(command)
-						? await resolveStdioSpawnCommand(
-								{ command, args },
-								{
-									cwd,
-									env: spawnEnv,
-									platform: process.platform,
-									hostHasInheritableConsole: hostHasInheritableConsole(),
-								},
-							)
-						: { cmd: [command, ...args], detached: process.platform !== "win32" };
+				const spawnCommand = await resolveStdioSpawnCommand(command, args, {
+					cwd,
+					env: spawnEnv,
+					signal: initializationSignal,
+				});
 				throwIfAborted(initializationSignal);
-				proc = ptree.spawn(spawnCommand.cmd, {
+				proc = ptree.spawn(spawnCommand, {
 					cwd,
 					stdin: "pipe",
 					env: spawnEnv,
-					detached: spawnCommand.detached,
-					windowsHide: spawnCommand.windowsHide,
-					windowsVerbatimArguments: spawnCommand.windowsVerbatimArguments,
+					detached: process.platform !== "win32",
+					windowsHide: process.platform === "win32" ? !hostHasInheritableConsole() : undefined,
+					windowsVerbatimArguments: process.platform === "win32" && usesVerbatimStdioArguments(spawnCommand),
 				});
 			}
 			if (proc instanceof ptree.ChildProcess) {
 				const localProcess = proc;
-				// A launcher can exit while descendants still own its pipes and memory.
-				// Observe the raw exit before the stderr-draining wrapper can block.
+				// The launcher can exit while descendants retain its pipes; reap the tree before stderr EOF.
 				void localProcess.proc.exited.then(
 					() => localProcess.kill(),
 					() => localProcess.kill(),
 				);
 			}
-
-			let projectLoadedSettled = true;
-			let projectLoadTimeout: Timer | undefined;
-
-			/**
-			 * (Re-)arm the project-loaded promise. Runs at client creation and again
-			 * whenever a new $/progress loading cycle begins after the previous one
-			 * settled. Project-aware servers (typescript-language-server above all)
-			 * load projects on demand, so the first cycle finishing does not mean a
-			 * later on-demand load or a post-reload reload is complete. A still
-			 * pending cycle is never replaced — re-arming mid-cycle would strand
-			 * waiters on the old promise.
-			 */
-			const armProjectLoaded = (): void => {
-				if (!projectLoadedSettled) return;
-				projectLoadedSettled = false;
-				client.projectLoaded = new Promise<void>(resolve => {
-					client.resolveProjectLoaded = () => {
-						if (projectLoadedSettled) return;
-						clearTimeout(projectLoadTimeout);
-						projectLoadedSettled = true;
-						resolve();
-					};
-				});
-				// Auto-resolve after timeout in case server doesn't use progress tokens
-				projectLoadTimeout = setTimeout(client.resolveProjectLoaded, PROJECT_LOAD_TIMEOUT_MS);
-			};
-
+			const transport = proc;
+			const projectLoad = createProjectLoad();
 			const client: LspClient = {
 				name: key,
 				cwd,
-				proc,
+				proc: transport,
 				config,
 				requestId: 0,
 				diagnostics: new EquivalentUriMap(),
+				publishedDiagnostics: new EquivalentUriMap(),
+				pulledDiagnostics: new EquivalentUriMap(),
 				diagnosticsVersion: 0,
 				dynamicCapabilityRegistrations: new Map(),
 				openFiles: new Map(),
@@ -1512,43 +2166,29 @@ export async function getOrCreateClient(
 				lastActivity: Date.now(),
 				startedAt: Date.now(),
 				writeQueue: Promise.resolve(),
-				activeProgressTokens: new Set(),
-				// Placeholders, replaced synchronously by armProjectLoaded() below.
-				projectLoaded: Promise.resolve(),
-				resolveProjectLoaded: () => {},
-				rearmProjectLoaded: armProjectLoaded,
+				activeProgressTokens: new Map(),
+				...projectLoad.signal,
 			};
-			armProjectLoaded();
-
+			client.rearmProjectLoaded = () => {
+				restartProjectLoad(client);
+			};
+			projectLoadExtenders.set(client, projectLoad.extend);
 			let initializationExit: LspServerExitError | undefined;
-			// Register crash recovery - remove client on process exit
-			proc.exited.then(async exitCode => {
-				await proc.waitForStderrDrain?.(EXIT_STDERR_DRAIN_MS);
-				const wasConnecting = client.status === "connecting";
+			const onExit = async (exitCode: number) => {
+				await transport.waitForStderrDrain?.(EXIT_STDERR_DRAIN_MS);
+				const connecting = client.status === "connecting";
 				if (clients.get(key) === client) clients.delete(key);
 				maybeStopIdleChecker();
 				client.resolveProjectLoaded();
-				const code = proc.exitCode ?? exitCode;
-				if (wasConnecting) {
-					initializationExit = processExitError(proc, code, true);
-				}
+				client.watchedFiles?.close();
+				const failure = processExitError(transport, transport.exitCode ?? exitCode, connecting);
+				if (connecting) initializationExit = failure;
 				client.status = "error";
-
-				// Reject any pending requests — the server is gone, they will never complete.
-				if (client.pendingRequests.size > 0) {
-					const err = initializationExit ?? processExitError(proc, code, false);
-					for (const pending of client.pendingRequests.values()) {
-						pending.reject(err);
-					}
-					client.pendingRequests.clear();
-				}
-			});
-
-			// Start background message reader
-			startMessageReader(client);
-
+				recordClientExit(client, failure);
+			};
+			void transport.exited.then(onExit, () => onExit(transport.exitCode ?? -1));
+			logger.withoutContext(() => startMessageReader(client));
 			try {
-				// Send initialize request
 				const initResult = (await sendRequest(
 					client,
 					"initialize",
@@ -1556,20 +2196,14 @@ export async function getOrCreateClient(
 						processId: process.pid,
 						rootUri: fileToUri(cwd),
 						rootPath: cwd,
-						capabilities: CLIENT_CAPABILITIES,
+						capabilities: config.watchFiles === false ? CLIENT_CAPABILITIES : WATCHING_CLIENT_CAPABILITIES,
 						initializationOptions,
 						workspaceFolders: currentWorkspaceFolders(client),
 					},
 					initializationSignal,
 				)) as { capabilities?: unknown };
-
-				if (!initResult) {
-					throw new Error("Failed to initialize LSP: no response");
-				}
-
+				if (!initResult) throw new Error("Failed to initialize LSP: no response");
 				client.serverCapabilities = initResult.capabilities as LspClient["serverCapabilities"];
-
-				// Finish the initialize handshake before publishing the client as ready.
 				await sendNotification(client, "initialized", {}, initializationSignal);
 				await sendNotification(
 					client,
@@ -1577,56 +2211,49 @@ export async function getOrCreateClient(
 					{ settings: config.settings ?? {} },
 					initializationSignal,
 				);
-				if (initializationExit || proc.exitCode !== null) {
-					throw initializationExit ?? processExitError(proc, proc.exitCode, true);
+				if (initializationExit || transport.exitCode !== null) {
+					throw initializationExit ?? processExitError(transport, transport.exitCode, true);
 				}
-
-				client.status = "ready";
-				// Publish only after init succeeds: pre-init clients are reachable
-				// solely through clientLocks, so concurrent callers (warmup vs first
-				// tool call) wait for init instead of using an unacknowledged client.
 				if (invalidatedClientKeys.has(key)) {
 					throw new Error(`LSP configuration was superseded during initialization: ${config.command}`);
 				}
+				client.status = "ready";
+				if (isRustAnalyzerClient(client))
+					client.cargoManifests = listCargoManifests(client.cwd).catch(() => undefined);
 				clients.set(key, client);
 				maybeStartIdleChecker(client);
 				initFailures.delete(key);
 				return client;
 			} catch (err) {
-				// Clean up on initialization failure
 				client.status = "error";
 				if (clients.get(key) === client) clients.delete(key);
 				maybeStopIdleChecker();
 				client.resolveProjectLoaded();
-				proc.kill();
-				const initializationError = initializationExit ?? err;
-				const message =
-					initializationError instanceof Error ? initializationError.message : String(initializationError);
-				const cleanInitializationExit = isCleanInitializationExit(initializationError);
+				client.watchedFiles?.close();
+				if (transport instanceof ptree.ChildProcess) transport.kill(undefined, -1);
+				else transport.kill();
+				const failure = initializationExit ?? err;
+				const cleanExit = isCleanInitializationExit(failure);
 				if (
-					cleanInitializationExit &&
+					cleanExit &&
 					cleanInitializationExitRetries < CLEAN_INITIALIZATION_EXIT_RETRY_COUNT &&
 					!invalidatedClientKeys.has(key) &&
 					!initializationSignal.aborted
 				) {
 					cleanInitializationExitRetries++;
-					await proc.exited.catch(() => {});
+					await transport.exited.catch(() => {});
 					continue;
 				}
-				// Negative-cache deterministic failures. Timeouts under a
-				// caller-shortened deadline (warmup/writethrough) and caller-signal
-				// aborts are transient — the server may simply be slow or the user may
-				// have cancelled, so a later call with a fresh deadline should retry.
-				// A clean code-0 initialization exit is transient too, even if the
-				// bounded replacement also exits; surface the concrete failure without
-				// poisoning the next independent request with a stale negative cache.
-				if (!cleanInitializationExit && !invalidatedClientKeys.has(key) && !initializationSignal.aborted) {
+				const cause = failure instanceof Error ? failure.message : String(failure);
+				const message = "Failed to initialize LSP server " + command + ": " + cause;
+				if (!cleanExit && !invalidatedClientKeys.has(key) && !initializationSignal.aborted) {
 					initFailures.set(key, { at: Date.now(), message });
 				}
-				throw initializationError;
+				if (initializationSignal.aborted) throw abortReason(initializationSignal);
+				throw new Error(message, { cause: failure });
 			}
 		}
-	})();
+	})().finally(() => clearTimeout(startupTimer));
 
 	const pending: PendingClient = {
 		key,
@@ -1713,6 +2340,82 @@ export function endPendingDiskWrite(filePath: string): void {
 }
 
 /**
+ * Open documents no OMP operation has used for this long are closed before the next
+ * document opens. A server keeps the project of every open document loaded, and a
+ * TypeScript server drops a project whose documents are all closed when it handles
+ * the next open.
+ */
+const OPEN_FILE_IDLE_MS = 5 * 60 * 1000;
+
+/**
+ * Close documents no OMP operation has used within {@link OPEN_FILE_IDLE_MS}. Overlays
+ * ahead of disk and documents mid-open, sync or refresh stay open. Each close is queued
+ * before the caller's didOpen and is written even if the caller aborts first, so the
+ * server always sees the close a later reopen assumes. Its drain is bounded by `signal`,
+ * or by its own timeout once `signal` aborted before the write, so a server that stops
+ * reading stdin is torn down as it would be for that didOpen.
+ */
+function closeIdleFiles(client: LspClient, signal?: AbortSignal): void {
+	const idleBefore = Date.now() - OPEN_FILE_IDLE_MS;
+	for (const [uri, info] of client.openFiles) {
+		if (info.lastUsedAt > idleBefore) continue;
+		if (pendingDiskWrites.has(uri) || fileOperationLocks.has(`${client.name}:${uri}`)) continue;
+		client.openFiles.delete(uri);
+		client.diagnostics.delete(uri);
+		client.pulledDiagnostics.delete(uri);
+		client.publishedDiagnostics.delete(uri);
+		(client.idleClosedFiles ??= new Map()).set(uri, info.version);
+		const notification: LspJsonRpcNotification = {
+			jsonrpc: "2.0",
+			method: "textDocument/didClose",
+			params: { textDocument: { uri } },
+		};
+		// A failed write means the client is torn down or its process is gone.
+		void queueWriteMessage(client, notification, signal, true).catch(() => {});
+	}
+}
+
+/** Sends `textDocument/didOpen` for `uri` (its version continuing past an idle close) and tracks it as open. */
+async function openTrackedDocument(
+	client: LspClient,
+	uri: string,
+	languageId: string,
+	content: string,
+	signal: AbortSignal | undefined,
+): Promise<void> {
+	const version = (client.idleClosedFiles?.get(uri) ?? 0) + 1;
+	await sendNotification(
+		client,
+		"textDocument/didOpen",
+		{ textDocument: { uri, languageId, version, text: content } },
+		signal,
+	);
+	trackOpenedFile(client, uri, languageId, version, content);
+}
+
+/**
+ * Track a document the server just opened at `version`. A document OMP closed
+ * (for idleness, or to reopen it for diagnostics) is marked reopened, so diagnostics
+ * waits treat the empty publish that cleared its earlier life as provisional.
+ */
+function trackOpenedFile(client: LspClient, uri: string, languageId: string, version: number, content: string): void {
+	const reopened = client.idleClosedFiles?.delete(uri) === true;
+	client.openFiles.set(uri, {
+		version,
+		languageId,
+		syncedHash: documentSignature(content),
+		syncedContent: saveIncludesText(client) ? content : undefined,
+		lastUsedAt: Date.now(),
+		reopenedAt: reopened ? Date.now() : undefined,
+	});
+	client.lastActivity = Date.now();
+	if (!silentLoadOpenedClients.has(client)) {
+		silentLoadOpenedClients.add(client);
+		settleProjectLoadWithoutProgress(client);
+	}
+}
+
+/**
  * Ensure a file is opened in the LSP client.
  * Sends didOpen notification if the file is not already tracked.
  */
@@ -1723,7 +2426,9 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 	const lockKey = `${client.name}:${uri}`;
 
 	// Check if file is already open
-	if (client.openFiles.has(uri)) {
+	const openFile = client.openFiles.get(uri);
+	if (openFile) {
+		openFile.lastUsedAt = Date.now();
 		return;
 	}
 
@@ -1751,31 +2456,12 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
 			throw err;
 		}
 		if (pendingDiskWrites.has(uri)) return;
+		await ensureWorkspaceFolder(client, filePath, signal);
 		const languageId = client.config.languageId ?? detectLanguageId(filePath);
 		throwIfAborted(signal);
 
-		await sendNotification(
-			client,
-			"textDocument/didOpen",
-			{
-				textDocument: {
-					uri,
-					languageId,
-					version: 1,
-					text: content,
-				},
-			},
-			signal,
-		);
-
-		const info: OpenFile = {
-			version: 1,
-			languageId,
-			syncedHash: documentSignature(content),
-			syncedContent: saveIncludesText(client) ? content : undefined,
-		};
-		client.openFiles.set(uri, info);
-		client.lastActivity = Date.now();
+		closeIdleFiles(client, signal);
+		await openTrackedDocument(client, uri, languageId, content, signal);
 	})();
 
 	fileOperationLocks.set(lockKey, openPromise);
@@ -1796,9 +2482,11 @@ export async function ensureFileOpen(client: LspClient, filePath: string, signal
  * positions from disk. This reads the file and, when its contents diverge from the
  * text last sent to the server, pushes a `didChange` so the server's copy matches
  * the disk text the position was derived from. Untracked files fall through to
- * {@link ensureFileOpen}; unchanged files send nothing.
- * Returns `true` only when a `didChange` was pushed for a reconciled overlay — the
- * caller can then wait for fresh diagnostics, since the stale ones were dropped.
+ * {@link ensureFileOpen}; unchanged files send nothing; a tracked file gone from
+ * disk is closed so the server stops answering for it.
+ * Returns `true` when the caller should wait for fresh diagnostics because the stale
+ * ones were dropped: a `didChange` was pushed for a reconciled overlay, or a document
+ * closed for idleness was reopened.
  * A file with an in-flight OMP write ({@link beginPendingDiskWrite}) is skipped
  * entirely: its overlay leads disk, so reading disk back would revert the server
  * to pre-write content.
@@ -1810,11 +2498,43 @@ export async function reconcileFileFromDisk(
 ): Promise<boolean> {
 	throwIfAborted(signal);
 	const uri = fileToUri(filePath);
-	if (!client.openFiles.has(uri)) {
+	const openFile = client.openFiles.get(uri);
+	if (!openFile) {
+		const reopening = client.idleClosedFiles?.has(uri) === true;
 		await ensureFileOpen(client, filePath, signal);
-		return false;
+		return reopening && client.openFiles.has(uri);
 	}
+	openFile.lastUsedAt = Date.now();
+	return syncOpenFileFromDisk(client, filePath, uri, "throw", signal);
+}
 
+/** What a sync does with an open document whose file can no longer be read as text. */
+export type UnreadableOpenFile = "throw" | "close";
+
+/** What stat says identifies a file's bytes (change time, modification time, size); undefined when stat fails. */
+async function diskStamp(filePath: string): Promise<string | undefined> {
+	try {
+		const stats = await fs.stat(filePath, { bigint: true });
+		return `${stats.ctimeNs}:${stats.mtimeNs}:${stats.size}`;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Push disk text for an open document whose overlay diverged from it; `true` when a
+ * `didChange` went out. Does not count as a use of the document, so a sync of every
+ * open document leaves idle ones to close. A file gone from disk is closed; one that
+ * exists but cannot be read (a directory now, no permission, a FIFO) throws or is
+ * closed per `unreadable`.
+ */
+async function syncOpenFileFromDisk(
+	client: LspClient,
+	filePath: string,
+	uri: string,
+	unreadable: UnreadableOpenFile,
+	signal?: AbortSignal,
+): Promise<boolean> {
 	// An in-flight OMP write has already synced newer (possibly formatted) text to
 	// the server ahead of committing it to disk; the on-disk file is the stale side,
 	// so reconciling from it would clobber the overlay. Leave it to the write.
@@ -1833,29 +2553,37 @@ export async function reconcileFileFromDisk(
 	const reconcilePromise = (async () => {
 		throwIfAborted(signal);
 		const info = client.openFiles.get(uri);
-		if (!info) {
-			await ensureFileOpen(client, filePath, signal);
-			return;
-		}
+		if (!info) return;
+
+		// A file whose stat is unchanged since a sync that left the server holding its text needs
+		// no read: the sweep over every open document then costs one stat each.
+		const stamp = await diskStamp(filePath);
+		throwIfAborted(signal);
+		if (stamp !== undefined && info.disk?.stamp === stamp && info.disk.hash === info.syncedHash) return;
 
 		let content: string;
 		try {
 			content = await readTextFromDisk(filePath);
 			throwIfAborted(signal);
 		} catch (err) {
-			if (isEnoent(err)) return;
-			throw err;
+			if (!isEnoent(err) && (unreadable === "throw" || signal?.aborted)) throw err;
+			// Deleted (or unreadable) outside OMP; a write that started meanwhile owns the overlay instead.
+			if (!pendingDiskWrites.has(uri)) await closeDocument(client, uri, signal);
+			return;
 		}
 
 		// Re-check after the (awaited) disk read: a write may have started and
 		// synced its overlay in the meantime, making this disk snapshot stale.
 		if (pendingDiskWrites.has(uri)) return;
 		const signature = documentSignature(content);
+		// Stat before read: a change in between leaves an older stamp, which only forces a later re-read.
+		if (stamp !== undefined) info.disk = { stamp, hash: signature };
 		if (signature === info.syncedHash) return;
 
 		// Drop cached diagnostics computed against the stale document before the
 		// server recomputes them for the reconciled content.
 		client.diagnostics.delete(uri);
+		client.pulledDiagnostics.delete(uri);
 		const version = ++info.version;
 		throwIfAborted(signal);
 		await sendNotification(
@@ -1883,6 +2611,39 @@ export async function reconcileFileFromDisk(
 }
 
 /**
+ * Reconciles every document the client holds open against disk.
+ *
+ * A project-wide request answers with ranges for every file it touches. An
+ * already-open consumer that was edited outside OMP keeps a stale overlay, so
+ * the server's ranges still point at the old text — applying them to the
+ * current disk text writes the new identifier into the wrong lines while the
+ * request reports success (#15772). Reconciling only the requested target
+ * leaves those consumers stale, so sync all open documents first.
+ *
+ * Files with an in-flight OMP write are skipped (their overlay leads disk),
+ * unchanged files send nothing, and `excludeUri` is left for the caller to
+ * sync. The sweep is not a use of each document, so idle ones still close.
+ * `unreadable: "close"` closes a document whose file can no longer be read,
+ * so one broken file does not fail a query about another.
+ * Returns the number of documents that were re-synced.
+ */
+export async function reconcileOpenFilesFromDisk(
+	client: LspClient,
+	signal?: AbortSignal,
+	excludeUri?: string,
+	unreadable: UnreadableOpenFile = "throw",
+): Promise<number> {
+	let reconciled = 0;
+	for (const [uri, info] of Array.from(client.openFiles)) {
+		if (uri === excludeUri || !uri.startsWith("file://")) continue;
+		throwIfAborted(signal);
+		if (client.openFiles.get(uri) !== info) continue;
+		if (await syncOpenFileFromDisk(client, uriToFile(uri), uri, unreadable, signal)) reconciled++;
+	}
+	return reconciled;
+}
+
+/**
  * Prepare a semantic request against the current client-wide document snapshots.
  *
  * Refreshing only the requested file leaves imported open documents pinned to
@@ -1895,19 +2656,21 @@ export async function reconcileFileFromDisk(
 export async function prepareFileForRequest(
 	client: LspClient,
 	filePath: string,
-	options: { signal?: AbortSignal; refreshDiagnostics?: boolean; preserveTargetOverlay?: boolean } = {},
+	options: {
+		signal?: AbortSignal;
+		refreshDiagnostics?: boolean;
+		preserveTargetOverlay?: boolean;
+		unreadable?: UnreadableOpenFile;
+	} = {},
 ): Promise<boolean> {
-	const { signal, refreshDiagnostics = false, preserveTargetOverlay = false } = options;
+	const { signal, refreshDiagnostics = false, preserveTargetOverlay = false, unreadable = "throw" } = options;
 	throwIfAborted(signal);
 	const targetUri = fileToUri(filePath);
-	let dependenciesChanged = false;
-	for (const uri of Array.from(client.openFiles.keys())) {
-		if (uri === targetUri) continue;
-		if (await reconcileFileFromDisk(client, uriToFile(uri), signal)) dependenciesChanged = true;
-	}
+	const dependenciesChanged = (await reconcileOpenFilesFromDisk(client, signal, targetUri, unreadable)) > 0;
 	if (preserveTargetOverlay) {
 		if (dependenciesChanged) {
 			client.diagnostics.delete(targetUri);
+			client.pulledDiagnostics.delete(targetUri);
 			await notifySaved(client, filePath, signal);
 		}
 		return dependenciesChanged;
@@ -1926,16 +2689,10 @@ export async function prepareFileForRequest(
  * Returns immediately if loading already completed or timed out.
  */
 export async function waitForProjectLoaded(client: LspClient, signal?: AbortSignal): Promise<void> {
-	if (signal?.aborted) return;
-	await Promise.race([
-		client.projectLoaded,
-		...(signal
-			? [new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }))]
-			: []),
-	]);
-	if (isRustAnalyzerClient(client)) {
-		await waitForRustAnalyzerWorkspace(client, signal);
-	}
+	throwIfAborted(signal);
+	await untilAborted(signal, client.projectLoaded);
+	throwIfAborted(signal);
+	if (isRustAnalyzerClient(client)) await waitForRustAnalyzerWorkspace(client, signal);
 }
 
 /**
@@ -1961,37 +2718,21 @@ export async function syncContent(
 	const syncPromise = (async () => {
 		// Clear stale diagnostics before syncing new content
 		client.diagnostics.delete(uri);
+		client.pulledDiagnostics.delete(uri);
 
 		const info = client.openFiles.get(uri);
 
 		if (!info) {
-			// Open file with provided content instead of reading from disk
-			const languageId = client.config.languageId ?? detectLanguageId(filePath);
 			throwIfAborted(signal);
-			await sendNotification(
-				client,
-				"textDocument/didOpen",
-				{
-					textDocument: {
-						uri,
-						languageId,
-						version: 1,
-						text: content,
-					},
-				},
-				signal,
-			);
-			const openedInfo: OpenFile = {
-				version: 1,
-				languageId,
-				syncedHash: documentSignature(content),
-				syncedContent: saveIncludesText(client) ? content : undefined,
-			};
-			client.openFiles.set(uri, openedInfo);
-			client.lastActivity = Date.now();
+			closeIdleFiles(client, signal);
+			// Open file with provided content instead of reading from disk
+			await ensureWorkspaceFolder(client, filePath, signal);
+			const languageId = client.config.languageId ?? detectLanguageId(filePath);
+			await openTrackedDocument(client, uri, languageId, content, signal);
 			return;
 		}
 
+		info.lastUsedAt = Date.now();
 		const version = ++info.version;
 		throwIfAborted(signal);
 		await sendNotification(
@@ -2047,6 +2788,7 @@ export async function notifySaved(client: LspClient, filePath: string, signal?: 
 		throwIfAborted(signal);
 		const info = client.openFiles.get(uri);
 		if (!info) return; // File not open, nothing to notify
+		info.lastUsedAt = Date.now();
 		const text = saveIncludesText(client) ? (info.syncedContent ?? (await readTextFromDisk(filePath))) : undefined;
 		throwIfAborted(signal);
 		await sendNotification(
@@ -2066,8 +2808,7 @@ export async function notifySaved(client: LspClient, filePath: string, signal?: 
 }
 
 function isPathInsideWorkspace(filePath: string, workspace: string): boolean {
-	const relative = path.relative(workspace, path.resolve(filePath));
-	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+	return pathIsWithinLexical(workspace, path.resolve(filePath));
 }
 
 /** Budget for the one-way watched-files notification: a wedged server that
@@ -2088,28 +2829,40 @@ export async function notifyClientWatchedFiles(
 ): Promise<void> {
 	throwIfAborted(signal);
 	if (changes.length === 0) return;
-
-	const workspace = path.resolve(client.cwd);
-	const clientChanges = changes
-		.filter(change => isPathInsideWorkspace(change.filePath, workspace))
-		.map(change => {
-			const uri = fileToUri(change.filePath);
+	const paths = await Promise.all(changes.map(change => workspaceDocumentPath(client.cwd, change.filePath)));
+	const served = await Promise.all(paths.map(filePath => clientServesPath(client, filePath)));
+	const clientChanges = changes.flatMap((change, index) => {
+		if (!served[index]) return [];
+		const uri = fileToUri(paths[index]!);
+		const published = client.diagnostics.get(uri);
+		const current =
+			change.type === FileChangeType.Changed &&
+			pendingDiskWrites.has(uri) &&
+			published !== undefined &&
+			published.version === client.openFiles.get(uri)?.version;
+		if (!current) {
 			client.diagnostics.delete(uri);
-			return { uri, type: change.type };
-		});
+			client.pulledDiagnostics.delete(uri);
+		}
+		return [{ uri, type: change.type }];
+	});
 	if (clientChanges.length === 0) return;
-
 	const timeoutSignal = AbortSignal.timeout(WATCHED_FILES_NOTIFY_TIMEOUT_MS);
 	const sendSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-	// A watcher notification alone does not replace an open document overlay.
 	for (const change of clientChanges) {
-		if (change.type === FileChangeType.Changed && client.openFiles.has(change.uri)) {
+		if (
+			change.type === FileChangeType.Changed &&
+			!pendingDiskWrites.has(change.uri) &&
+			client.openFiles.has(change.uri)
+		) {
 			await refreshFile(client, uriToFile(change.uri), sendSignal);
 		}
 	}
-	await sendNotification(client, "workspace/didChangeWatchedFiles", { changes: clientChanges }, sendSignal);
-	if (clientChanges.every(change => change.type === FileChangeType.Changed)) return;
-	await Promise.all(Array.from(client.openFiles.keys(), uri => refreshFile(client, uriToFile(uri), sendSignal)));
+	const params = { changes: clientChanges };
+	client.watchedFiles?.announced(params);
+	await sendNotification(client, WATCHED_FILES_METHOD, params, sendSignal);
+	if (!clientChanges.every(change => change.type === FileChangeType.Changed))
+		await refreshOpenFiles(client, sendSignal);
 }
 
 /**
@@ -2150,82 +2903,179 @@ export async function notifyWorkspaceWatchedFiles(
 
 /**
  * Refresh a file in the LSP client.
- * Sends didChange only when disk text differs from the open overlay, then didSave.
+ * Increments version, sends didChange and didSave notifications; closes a tracked
+ * document whose file is gone from disk.
  */
 export async function refreshFile(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
+	await refreshDocument(client, filePath, "use", signal);
+}
+
+/**
+ * Close and reopen a document from disk. A push server need not republish diagnostics
+ * for an identical-text didChange (clangd does not), but recomputes them on open, picking
+ * up changed dependencies whether or not OMP has them open. A save follows the open for
+ * servers that validate on save.
+ */
+export async function reopenFile(client: LspClient, filePath: string, signal?: AbortSignal): Promise<void> {
+	await refreshDocument(client, filePath, "reopen", signal);
+}
+
+/**
+ * Make clangd rebuild an open document from disk and publish its diagnostics. Resolves
+ * `true` when it sent the rebuild, so the report for the document's current version is
+ * final only once clangd's build status settles (see `waitForRebuiltDiagnostics`); `false`
+ * when it opened the document instead, or left it to an in-flight OMP write.
+ */
+export async function rebuildFile(client: LspClient, filePath: string, signal?: AbortSignal): Promise<boolean> {
+	return await refreshDocument(client, filePath, "rebuild", signal);
+}
+
+/**
+ * Re-send every open document after a change that can alter how it resolves. This is
+ * not a use: idle documents keep aging, and documents closed meanwhile stay closed.
+ */
+export async function refreshOpenFiles(client: LspClient, signal?: AbortSignal): Promise<void> {
+	await Promise.all(
+		Array.from(client.openFiles.keys(), uri => refreshDocument(client, uriToFile(uri), "resync", signal)),
+	);
+}
+
+/** Resolves whether a `rebuild` sent its changes. */
+async function refreshDocument(
+	client: LspClient,
+	filePath: string,
+	purpose: "use" | "resync" | "reopen" | "rebuild",
+	signal?: AbortSignal,
+): Promise<boolean> {
 	throwIfAborted(signal);
 	const uri = fileToUri(filePath);
-	if (pendingDiskWrites.has(uri)) return;
+	if (pendingDiskWrites.has(uri)) return false;
 	const lockKey = `${client.name}:${uri}`;
-
 	while (true) {
 		const existingLock = fileOperationLocks.get(lockKey);
 		if (!existingLock) break;
-		await untilAborted(signal, () => existingLock);
+		await untilAborted(signal, existingLock);
 	}
-
-	// Open before taking the refresh lock. Calling ensureFileOpen from inside
-	// refreshPromise would wait on this operation's own lock forever.
+	// Opening under the refresh lock would wait on this same operation forever.
 	if (!client.openFiles.has(uri)) {
-		await ensureFileOpen(client, filePath, signal);
-		return;
+		if (purpose !== "resync") await ensureFileOpen(client, filePath, signal);
+		return false;
 	}
-
+	let rebuilt = false;
 	const refreshPromise = (async () => {
 		throwIfAborted(signal);
 		if (pendingDiskWrites.has(uri)) return;
 		const info = client.openFiles.get(uri);
 		if (!info) return;
-
+		client.diagnostics.delete(uri);
+		client.pulledDiagnostics.delete(uri);
+		if (purpose !== "resync") info.lastUsedAt = Date.now();
 		let content: string;
 		try {
 			content = await readTextFromDisk(filePath);
 			throwIfAborted(signal);
 		} catch (err) {
-			if (isEnoent(err)) return;
-			throw err;
+			if (!isEnoent(err)) throw err;
+			if (!pendingDiskWrites.has(uri)) await closeDocument(client, uri, signal);
+			return;
 		}
-		// A writethrough can advance the overlay while the disk read is pending.
 		if (pendingDiskWrites.has(uri)) return;
-		// Drop cached diagnostics before requesting analysis of this snapshot.
-		client.diagnostics.delete(uri);
 		const signature = documentSignature(content);
-		if (info.syncedHash !== signature) {
-			const version = ++info.version;
-			throwIfAborted(signal);
-
+		const version = ++info.version;
+		throwIfAborted(signal);
+		if (purpose === "reopen") {
+			await closeDocument(client, uri, signal);
+			(client.idleClosedFiles ??= new Map()).set(uri, version);
+			await sendNotification(
+				client,
+				"textDocument/didOpen",
+				{
+					textDocument: { uri, languageId: info.languageId, version, text: content },
+				},
+				signal,
+			);
+			trackOpenedFile(client, uri, info.languageId, version, content);
+			await sendNotification(
+				client,
+				"textDocument/didSave",
+				saveIncludesText(client) ? { textDocument: { uri }, text: content } : { textDocument: { uri } },
+				signal,
+			);
+			return;
+		}
+		if (purpose === "rebuild") {
+			// clangd needs a changed-text detour to rebuild an otherwise unchanged main file against new headers.
+			const detour = `${content}\n`;
 			await sendNotification(
 				client,
 				"textDocument/didChange",
 				{
 					textDocument: { uri, version },
+					contentChanges: [{ text: detour }],
+					wantDiagnostics: true,
+				},
+				signal,
+			);
+			info.syncedHash = documentSignature(detour);
+			info.syncedContent = saveIncludesText(client) ? detour : undefined;
+			const restored = ++info.version;
+			await sendNotification(
+				client,
+				"textDocument/didChange",
+				{
+					textDocument: { uri, version: restored },
 					contentChanges: [{ text: content }],
+					wantDiagnostics: true,
 				},
 				signal,
 			);
 			info.syncedHash = signature;
 			info.syncedContent = saveIncludesText(client) ? content : undefined;
-			throwIfAborted(signal);
+			client.lastActivity = Date.now();
+			rebuilt = true;
+			return;
 		}
-
+		await sendNotification(
+			client,
+			"textDocument/didChange",
+			{
+				textDocument: { uri, version },
+				contentChanges: [{ text: content }],
+			},
+			signal,
+		);
+		throwIfAborted(signal);
 		await sendNotification(
 			client,
 			"textDocument/didSave",
 			saveIncludesText(client) ? { textDocument: { uri }, text: content } : { textDocument: { uri } },
 			signal,
 		);
-
 		info.syncedHash = signature;
 		info.syncedContent = saveIncludesText(client) ? content : undefined;
 		client.lastActivity = Date.now();
 	})();
-
 	fileOperationLocks.set(lockKey, refreshPromise);
 	try {
 		await refreshPromise;
 	} finally {
 		fileOperationLocks.delete(lockKey);
 	}
+	return rebuilt;
+}
+
+/**
+ * Send `didClose` for a tracked document and forget it.
+ *
+ * Servers treat an open document as authoritative over disk, so a file deleted while
+ * open keeps contributing references, rename edits and diagnostics until it is closed.
+ */
+async function closeDocument(client: LspClient, uri: string, signal?: AbortSignal): Promise<void> {
+	await sendNotification(client, "textDocument/didClose", { textDocument: { uri } }, signal);
+	client.openFiles.delete(uri);
+	client.diagnostics.delete(uri);
+	client.pulledDiagnostics.delete(uri);
+	client.publishedDiagnostics.delete(uri);
 }
 
 async function waitForExit(client: LspClient, timeoutMs: number): Promise<boolean> {
@@ -2277,6 +3127,22 @@ export async function shutdownClientInstance(client: LspClient): Promise<boolean
 }
 
 /**
+ * Tear down a client together with the language-server process behind it.
+ *
+ * A daemon-shared link's own `shutdown`/`exit` only detaches it: the daemon answers
+ * both and keeps the server idle for reuse. When the server must not survive —
+ * a restart, or a superseded configuration that no reconnect will ask for —
+ * ask the mux to kill the link's server first (best-effort: the link may be the
+ * wedged part), then confirm the link exits like any other client.
+ */
+export async function shutdownClientServer(client: LspClient): Promise<boolean> {
+	if (client.proc.sharedMux) {
+		await sendNotification(client, MUX_RESTART_METHOD, undefined, AbortSignal.timeout(2_000)).catch(() => {});
+	}
+	return await shutdownClientInstance(client);
+}
+
+/**
  * Shutdown a specific client by key.
  *
  * @returns `true` when the client is gone (already absent or confirmed exited),
@@ -2315,29 +3181,92 @@ export async function sendRequest(
 	signal?: AbortSignal,
 	timeoutMs?: number,
 ): Promise<unknown> {
+	const started = Date.now();
 	const textDocument = isRecord(params) && isRecord(params.textDocument) ? params.textDocument : undefined;
 	const uri = typeof textDocument?.uri === "string" ? textDocument.uri : undefined;
-	if (
-		uri?.startsWith("file:") &&
-		TYPESCRIPT_SEMANTIC_DOCUMENT_METHODS.has(method) &&
-		supportsTsserverRequest(client.serverCapabilities)
-	) {
-		// The probe and the requested method share one budget, including didOpen
-		// writes. Servers without the advertised TLS command take the old path.
-		const budgetMs = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
-		if (budgetMs !== undefined) {
-			const deadline = AbortSignal.timeout(budgetMs);
-			signal = signal ? AbortSignal.any([signal, deadline]) : deadline;
-		}
-		await prepareTypeScriptProject(client, uriToFile(uri), signal);
+	const budgetMs = timeoutMs ?? (signal ? undefined : DEFAULT_REQUEST_TIMEOUT_MS);
+	const callerSignal = signal;
+	const deadlineSignal = budgetMs === undefined ? undefined : AbortSignal.timeout(budgetMs);
+	if (deadlineSignal) {
+		signal = signal ? AbortSignal.any([signal, deadlineSignal]) : deadlineSignal;
 	}
-	// Atomically increment and capture request ID
-	const id = ++client.requestId;
+	try {
+		if (
+			uri?.startsWith("file:") &&
+			TYPESCRIPT_SEMANTIC_DOCUMENT_METHODS.has(method) &&
+			supportsTsserverRequest(client.serverCapabilities)
+		) {
+			await prepareTypeScriptProject(client, uriToFile(uri), signal);
+		}
+		return await sendRequestOnce(
+			client,
+			method,
+			params,
+			signal,
+			budgetMs === undefined ? undefined : Math.max(1, budgetMs - (Date.now() - started)),
+		);
+	} catch (err) {
+		// A server indexing a checkout added with didChangeWorkspaceFolders cancels
+		// requests with ContentModified (-32801); LSP asks clients to retry them. A
+		// command is never re-run: the server may have acted on it before cancelling.
+		const contentModified = err instanceof Error && err.message.startsWith("LSP error -32801");
+		if (!contentModified || method === "workspace/executeCommand" || !workspaceFolderStates.get(client)?.added.size) {
+			if (deadlineSignal?.aborted && !callerSignal?.aborted) {
+				throw new LspRequestTimeoutError(method, budgetMs!);
+			}
+			throw err;
+		}
+		// The retry spends what is left of the first attempt's budget, the default included.
+		const budget = budgetMs;
+		const deadline = budget === undefined ? undefined : started + budget;
+		const deadlineReached = Promise.withResolvers<void>();
+		const deadlineTimer =
+			deadline === undefined ? undefined : setTimeout(deadlineReached.resolve, Math.max(0, deadline - Date.now()));
+		try {
+			await untilAborted(signal, Promise.race([client.projectLoaded, deadlineReached.promise]));
+		} catch (error) {
+			if (callerSignal?.aborted) throw abortReason(callerSignal);
+			if (deadlineSignal?.aborted) throw err;
+			throw error;
+		} finally {
+			clearTimeout(deadlineTimer);
+		}
+		if (deadline !== undefined && Date.now() >= deadline) throw err;
+		try {
+			return await sendRequestOnce(
+				client,
+				method,
+				params,
+				signal,
+				deadline === undefined ? undefined : deadline - Date.now(),
+			);
+		} catch (error) {
+			if (deadlineSignal?.aborted && !callerSignal?.aborted) {
+				throw new LspRequestTimeoutError(method, budgetMs!);
+			}
+			throw error;
+		}
+	}
+}
+
+function sendRequestOnce(
+	client: LspClient,
+	method: string,
+	params: unknown,
+	signal?: AbortSignal,
+	timeoutMs?: number,
+): Promise<unknown> {
+	const textDocument = isRecord(params) && isRecord(params.textDocument) ? params.textDocument : undefined;
+	const uri = typeof textDocument?.uri === "string" ? textDocument.uri : undefined;
 	if (signal?.aborted) {
 		const reason = signal.reason instanceof Error ? signal.reason : new ToolAbortError();
 		return Promise.reject(reason);
 	}
+	// A caller can still hold the client after exit cleanup drained its pending requests.
+	const exitError = clientExitErrors.get(client);
+	if (exitError) return Promise.reject(exitError);
 
+	const id = ++client.requestId;
 	const request: LspJsonRpcRequest = {
 		jsonrpc: "2.0",
 		id,
@@ -2371,7 +3300,7 @@ export async function sendRequest(
 			if (client.pendingRequests.has(id)) {
 				client.pendingRequests.delete(id);
 				void sendNotification(client, "$/cancelRequest", { id }).catch(() => {});
-				const err = new Error(`LSP request ${method} timed out after ${effectiveTimeoutMs}ms`);
+				const err = new LspRequestTimeoutError(method, effectiveTimeoutMs);
 				cleanup();
 				reject(err);
 			}
@@ -2428,7 +3357,8 @@ export async function sendRequest(
 }
 
 /**
- * Send an LSP notification (no response expected).
+ * Send an LSP notification (no response expected) and count it as activity
+ * for the idle timeout.
  * `signal` bounds the underlying `sink.flush()` — without it a server that
  * stops draining stdin blocks every future write on the client's write queue.
  */
@@ -2438,14 +3368,21 @@ export async function sendNotification(
 	params: unknown,
 	signal?: AbortSignal,
 ): Promise<void> {
+	client.lastActivity = Date.now();
+	await writeNotification(client, method, params, signal);
+}
+
+/**
+ * Write an LSP notification without counting it as activity: for traffic omp
+ * relays rather than initiates, such as forwarded watched-file changes.
+ */
+function writeNotification(client: LspClient, method: string, params: unknown, signal?: AbortSignal): Promise<void> {
 	const notification: LspJsonRpcNotification = {
 		jsonrpc: "2.0",
 		method,
 		params,
 	};
-
-	client.lastActivity = Date.now();
-	await queueWriteMessage(client, notification, signal);
+	return queueWriteMessage(client, notification, signal);
 }
 
 /**
@@ -2484,6 +3421,10 @@ export interface LspServerStatus {
 	semanticProjects?: TypeScriptProjectStatus[];
 	fileTypes: string[];
 	error?: string;
+	/** Open work-done progress (import, indexing) while the server is still analyzing; see {@link describeActiveProgress}. */
+	progress?: string;
+	/** Daemon-shared server started under a new identity although one of the same command ran; see {@link LspIdentitySplit}. */
+	identitySplit?: LspIdentitySplit;
 }
 
 /**
@@ -2499,6 +3440,8 @@ export function getActiveClients(): LspServerStatus[] {
 			? Array.from(typeScriptClientStates.get(client)!.projects.values())
 			: undefined,
 		fileTypes: client.config.fileTypes,
+		progress: describeActiveProgress(client),
+		identitySplit: client.proc.identitySplit,
 	}));
 }
 

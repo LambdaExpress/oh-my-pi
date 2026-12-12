@@ -1,43 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-
-function createFixture(opts: { effectiveHideThinkingBlock: boolean }) {
-	const requestRender = vi.fn();
-	const requestComponentRender = vi.fn();
-	const statusLineInvalidate = vi.fn();
-	const updateEditorBorderColor = vi.fn();
-
-	const ctx = {
-		isInitialized: true,
-		init: vi.fn(async () => {}),
-		settings,
-		ui: { requestRender, requestComponentRender },
-		statusLine: { invalidate: statusLineInvalidate },
-		updateEditorTopBorder: vi.fn(),
-		updateEditorBorderColor,
-		chatContainer: { children: [] },
-		effectiveHideThinkingBlock: opts.effectiveHideThinkingBlock,
-	} as unknown as InteractiveModeContext;
-
-	const controller = new EventController(ctx);
-	return {
-		controller,
-		requestRender,
-		statusLineInvalidate,
-		updateEditorBorderColor,
-	};
-}
-
-async function dispatchThinkingLevelChanged(
-	controller: EventController,
-	event: Omit<Extract<AgentSessionEvent, { type: "thinking_level_changed" }>, "type">,
-): Promise<void> {
-	await controller.handleEvent({ type: "thinking_level_changed", ...event });
-}
+import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
+import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { assistant } from "../../helpers/t-coding-agen-1";
 
 describe("EventController thinking_level_changed refresh semantics", () => {
 	beforeEach(async () => {
@@ -49,27 +16,40 @@ describe("EventController thinking_level_changed refresh semantics", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("uses a destructive render when effective thinking visibility changes", async () => {
-		const { controller, requestRender, statusLineInvalidate, updateEditorBorderColor } = createFixture({
-			effectiveHideThinkingBlock: true,
-		});
-
-		await dispatchThinkingLevelChanged(controller, { thinkingLevel: ThinkingLevel.Medium });
-
-		expect(statusLineInvalidate).toHaveBeenCalledTimes(1);
-		expect(updateEditorBorderColor).toHaveBeenCalledTimes(1);
-		expect(requestRender).toHaveBeenCalledTimes(1);
-		expect(requestRender).toHaveBeenCalledWith(true);
-	});
-
-	it("uses a non-destructive render when effective visibility does not change", async () => {
-		const { controller, requestRender } = createFixture({
-			effectiveHideThinkingBlock: false,
-		});
-
-		await dispatchThinkingLevelChanged(controller, { thinkingLevel: ThinkingLevel.High });
-
-		expect(requestRender).toHaveBeenCalledTimes(1);
-		expect(requestRender).toHaveBeenCalledWith();
-	});
+	it.each([false, true])(
+		"refreshes effective thinking visibility without replacing the live owner (hidden: %p)",
+		async hidden => {
+			const ctx = createInteractiveModeContext();
+			ctx.settings.set("display.smoothStreaming", false);
+			ctx.expandThinkingBlocks = true;
+			const controller = new EventController(ctx);
+			const message = assistant([
+				{ type: "thinking", thinking: "THINKING_CONTENT" },
+				{ type: "text", text: "ANSWER_CONTENT" },
+			]);
+			await controller.handleEvent({ type: "message_start", message });
+			const view = ctx.streaming!;
+			const term = createTestTerminal(() => ({ main: ctx.shell.transcript.nodes }), { columns: 100, rows: 50 });
+			try {
+				ctx.hideThinkingBlock = hidden;
+				await controller.handleEvent({ type: "thinking_level_changed", thinkingLevel: ThinkingLevel.Medium });
+				term.render();
+				const shown = term.screen().join("\n");
+				expect(shown).toContain("ANSWER_CONTENT");
+				if (hidden) expect(shown).not.toContain("THINKING_CONTENT");
+				else expect(shown).toContain("THINKING_CONTENT");
+				expect(ctx.streaming).toBe(view);
+				expect(view.finalized.peek()).toBe(false);
+				expect(ctx.statusLine.refresh).toHaveBeenCalledTimes(1);
+				expect(ctx.updateEditorBorderColor).toHaveBeenCalledTimes(1);
+			} finally {
+				term.dispose();
+				controller.dispose();
+				ctx.shell.transcript.clear();
+				ctx.shell.overlays.closeAll();
+				ctx.shell.surface.dispose();
+				await ctx.sessionManager.close();
+			}
+		},
+	);
 });

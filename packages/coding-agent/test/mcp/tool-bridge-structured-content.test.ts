@@ -1,33 +1,45 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { MCPToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/mcp";
 import type { TSchema } from "@oh-my-pi/pi-ai";
+import type { OutputMeta } from "../../src/tools/output-meta-format";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { getThemeByName, type Theme } from "@oh-my-pi/pi-tui/theme";
-import { type MCPToolDetails, renderMCPResult } from "@oh-my-pi/pi-tui/tools/mcp";
-import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
-
 import { Settings } from "../../src/config/settings";
-import type { CustomToolResult } from "../../src/extensibility/custom-tools/types";
-import { CustomToolAdapter } from "../../src/extensibility/custom-tools/wrapper";
 import { bridgeValueFromToolResult } from "../../src/eval/js/tool-bridge";
+import type { CustomToolContext, CustomToolResult } from "../../src/extensibility/custom-tools/types";
+import { CustomToolAdapter } from "../../src/extensibility/custom-tools/wrapper";
 import { MCPTool } from "../../src/mcp/tool-bridge";
-import type { MCPServerConnection, MCPToolCallParams, MCPToolCallResult, MCPToolDefinition } from "../../src/mcp/types";
+import type { MCPServerConnection, MCPToolCallParams, MCPToolCallResult } from "../../src/mcp/types";
 import { SessionManager } from "../../src/session/session-manager";
 import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
+import { toolText } from "../helpers/tool-text";
 
-type MCPAgentTool = AgentTool<TSchema, MCPToolDetails, Theme>;
+import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+
+let settingsState: SettingsTestState | undefined;
+beforeEach(() => {
+	settingsState = beginSettingsTest();
+});
+afterEach(() => {
+	restoreSettingsTestState(settingsState);
+	settingsState = undefined;
+});
+
+type MCPAgentTool = AgentTool<TSchema, MCPToolDetails, any>;
 interface SDKPageDetails {
 	structuredContent: { next_cursor: string };
+	serverName?: string;
+	mcpToolName?: string;
 	meta?: OutputMeta;
 }
-type SDKPageTool = AgentTool<TSchema, SDKPageDetails, Theme>;
+type SDKPageTool = AgentTool<TSchema, SDKPageDetails>;
 
 function contextFor(sessionManager: SessionManager, settings = Settings.isolated()): AgentToolContext {
 	return {
 		sessionManager,
 		settings,
 		get modelRegistry(): AgentToolContext["modelRegistry"] {
-			throw new Error("This MCP fixture must not resolve model credentials");
+			throw new Error("MCP fixtures must not resolve model credentials");
 		},
 		model: undefined,
 		isIdle: () => true,
@@ -47,8 +59,7 @@ function toolFor(result: MCPToolCallResult | ((params: MCPToolCallParams) => MCP
 			close: async () => {},
 		},
 	} as unknown as MCPServerConnection;
-	const definition: MCPToolDefinition = { name: "list_issues", inputSchema: { type: "object" } };
-	return new MCPTool(connection, definition);
+	return new MCPTool(connection, { name: "list_issues", inputSchema: { type: "object" } });
 }
 
 async function build(result: MCPToolCallResult): Promise<CustomToolResult<MCPToolDetails>> {
@@ -65,33 +76,102 @@ async function modelText(result: MCPToolCallResult): Promise<string> {
 	return built.content.map(block => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n");
 }
 
-describe("MCP bridge structuredContent", () => {
-	it("surfaces structuredContent when content is a minimal ack", async () => {
-		// rhizome-mcp shape: terse ack in content, real payload in structuredContent.
-		const text = await modelText({
-			content: [{ type: "text", text: "issues listed" }],
-			structuredContent: {
-				items: [],
-				next_cursor: null,
-				next_actions: ["Inspect a claimable issue with get_work_context."],
-			},
-		});
+const count = (text: string, needle: string) => text.split(needle).length - 1;
+const text = (value: string) => ({ type: "text" as const, text: value });
 
-		expect(text).toContain("issues listed");
-		expect(text).toContain("next_actions");
-		expect(text).toContain("Inspect a claimable issue with get_work_context.");
+/** The `details` an eval consumer sees for a tool result. */
+function evalDetails(name: string, args: Record<string, unknown>, result: CustomToolResult<MCPToolDetails>) {
+	const value = bridgeValueFromToolResult(name, args, result);
+	if (typeof value !== "object" || !("details" in value)) throw new Error("missing tool details");
+	return { value, details: value.details as MCPToolDetails };
+}
+
+/** On-disk session with a spill-configured tool context; closed via `await using`. */
+async function spillSession(prefix: string, settings: Record<string, unknown>) {
+	const temp = TempDir.createSync(prefix);
+	const manager = SessionManager.create(temp.path(), temp.path());
+	await manager.ensureOnDisk();
+	const context = contextFor(manager, Settings.isolated(settings));
+	const persisted = async (toolCallId: string) => {
+		await manager.flush();
+		const lines = (await Bun.file(manager.getSessionFile()!).text()).trim().split("\n");
+		return lines.map(line => JSON.parse(line)).find(entry => entry.message?.toolCallId === toolCallId)?.message;
+	};
+	return {
+		manager,
+		context,
+		persisted,
+		async [Symbol.asyncDispose]() {
+			await manager.close();
+			temp.removeSync();
+		},
+	};
+}
+
+const wrapMcp = (result: MCPToolCallResult, context: CustomToolContext) =>
+	wrapToolWithMetaNotice<TSchema, MCPToolDetails, MCPAgentTool>(
+		CustomToolAdapter.wrap<TSchema, MCPToolDetails>(toolFor(result), () => context),
+	);
+
+describe("MCP bridge structuredContent", () => {
+	it("accepts structured content that is not an object", async () => {
+		// The modern revision allows any JSON value here, `null` included.
+		const empty = await build({ content: [text("done")], structuredContent: null });
+		const listed = await build({ content: [text("two ids")], structuredContent: [7, 9] });
+
+		expect(empty.isError).toBeFalsy();
+		expect(empty.content).toEqual([text("done")]);
+		expect(empty.details?.structuredContent).toBeUndefined();
+		expect(listed.isError).toBeFalsy();
+		expect(listed.content).toEqual([text("two ids"), text("```json\n[\n  7,\n  9\n]\n```")]);
 	});
 
-	it("does not duplicate structuredContent already echoed verbatim in a text block", async () => {
-		const payload = { lease_token: "abc123", expires_in: 900 };
-		const text = await modelText({
-			content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-			structuredContent: payload,
+	it("surfaces structuredContent when content is a minimal ack or carries distinct/partial data", async () => {
+		const ack = await modelText({
+			content: [text("issues listed")],
+			structuredContent: { next_actions: ["Inspect a claimable issue with get_work_context."] },
 		});
+		expect(ack).toContain("issues listed");
+		expect(ack).toContain("Inspect a claimable issue with get_work_context.");
 
-		// The token must be reachable exactly once — not appended a second time.
-		const occurrences = text.split("abc123").length - 1;
-		expect(occurrences).toBe(1);
+		const distinct = await modelText({
+			content: [text("issues listed")],
+			structuredContent: { result: ["first", "second"] },
+		});
+		expect(distinct).toContain("first");
+
+		const partial = await modelText({
+			content: [text('{"item":1}')],
+			structuredContent: { result: [{ item: 1 }, { item: 2 }] },
+		});
+		expect(partial).toContain('"item": 2');
+	});
+
+	it("does not repeat structuredContent already echoed verbatim or SDK-wrapped in content", async () => {
+		const payload = { lease_token: "abc123", expires_in: 900 };
+		expect(
+			count(
+				await modelText({ content: [text(JSON.stringify(payload, null, 2))], structuredContent: payload }),
+				"abc123",
+			),
+		).toBe(1);
+
+		const marker = "PROBE-MARKER-7f3d-9a2c";
+		const items = [
+			{ marker, item: 1 },
+			{ marker, item: 2 },
+		];
+		const list = await build({
+			content: items.map(item => text(JSON.stringify(item))),
+			structuredContent: { result: items },
+		});
+		expect(count(list.content.map(block => (block.type === "text" ? block.text : "")).join("\n"), marker)).toBe(2);
+		expect(list.details?.structuredContent).toEqual({ result: items });
+		for (const echoed of [marker, JSON.stringify(marker)]) {
+			expect(
+				count(await modelText({ content: [text(echoed)], structuredContent: { result: marker } }), marker),
+			).toBe(1);
+		}
 	});
 
 	it("lets an eval consumer advance pages using opaque cursors rather than display text", async () => {
@@ -100,7 +180,7 @@ describe("MCP bridge structuredContent", () => {
 			const next = params.arguments?.cursor;
 			if (next !== undefined && next !== cursor) throw new Error("invalid cursor");
 			return {
-				content: [{ type: "text", text: "Page returned; this text is not a data API." }],
+				content: [text("Page returned; this text is not a data API.")],
 				structuredContent: {
 					items: next === undefined ? ["first"] : ["second"],
 					next_cursor: next === undefined ? cursor : null,
@@ -110,16 +190,13 @@ describe("MCP bridge structuredContent", () => {
 		const items: string[] = [];
 		let next: string | null | undefined;
 		const manager = SessionManager.inMemory();
-		const context = contextFor(manager);
 		try {
+			const context = contextFor(manager);
 			do {
 				const args = next === undefined ? {} : { cursor: next };
-				const result = await tool.execute("page", args, undefined, context);
-				const value = bridgeValueFromToolResult(tool.name, args, result);
-				if (typeof value !== "object" || !("details" in value)) throw new Error("missing tool details");
-				const page = (value.details as MCPToolDetails).structuredContent;
-				if (!page || !Array.isArray(page.items)) throw new Error("missing structured page");
-				items.push(...page.items);
+				const page = evalDetails(tool.name, args, await tool.execute("page", args, undefined, context)).details
+					.structuredContent!;
+				items.push(...(page.items as string[]));
 				next = page.next_cursor as string | null;
 				if (items.length > 2) throw new Error("pagination did not terminate");
 			} while (next !== null);
@@ -128,191 +205,185 @@ describe("MCP bridge structuredContent", () => {
 		}
 		expect(items).toEqual(["first", "second"]);
 	});
+
 	it("keeps oversized structured data available to eval without duplicating it in the session JSONL", async () => {
-		using temp = TempDir.createSync("@mcp-structured-spill-");
-		const manager = SessionManager.create(temp.path(), temp.path());
-		await manager.ensureOnDisk();
-		const cursor = "next:λ/```json";
-		const structuredContent = {
-			pages: [{ cursor, rows: [{ label: "東京", body: "é🦊".repeat(180_000) }] }],
-			next_cursor: cursor,
-		};
+		await using session = await spillSession("mcp-structured-spill-", {
+			"tools.artifactSpillThreshold": 512,
+			"tools.artifactTailBytes": 1,
+			"tools.artifactTailLines": 10,
+		});
+		const bigBody = "é🦊".repeat(180_000);
+		const structuredContent = { pages: [{ rows: [{ label: "東京", body: bigBody }] }], next_cursor: "next:λ" };
 		const renderedPayload = JSON.stringify(structuredContent, null, 2);
 		expect(Buffer.byteLength(renderedPayload, "utf8")).toBeGreaterThan(524 * 1024);
-		const context = contextFor(
-			manager,
-			Settings.isolated({
-				"tools.artifactSpillThreshold": 512,
-				"tools.artifactTailBytes": 1,
-				"tools.artifactTailLines": 10,
-			}),
-		);
-		const tool = wrapToolWithMetaNotice<TSchema, MCPToolDetails, Theme, MCPAgentTool>(
-			CustomToolAdapter.wrap<TSchema, MCPToolDetails, Theme>(
-				toolFor({
-					content: [{ type: "text", text: "page returned" }],
-					structuredContent,
-					isError: true,
-				}),
-				() => context,
-			),
-		);
-		try {
-			const result = await tool.execute("large-page", {}, undefined, undefined, context);
-			const details = result.details as MCPToolDetails;
-			const artifactId = details.meta?.truncation?.artifactId;
-			if (!artifactId) throw new Error("Expected the MCP display to spill");
-			expect(details.structuredContent).toEqual(structuredContent);
-			expect(details.serverName).toBe("rhizome-mcp");
-			expect(details.mcpToolName).toBe("list_issues");
-			expect(details.isError).toBe(true);
-			const value = bridgeValueFromToolResult(tool.name, {}, result);
-			if (typeof value !== "object" || !("details" in value)) throw new Error("Expected eval details");
-			expect((value.details as MCPToolDetails).structuredContent).toEqual(structuredContent);
-			expect(value.hasError).toBe(true);
-			expect(value.text).not.toContain(structuredContent.pages[0]!.rows[0]!.body);
-			expect(value.text).toContain(`artifact://${artifactId}`);
+		const tool = wrapMcp({ content: [text("page returned")], structuredContent, isError: true }, session.context);
 
-			const message = {
-				role: "toolResult" as const,
-				toolCallId: "large-page",
-				toolName: tool.name,
-				content: result.content,
-				details: result.details,
-				isError: true,
-				timestamp: Date.now(),
-			};
-			manager.appendMessage(message);
-			await manager.flush();
-			const sessionFile = manager.getSessionFile();
-			if (!sessionFile) throw new Error("Expected session JSONL");
-			const entries = (await Bun.file(sessionFile).text())
-				.trim()
-				.split("\n")
-				.map(line => JSON.parse(line));
-			const persisted = entries.find(entry => entry.message?.toolCallId === "large-page")?.message;
-			if (!persisted) throw new Error("Expected persisted MCP result");
-			expect(persisted.details).not.toHaveProperty("structuredContent");
-			expect(persisted.details).toMatchObject({
+		const result = await tool.execute("large-page", {}, undefined, undefined, session.context);
+		const details = result.details as MCPToolDetails;
+		const artifactId = details.meta?.truncation?.artifactId;
+		if (!artifactId) throw new Error("Expected the MCP display to spill");
+		expect(details).toMatchObject({
+			structuredContent,
+			serverName: "rhizome-mcp",
+			mcpToolName: "list_issues",
+			isError: true,
+		});
+		const { value, details: bridged } = evalDetails(tool.name, {}, result);
+		expect(bridged.structuredContent).toEqual(structuredContent);
+		expect(value.hasError).toBe(true);
+		expect(value.text).not.toContain(bigBody);
+		expect(value.text).toContain(`local://${artifactId}.log`);
+
+		const message = {
+			role: "toolResult" as const,
+			toolCallId: "large-page",
+			toolName: tool.name,
+			content: result.content,
+			details: result.details,
+			isError: true,
+			timestamp: Date.now(),
+		};
+		session.manager.appendMessage(message);
+		const persisted = await session.persisted("large-page");
+		expect(persisted.details).not.toHaveProperty("structuredContent");
+		expect(persisted).toMatchObject({
+			isError: true,
+			toolName: tool.name,
+			content: result.content,
+			details: {
 				serverName: "rhizome-mcp",
 				mcpToolName: "list_issues",
 				isError: true,
 				meta: { truncation: { artifactId } },
-			});
-			expect(persisted.isError).toBe(true);
-			expect(persisted.toolName).toBe(tool.name);
-			expect(persisted.content).toEqual(result.content);
-			expect(JSON.stringify(persisted)).not.toContain(structuredContent.pages[0]!.rows[0]!.body);
-			expect(message.details?.structuredContent).toBe(structuredContent);
-			const artifactPath = await manager.getArtifactPath(artifactId);
-			if (!artifactPath) throw new Error("Expected recoverable artifact");
-			expect(await Bun.file(artifactPath).text()).toContain(renderedPayload);
-		} finally {
-			await manager.close();
-		}
+			},
+		});
+		expect(JSON.stringify(persisted)).not.toContain(bigBody);
+		// The in-memory message keeps it for the live session.
+		expect(message.details?.structuredContent).toBe(structuredContent);
+		const artifactPath = await session.manager.getArtifactPath(artifactId);
+		expect(await Bun.file(artifactPath!).text()).toContain(renderedPayload);
 	});
 
 	it("persists unspilled MCP data and spilled non-MCP detail collisions", async () => {
-		using temp = TempDir.createSync("@mcp-structured-boundaries-");
-		const manager = SessionManager.create(temp.path(), temp.path());
-		await manager.ensureOnDisk();
-		const context = contextFor(
-			manager,
-			Settings.isolated({
-				"tools.artifactSpillThreshold": 1,
-				"tools.artifactHeadBytes": 0,
-				"tools.artifactTailBytes": 1,
-			}),
+		await using session = await spillSession("mcp-structured-boundaries-", {
+			"tools.artifactSpillThreshold": 1,
+			"tools.artifactHeadBytes": 0,
+			"tools.artifactTailBytes": 1,
+		});
+		const mcp = wrapMcp({ content: [text("ok")], structuredContent: { next_cursor: "λ" } }, session.context);
+		const unspilled = await mcp.execute(
+			"small-page",
+			{},
+			undefined,
+			undefined,
+			contextFor(session.manager, Settings.isolated({ "tools.artifactSpillThreshold": 512 })),
 		);
-		try {
-			const mcp = wrapToolWithMetaNotice<TSchema, MCPToolDetails, Theme, MCPAgentTool>(
-				CustomToolAdapter.wrap<TSchema, MCPToolDetails, Theme>(
-					toolFor({ content: [{ type: "text", text: "ok" }], structuredContent: { next_cursor: "λ" } }),
-					() => context,
-				),
-			);
-			const unspilled = await mcp.execute(
-				"small-page",
-				{},
-				undefined,
-				undefined,
-				contextFor(manager, Settings.isolated({ "tools.artifactSpillThreshold": 512 })),
-			);
-			expect(unspilled.details?.meta?.truncation?.artifactId).toBeUndefined();
-			const collision = { next_cursor: "keep this SDK-owned data" };
-			const sdk = wrapToolWithMetaNotice<TSchema, SDKPageDetails, Theme, SDKPageTool>({
-				name: "sdk_page",
+		expect(unspilled.details?.meta?.truncation?.artifactId).toBeUndefined();
+		const collision = { next_cursor: "keep this SDK-owned data" };
+		for (const name of ["sdk_page", "mcp__sdk_page"]) {
+			const sdk = wrapToolWithMetaNotice<TSchema, SDKPageDetails, SDKPageTool>({
+				name,
 				description: "SDK result",
 				label: "SDK result",
 				parameters: mcp.parameters,
 				execute: async () => ({
-					content: [{ type: "text" as const, text: "long SDK output\n".repeat(100) }],
-					details: { structuredContent: collision },
+					content: [text("long SDK output\n".repeat(100))],
+					details: { structuredContent: collision, serverName: "rhizome-mcp", mcpToolName: "list_issues" },
 				}),
 			});
-			const spilled = await sdk.execute("sdk-page", {}, undefined, undefined, context);
-			expect(spilled.details?.meta?.truncation?.artifactId).toBeDefined();
-			for (const [id, name, result] of [
-				["small-page", mcp.name, unspilled],
-				["sdk-page", sdk.name, spilled],
-			] as const) {
-				manager.appendMessage({
-					role: "toolResult",
-					toolCallId: id,
-					toolName: name,
-					content: result.content,
-					details: result.details,
-					isError: false,
-					timestamp: Date.now(),
-				});
-			}
-			await manager.flush();
-			const sessionFile = manager.getSessionFile();
-			if (!sessionFile) throw new Error("Expected session JSONL");
-			const entries = (await Bun.file(sessionFile).text())
-				.trim()
-				.split("\n")
-				.map(line => JSON.parse(line));
-			expect(
-				entries.find(entry => entry.message?.toolCallId === "small-page")?.message.details.structuredContent,
-			).toEqual({
-				next_cursor: "λ",
+			const result = await sdk.execute(name, {}, undefined, undefined, session.context);
+			expect(result.details?.meta?.truncation?.artifactId).toBeDefined();
+			session.manager.appendMessage({
+				role: "toolResult",
+				toolCallId: name,
+				toolName: name,
+				content: result.content,
+				details: result.details,
+				isError: false,
+				timestamp: Date.now(),
 			});
-			expect(
-				entries.find(entry => entry.message?.toolCallId === "sdk-page")?.message.details.structuredContent,
-			).toEqual(collision);
-		} finally {
-			await manager.close();
+			expect((await session.persisted(name)).details.structuredContent).toEqual(collision);
 		}
+		session.manager.appendMessage({
+			role: "toolResult",
+			toolCallId: "small-page",
+			toolName: mcp.name,
+			content: unspilled.content,
+			details: unspilled.details,
+			isError: false,
+			timestamp: Date.now(),
+		});
+		expect((await session.persisted("small-page")).details.structuredContent).toEqual({ next_cursor: "λ" });
 	});
 });
 
 describe("MCP result rendering with structuredContent", () => {
-	async function renderText(result: MCPToolCallResult): Promise<string> {
-		const theme = await getThemeByName("dark");
-		if (!theme) throw new Error("dark theme missing");
-		const built = await build(result);
-		return Bun.stripANSI(renderMCPResult(built, { expanded: true, isPartial: false }, theme).render(160).join("\n"));
-	}
-
-	it("renders the appended structured payload, not just the ack", async () => {
-		const rendered = await renderText({
-			content: [{ type: "text", text: "issues listed" }],
-			structuredContent: { next_actions: ["Inspect a claimable issue with get_work_context."] },
+	it.each([
+		{
+			name: "the appended payload, not just the ack",
+			content: [text("issues listed")],
+			expected: ["issues listed", "next_actions"],
+		},
+		{ name: "a structured-only result instead of (no output)", content: [], expected: ["next_actions", "abc123"] },
+	])("renders $name", async ({ content, expected }) => {
+		const rendered = await toolText({
+			name: "mcp__rhizome-mcp_list_issues",
+			args: {},
+			result: await build({ content: [...content], structuredContent: { next_actions: ["abc123"] } }),
+			expanded: true,
+			width: 160,
 		});
-
-		expect(rendered).toContain("issues listed");
-		expect(rendered).toContain("next_actions");
-	});
-
-	it("renders a structured-only result instead of showing (no output)", async () => {
-		const rendered = await renderText({
-			content: [],
-			structuredContent: { lease_token: "abc123" },
-		});
-
 		expect(rendered).not.toContain("(no output)");
-		expect(rendered).toContain("lease_token");
-		expect(rendered).toContain("abc123");
+		for (const needle of expected) expect(rendered).toContain(needle);
+	});
+});
+
+describe("MCP bridge resource links", () => {
+	it("gives the model a link's type, title and description, not only its URI", async () => {
+		const text = await modelText({
+			content: [
+				{
+					type: "resource_link",
+					uri: "file:///project/docs/setup.md",
+					name: "setup.md",
+					title: "Setup guide",
+					description: "How to install and configure the project",
+					mimeType: "text/markdown",
+				},
+				{ type: "resource_link", uri: "file:///project/docs/api.md", name: "api.md" },
+			],
+		});
+
+		expect(text).toContain(
+			"[Resource: file:///project/docs/setup.md (text/markdown)]\nSetup guide\nHow to install and configure the project",
+		);
+		expect(text).toContain("[Resource: file:///project/docs/api.md]\napi.md");
+	});
+});
+
+// #14598: an embedded resource blob reached the model as `[Resource: uri]` only, and audio was dropped.
+describe("MCP bridge binary media", () => {
+	const ogg = Buffer.from("OggS fake opus payload").toString("base64");
+	const png = Buffer.from("fake png").toString("base64");
+
+	it("keeps an embedded image inline and saves other blobs and audio as files the agent can open", async () => {
+		using dir = TempDir.createSync("mcp-media-");
+		const ctx = { sessionManager: { getArtifactsDir: () => dir.path() } } as unknown as CustomToolContext;
+		const result = await toolFor({
+			content: [
+				{ type: "resource", resource: { uri: "waplugin://media/42.ogg", mimeType: "audio/ogg", blob: ogg } },
+				{ type: "resource", resource: { uri: "waplugin://media/43", mimeType: "image/png", blob: png } },
+				{ type: "audio", data: ogg, mimeType: "audio/wav" },
+			],
+		}).execute("call-1", {}, undefined, ctx);
+
+		expect(result.content.filter(block => block.type === "image")).toEqual([
+			{ type: "image", data: png, mimeType: "image/png" },
+		]);
+		const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		const saved = [...text.matchAll(/saved to (\S+)\]/g)].map(match => match[1]!);
+		expect(saved.map(file => file.slice(file.lastIndexOf(".")))).toEqual([".ogg", ".wav"]);
+		for (const file of saved) expect(await Bun.file(file).text()).toBe("OggS fake opus payload");
+		expect(text).toContain("[Resource: waplugin://media/42.ogg (audio/ogg, 22 bytes) saved to");
 	});
 });

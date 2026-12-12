@@ -1,148 +1,93 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
+import { afterAll, afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
-import { type } from "@oh-my-pi/omptype";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession, AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import * as advisorModule from "../src/advisor";
+import { type } from "@oh-my-pi/omptype";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 describe("AsyncJobManager ownership across concurrent top-level sessions", () => {
-	const tempDirs: string[] = [];
-	// Building a ModelRegistry per session is the dominant cost here: createAgentSession
-	// otherwise runs discoverAuthStorage (a fresh AuthStorage DB create+reload) and a
-	// background online model refresh for every spawn (~450ms each). Manager
-	// ownership is independent of model resolution, so we share a network-free registry.
-	let sharedTempDir: string;
-	let sharedAuthStorage: AuthStorage;
-	let sharedModelRegistry: ModelRegistry;
-
-	beforeAll(async () => {
-		sharedTempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sdk-async-singleton-shared-"));
-		sharedAuthStorage = await AuthStorage.create(path.join(sharedTempDir, "auth.db"));
-		sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedTempDir, "models.yml"));
-	});
-
-	afterAll(() => {
-		sharedAuthStorage.close();
-		removeSyncWithRetries(sharedTempDir);
-	});
+	// One network-free registry for every session: manager ownership is independent of model resolution.
+	const kit = new LeanSessionKit("pi-sdk-async-singleton-", { keys: ["openai"] });
+	const spawn = (extensions: ExtensionFactory[] = []) =>
+		kit.start({
+			settings: Settings.isolated(),
+			extensions,
+			sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("sessions")),
+		});
 
 	afterEach(async () => {
-		for (const tempDir of tempDirs.splice(0)) {
-			removeSyncWithRetries(tempDir);
-		}
+		await kit.disposeSessions();
 		AsyncJobManager.resetForTests();
 	});
+	afterAll(() => kit[Symbol.asyncDispose]());
 
-	async function spawnTopLevelSession(extraSettings?: Record<string, unknown>, extensions: ExtensionFactory[] = []) {
-		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-async-singleton-${Snowflake.next()}-`));
-		tempDirs.push(tempDir);
-		const cwd = path.join(tempDir, `project-${Snowflake.next()}`);
-		const agentDir = path.join(tempDir, "agent");
-		fs.mkdirSync(cwd, { recursive: true });
-		const { session } = await createAgentSession({
-			cwd,
-			agentDir,
-			settings: Settings.isolated({ "bash.autoBackground.enabled": true, ...extraSettings }),
-			disableExtensionDiscovery: true,
-			extensions,
-			skills: [],
-			contextFiles: [],
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			modelRegistry: sharedModelRegistry,
-		});
-		return session;
-	}
+	it("does not cancel the primary session's running jobs when a secondary session disposes (#1923)", async () => {
+		const primary = await spawn();
+		const manager = primary.asyncJobManager!;
+		const release = Promise.withResolvers<string>();
+		const jobId = manager.register(
+			"bash",
+			"sleep",
+			async ({ signal }) => {
+				const aborted = Promise.withResolvers<void>();
+				signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+				await Promise.race([release.promise, aborted.promise]);
+				return signal.aborted ? "aborted" : "completed";
+			},
+			{ ownerId: "Main", scopeId: primary.getAgentScopeId() },
+		);
+		expect(primary.getAsyncJobSnapshot()?.running.some(job => job.id === jobId)).toBe(true);
 
-	it("does not cancel the primary session's running jobs when a secondary session disposes", async () => {
-		const primary = await spawnTopLevelSession();
-		try {
-			const primaryManager = primary.asyncJobManager;
-			expect(primaryManager).toBeDefined();
+		const secondary = await spawn();
+		expect(secondary.getAsyncJobSnapshot()?.running.some(job => job.id === jobId)).toBe(false);
+		await secondary.dispose();
 
-			// Secondary disposal must not cancel jobs registered by the primary (issue #1923).
-			const release = Promise.withResolvers<string>();
-			const jobId = primaryManager!.register(
-				"bash",
-				"sleep",
-				async ({ signal }) => {
-					const aborted = Promise.withResolvers<void>();
-					signal.addEventListener("abort", () => aborted.resolve(), { once: true });
-					await Promise.race([release.promise, aborted.promise]);
-					return signal.aborted ? "aborted" : "completed";
-				},
-				{ ownerId: "Main", scopeId: primary.getAgentScopeId() },
-			);
-			expect(primary.getAsyncJobSnapshot()?.running.some(job => job.id === jobId)).toBe(true);
-
-			const secondary = await spawnTopLevelSession();
-			try {
-				expect(secondary.getAsyncJobSnapshot()?.running.some(job => job.id === jobId)).toBe(false);
-			} finally {
-				await secondary.dispose();
-			}
-
-			const job = primaryManager!.getJob(jobId);
-			expect(job?.status).toBe("running");
-
-			release.resolve("done");
-			await primaryManager!.waitForAll();
-		} finally {
-			await primary.dispose();
-		}
+		expect(manager.getJob(jobId)?.status).toBe("running");
+		release.resolve("done");
+		await manager.waitForAll();
 	}, 60000);
 
 	it("exposes the owning session's jobs through a production extension context", async () => {
-		let observedSnapshot: AsyncJobSnapshot | null | undefined;
-		const snapshotExtension: ExtensionFactory = pi => {
-			pi.registerTool({
-				name: "capture_async_job_snapshot",
-				label: "Capture async job snapshot",
-				description: "Capture the session-owned async job snapshot for this test.",
-				parameters: type({}),
-				approval: "read",
-				async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
-					observedSnapshot = ctx.getAsyncJobSnapshot();
-					return { content: [{ type: "text", text: "captured" }] };
-				},
-			});
-		};
-		const session = await spawnTopLevelSession(undefined, [snapshotExtension]);
-		const manager = session.asyncJobManager;
-		expect(manager).toBeDefined();
+		let observed: AsyncJobSnapshot | null | undefined;
+		const session = await spawn([
+			pi =>
+				pi.registerTool({
+					name: "capture_async_job_snapshot",
+					label: "Capture async job snapshot",
+					description: "Capture the session-owned async job snapshot for this test.",
+					parameters: type({}),
+					approval: "read",
+					async execute(_id, _params, _signal, _onUpdate, ctx) {
+						observed = ctx.getAsyncJobSnapshot();
+						return { content: [{ type: "text", text: "captured" }] };
+					},
+				}),
+		]);
+		const manager = session.asyncJobManager!;
 		const release = Promise.withResolvers<string>();
-		const jobId = manager!.register("bash", "extension snapshot test", async () => release.promise, {
+		const jobId = manager.register("bash", "extension snapshot test", () => release.promise, {
 			ownerId: "Main",
 			scopeId: session.getAgentScopeId(),
 		});
-
 		try {
-			const snapshotTool = session.getToolByName("capture_async_job_snapshot");
-			expect(snapshotTool).toBeDefined();
-			await snapshotTool!.execute("call-snapshot", {});
-
-			expect(observedSnapshot?.running.some(job => job.id === jobId)).toBe(true);
+			await session.getToolByName("capture_async_job_snapshot")!.execute("call-snapshot", {});
+			expect(observed?.running.some(job => job.id === jobId)).toBe(true);
 		} finally {
 			release.resolve("done");
-			await manager!.waitForAll();
-			await session.dispose();
+			await manager.waitForAll();
 		}
 	}, 60000);
 
 	it("retires the previous session's agents and async state before starting a new session", async () => {
-		const primary = await spawnTopLevelSession();
+		const primary = await spawn();
 		const manager = primary.asyncJobManager;
 		if (!manager) throw new Error("Expected primary session to own the async job manager");
 
@@ -157,7 +102,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 			},
 		} as AgentSession;
 
-		registry.register({
+		const idleRef = registry.register({
 			id: "PreviousIdle",
 			displayName: "Previous idle agent",
 			kind: "sub",
@@ -167,8 +112,8 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 			sessionFile: path.join(primary.sessionFile!.slice(0, -6), "PreviousIdle.jsonl"),
 			status: "idle",
 		});
-		lifecycle.adopt("PreviousIdle", { idleTtlMs: 0 }, previousScopeId);
-		registry.register({
+		lifecycle.adopt("PreviousIdle", { idleTtlMs: 0 }, idleRef);
+		const parkedRef = registry.register({
 			id: "PreviousParked",
 			displayName: "Previous parked agent",
 			kind: "sub",
@@ -187,7 +132,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 					return idleSession;
 				},
 			},
-			previousScopeId,
+			parkedRef,
 		);
 
 		const descendantAborted = Promise.withResolvers<void>();
@@ -203,12 +148,10 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 			},
 			{ id: "PreviousIdle-job", ownerId: "PreviousIdle", scopeId: previousScopeId },
 		);
-		primary.yieldQueue.enqueue("async-result", {
-			jobId: "previous-completed-job",
-			result: "must not reach the new session",
-			job: undefined,
-			durationMs: 0,
-		});
+		await primary.sendCustomMessage(
+			{ customType: "async-result", content: "must not reach the new session", display: true },
+			{ deliverAs: "nextTurn", triggerTurn: false },
+		);
 
 		try {
 			const previousSessionId = primary.sessionId;
@@ -222,7 +165,8 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 			expect(idleDisposeCalls).toBe(1);
 			expect(parkedReviveCalls).toBe(0);
 			expect(manager.getJob(descendantJobId)).toBeUndefined();
-			expect(primary.yieldQueue.has()).toBe(false);
+			expect(primary.getAsyncJobSnapshot()?.delivery?.queued).toBe(0);
+			expect(primary.messages).not.toContainEqual(expect.objectContaining({ customType: "async-result" }));
 			await descendantAborted.promise;
 		} finally {
 			await primary.dispose();
@@ -230,7 +174,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 	}, 60000);
 
 	it("resumes a retired conversation without reopening its old agent and job scope", async () => {
-		const primary = await spawnTopLevelSession();
+		const primary = await spawn();
 		const manager = primary.asyncJobManager;
 		if (!manager) throw new Error("Expected primary session to own the async job manager");
 		const registry = AgentRegistry.global();
@@ -313,7 +257,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 	}, 60000);
 
 	it("keeps both the source and fork resumable after retiring the fork's runtime", async () => {
-		const primary = await spawnTopLevelSession();
+		const primary = await spawn();
 		try {
 			const sourceMessage = { role: "user" as const, content: "Source conversation", timestamp: Date.now() };
 			primary.sessionManager.appendMessage(sourceMessage);
@@ -337,7 +281,7 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 	}, 60000);
 
 	it("restores the active runtime scope when resume fails after rebinding Main", async () => {
-		const primary = await spawnTopLevelSession();
+		const primary = await spawn();
 		try {
 			await primary.sessionManager.ensureOnDisk();
 			const oldFile = primary.sessionFile!;
@@ -367,39 +311,18 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 	}, 60000);
 
 	it("clears a manager installed before a top-level session startup failure takes ownership", async () => {
-		const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-sdk-async-startup-failure-${Snowflake.next()}-`));
-		tempDirs.push(tempDir);
-		const cwd = path.join(tempDir, `project-${Snowflake.next()}`);
-		const agentDir = path.join(tempDir, "agent");
-		fs.mkdirSync(cwd, { recursive: true });
-
 		await expect(
-			createAgentSession({
-				cwd,
-				agentDir,
-				settings: Settings.isolated({ "bash.autoBackground.enabled": true }),
-				disableExtensionDiscovery: true,
-				skills: [],
-				contextFiles: [],
-				promptTemplates: [],
-				slashCommands: [],
-				enableMCP: false,
-				enableLsp: false,
-				modelRegistry: sharedModelRegistry,
+			kit.create({
+				settings: Settings.isolated(),
 				systemPrompt: () => {
 					throw new Error("forced startup failure");
 				},
 			}),
 		).rejects.toThrow("forced startup failure");
-
 		expect(AsyncJobManager.instance()).toBeUndefined();
 
-		const replacement = await spawnTopLevelSession();
-		try {
-			expect(AsyncJobManager.instance()).toBeDefined();
-			expect(replacement.getAsyncJobSnapshot()).not.toBeNull();
-		} finally {
-			await replacement.dispose();
-		}
+		const replacement = await spawn();
+		expect(AsyncJobManager.instance()).toBeDefined();
+		expect(replacement.getAsyncJobSnapshot()).not.toBeNull();
 	}, 60000);
 });

@@ -7,7 +7,7 @@ import {
 	resolveFileRequest,
 	resolveRuntimeModule,
 	splitBareSpecifier,
-} from "@oh-my-pi/pi-utils";
+} from "@oh-my-pi/pi-utils/runtime-install";
 
 /** `<scheme>:` specifiers — `node:`, `bun:`, `file:`, `data:` — never hit the filesystem walk. */
 const PROTOCOL_SPECIFIER_RE = /^[a-z][a-z0-9+.-]*:/i;

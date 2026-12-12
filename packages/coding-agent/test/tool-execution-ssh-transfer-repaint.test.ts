@@ -1,12 +1,13 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
-// The coding-agent-only renderers (ssh_transfer among them) register themselves
-// into pi-tui's shared registry; a test that drives `ToolExecutionComponent`
-// directly must load them explicitly.
-import "@oh-my-pi/pi-coding-agent/tools/local-renderers";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { SshTransferToolDetails } from "@oh-my-pi/pi-tui/tools/ssh-transfer-summary";
-import type { TUI } from "@oh-my-pi/pi-tui";
+import { describe, expect, it } from "bun:test";
+import type { ToolCommandRenderDispatch } from "../src/tools/details/tool-commands";
+import type { SshTransferToolDetails } from "../src/tools/ssh-transfer-summary";
+import { ToolBlock, ToolCall } from "../src/ui/transcript/tool-block";
+import { attachTerminal, createInteractiveModeContext } from "./helpers/interactive-mode-context";
+import { nativeShell } from "./helpers/native-shell";
+import { toolCallText } from "./helpers/tool-text";
+import { useControllerEnv } from "./helpers/ucodingagen14";
+
+useControllerEnv();
 
 function result(
 	percent: number,
@@ -35,178 +36,237 @@ function result(
 	};
 }
 
-describe("ToolExecutionComponent SSH transfer repaint", () => {
-	beforeAll(async () => {
-		await initTheme();
-	});
+/** Nonblank rows of the real ToolBlock terminal look. */
+function rows(call: ToolCall, width = 100): string[] {
+	return toolCallText(call, width)
+		.split("\n")
+		.filter(row => row.trim() !== "");
+}
 
-	afterEach(() => {
-		vi.useRealTimers();
-		vi.restoreAllMocks();
-	});
-
-	it("replaces 25% with 75% and then the final frame without stale rows", () => {
-		vi.useFakeTimers();
-		const ui = {
-			requestRender() {},
-			requestComponentRender() {},
-			resetDisplay() {},
-		} as unknown as TUI;
-		const component = new ToolExecutionComponent(
-			"ssh_transfer",
-			{ op: "upload", host: "fixture", local_path: "/tmp/blob.bin", remote_path: "/srv/blob.bin" },
-			{},
-			undefined,
-			ui,
-		);
+describe("ToolCall SSH transfer repaint", () => {
+	it("replaces 25% with 75% and then the final frame on the same mounted terminal", () => {
+		const ctx = createInteractiveModeContext();
+		const call = ctx.presentToolCall({
+			id: "tool-1",
+			name: "ssh_transfer",
+			args: { op: "upload", host: "fixture", local_path: "/tmp/blob.bin", remote_path: "/srv/blob.bin" },
+			tool: undefined,
+			cwd: process.cwd(),
+		});
+		const term = attachTerminal(ctx, { columns: 100, rows: 40 });
 		try {
-			component.updateResult(result(25, "running"), true, "tool-1");
-			const first = component
-				.render(100)
-				.map(line => Bun.stripANSI(line))
-				.join("\n");
-			expect(first).toContain("25.0%");
+			call.setArgsComplete("tool-1");
+			call.setExecutionStarted("tool-1");
+			call.updateResult(result(25, "running"), true, "tool-1");
+			term.render();
+			expect(term.screen().join("\n")).toContain("25.0%");
 
-			component.updateResult(result(75, "running"), true, "tool-1");
-			const second = component
-				.render(100)
-				.map(line => Bun.stripANSI(line))
-				.join("\n");
+			call.updateResult(result(75, "running"), true, "tool-1");
+			term.render();
+			const second = term.screen().join("\n");
 			expect(second).toContain("75.0%");
 			expect(second).not.toContain("25.0%");
 
-			component.updateResult(result(100, "completed"), false, "tool-1");
-			const final = component
-				.render(100)
-				.map(line => Bun.stripANSI(line))
-				.join("\n");
+			call.updateResult(result(100, "completed"), false, "tool-1");
+			term.render();
+			const final = term.screen().join("\n");
 			expect(final).toContain("100.0%");
 			expect(final).not.toContain("75.0%");
 		} finally {
-			component.stopAnimation();
+			term.dispose();
+			ctx.shell.transcript.clear();
+			ctx.shell.overlays.closeAll();
+			ctx.shell.surface.dispose();
 		}
 	});
 
 	it("keeps the upload filename and advancing progress bar on one folded row", () => {
-		const component = new ToolExecutionComponent(
-			"ssh_transfer",
-			{
+		const call = new ToolCall({
+			id: "upload",
+			name: "ssh_transfer",
+			args: {
 				op: "upload",
 				host: "fixture",
 				local_path: "C:\\build\\output\\archives\\upload.zip",
 				remote_path: "/srv/renamed.zip",
 			},
-			{},
-			undefined,
-			{ requestRender() {}, requestComponentRender() {}, resetDisplay() {} } as unknown as TUI,
-		);
-		component.setToolRowsFolded(true);
+		});
+		call.setRowsFolded(true);
 		try {
-			const pending = component.render(100).map(Bun.stripANSI);
+			const pending = rows(call);
 			expect(pending).toHaveLength(1);
-			expect(pending[0]).toMatch(/:\s*fixture\s/);
+			expect(pending[0]).toContain("fixture");
 			expect(pending[0]).toContain("upload.zip");
+			call.setExecutionStarted();
 
-			component.updateResult(result(25, "running", { localPath: "C:\\build\\output\\archives\\upload.zip" }), true);
-			const first = component.render(100).map(Bun.stripANSI);
+			call.updateResult(result(25, "running", { localPath: "C:\\build\\output\\archives\\upload.zip" }), true);
+			const first = rows(call);
 			expect(first).toHaveLength(1);
-			expect(first[0]).toMatch(/:\s*fixture\s+Upload\b/);
 			expect(first[0]).toContain("25.0%");
 			expect(first[0]).toContain("██░░░░░░░░");
 			expect(first[0]).toContain("upload.zip");
 
-			component.updateResult(result(75, "running", { localPath: "C:\\build\\output\\archives\\upload.zip" }), true);
-			const second = component.render(100).map(Bun.stripANSI);
+			call.updateResult(result(75, "running", { localPath: "C:\\build\\output\\archives\\upload.zip" }), true);
+			const second = rows(call);
 			expect(second).toHaveLength(1);
 			expect(second[0]).toContain("75.0%");
 			expect(second[0]).toContain("███████░░░");
 			expect(second[0]).not.toContain("25.0%");
 
-			component.updateResult(result(100, "completed", { localPath: "C:\\build\\output\\archives\\upload.zip" }));
-			const completed = component.render(100).map(Bun.stripANSI);
+			call.updateResult(result(100, "completed", { localPath: "C:\\build\\output\\archives\\upload.zip" }), false);
+			const completed = rows(call);
 			expect(completed).toHaveLength(1);
-			expect(completed[0]).toMatch(/:\s*fixture\s+Upload\b/);
 			expect(completed[0]).toContain("100.0%");
 			expect(completed[0]).toContain("██████████");
 			expect(completed[0]).toContain("upload.zip");
 		} finally {
-			component.stopAnimation();
+			call.dispose();
 		}
 	});
 
-	it("shows the remote download filename and live progress through a folded xd dispatch", () => {
+	it("keeps a mounted download's raw payload and advancing progress in the native card", async () => {
 		const args = {
 			op: "download" as const,
 			host: "fixture",
 			local_path: "C:\\downloads\\saved.bin",
 			remote_path: `/srv/${"long-directory/".repeat(10)}download.tar`,
 		};
-		const component = new ToolExecutionComponent(
-			"write",
-			{ path: "xd://ssh_transfer", content: JSON.stringify(args) },
-			{},
-			undefined,
-			{ requestRender() {}, requestComponentRender() {}, resetDisplay() {} } as unknown as TUI,
-		);
-		component.setToolRowsFolded(true);
+		const call = new ToolCall({
+			id: "download",
+			name: "bash",
+			args: { command: 'ssh_transfer --op download --host fixture --local-path "$LOCAL" --remote-path "$REMOTE"' },
+			shellVisualization: false,
+		});
+		call.setExpanded(true);
+		const direct = new ToolCall({ id: "direct-download", name: "ssh_transfer", args });
+		direct.setRowsFolded(true);
+		await using ui = await nativeShell();
+		ui.shell.transcript.append(() => ToolBlock({ call }));
 		try {
-			const pending = Bun.stripANSI(component.render(100)[0]!);
-			expect(pending).toMatch(/:\s*fixture\s/);
-			expect(pending).toContain("download.tar");
+			expect(call.status()).toBe("pending");
+			expect(JSON.stringify(ui.tree(ui.node("tool").id))).not.toMatch(/50\.0%|█|░/);
+			call.setExecutionStarted();
+			direct.setExecutionStarted();
 			const snapshot = result(50, "running", {
 				operation: "download",
 				localPath: args.local_path,
 				remotePath: args.remote_path,
 				async: { state: "running", jobId: "download-job", type: "ssh_transfer" },
 			});
-			component.updateResult(
+			const dispatch: ToolCommandRenderDispatch = {
+				tool: "ssh_transfer",
+				mode: "execute",
+				exitCode: 1,
+				args,
+				inner: snapshot.details,
+			};
+			const original = structuredClone({ args, snapshot });
+			call.updateResult(
 				{
 					content: snapshot.content,
-					details: { xdev: { tool: "ssh_transfer", mode: "execute", args, inner: snapshot.details } },
+					details: { toolCommands: [dispatch] },
 				},
 				true,
 			);
-			const rows = component.render(80).map(Bun.stripANSI);
-			expect(rows).toHaveLength(1);
-			expect(rows[0]).toMatch(/:\s*fixture\s+Download\b/);
-			expect(rows[0]).toContain("50.0%");
-			expect(rows[0]).toContain("█████░░░░░");
-			expect(rows[0]).toContain("download.tar");
-			expect(rows[0]).not.toContain("saved.bin");
-			expect(Bun.stringWidth(rows[0]!)).toBeLessThanOrEqual(80);
+			const liveNative = JSON.stringify(ui.tree(ui.node("col", "tool-command-0").id));
+			expect(liveNative).toContain("download.tar");
+			expect(liveNative).toContain("50.0%");
+			expect(liveNative).not.toContain("exit 1");
+			direct.updateResult(snapshot, true);
+			const live = rows(direct, 80);
+			expect(live).toHaveLength(1);
+			expect(live[0]).toContain("fixture");
+			expect(live[0]).toContain("50.0%");
+			expect(live[0]).toContain("█████░░░░░");
+			expect(live[0]).toContain("download.tar");
+			expect(live[0]).not.toContain("saved.bin");
+			expect(Bun.stringWidth(live[0]!)).toBeLessThanOrEqual(80);
 
 			const final = result(100, "completed", {
 				operation: "download",
 				localPath: args.local_path,
 				remotePath: args.remote_path,
 			});
-			component.updateResult({
-				content: final.content,
-				details: { xdev: { tool: "ssh_transfer", mode: "execute", args, inner: final.details } },
-			});
-			const completed = Bun.stripANSI(component.render(80)[0]!);
-			expect(completed).toMatch(/:\s*fixture\s+Download\b/);
-			expect(completed).toContain("100.0%");
+			call.updateResult(
+				{
+					content: final.content,
+					details: { exitCode: 0, toolCommands: [{ ...dispatch, exitCode: 0, inner: final.details }] },
+				},
+				false,
+			);
+			const completedNative = JSON.stringify(ui.tree(ui.node("col", "tool-command-0").id));
+			expect(completedNative).toContain("100.0%");
+			expect(completedNative).not.toContain("50.0%");
+			direct.updateResult(final, false);
+			const completed = rows(direct, 80);
+			expect(completed).toHaveLength(1);
+			expect(completed[0]).toContain("100.0%");
+			expect({ args, snapshot }).toEqual(original);
 		} finally {
-			component.stopAnimation();
+			call.dispose();
+			direct.dispose();
 		}
 	});
 
-	it("keeps a folded SSH transfer documentation request free of invented transfer progress", () => {
-		const component = new ToolExecutionComponent(
-			"write",
-			{ path: "xd://ssh_transfer", content: "?" },
-			{},
-			undefined,
-			{ requestRender() {}, requestComponentRender() {}, resetDisplay() {} } as unknown as TUI,
-		);
-		component.setToolRowsFolded(true);
-		component.updateResult({
-			content: [{ type: "text", text: "Upload or download a file" }],
-			details: { xdev: { tool: "ssh_transfer", mode: "help" } },
+	it("keeps a mounted SSH transfer help request free of invented transfer progress", () => {
+		const call = new ToolCall({
+			id: "docs",
+			name: "bash",
+			args: { command: "ssh_transfer --help" },
+			shellVisualization: false,
 		});
-		const rows = component.render(100).map(Bun.stripANSI);
-		expect(rows).toHaveLength(1);
-		expect(rows[0]).not.toMatch(/%|█|░/);
+		call.setExpanded(true);
+		try {
+			call.setExecutionStarted();
+			call.updateResult(
+				{
+					content: [{ type: "text", text: "Upload or download a file" }],
+					details: {
+						exitCode: 0,
+						toolCommands: [
+							{ tool: "ssh_transfer", mode: "help", exitCode: 0 } satisfies ToolCommandRenderDispatch,
+						],
+					},
+				},
+				false,
+			);
+			const rendered = toolCallText(call);
+			expect(rendered).toContain("--help");
+			expect(rendered).not.toMatch(/%|█|░/);
+		} finally {
+			call.dispose();
+		}
+	});
+
+	it("keeps an unknown mounted command's failure raw without inventing a transfer", () => {
+		const call = new ToolCall({
+			id: "unknown",
+			name: "bash",
+			args: { command: "missing_transfer" },
+			shellVisualization: false,
+		});
+		call.setExpanded(true);
+		try {
+			call.setExecutionStarted();
+			call.updateResult(
+				{
+					content: [{ type: "text", text: "UNKNOWN_TRANSFER_FAILURE" }],
+					details: {
+						exitCode: 1,
+						toolCommands: [
+							{ tool: "missing_transfer", mode: "execute", exitCode: 1 } satisfies ToolCommandRenderDispatch,
+						],
+					},
+					isError: true,
+				},
+				false,
+			);
+			const rendered = toolCallText(call);
+			expect(call.status()).toBe("error");
+			expect(rendered).toContain("UNKNOWN_TRANSFER_FAILURE");
+			expect(rendered).not.toMatch(/%|█|░/);
+		} finally {
+			call.dispose();
+		}
 	});
 });

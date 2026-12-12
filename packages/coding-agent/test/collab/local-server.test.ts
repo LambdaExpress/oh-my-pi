@@ -16,8 +16,8 @@ const ROOM_ID = "a".repeat(20);
 
 let server: LocalServer;
 
-afterEach(() => {
-	server?.stop();
+afterEach(async () => {
+	await server?.stop();
 	server = undefined as never;
 });
 
@@ -178,6 +178,38 @@ describe("local server relay rooms", () => {
 		} finally {
 			host.close();
 			guest.close();
+		}
+	});
+
+	it("delivers the final host envelope before shutdown closes its guest", async () => {
+		const dist = await makeDist();
+		server = startLocalServer({ webDistDir: dist });
+		let host: WebSocket | undefined;
+		let guest: WebSocket | undefined;
+		try {
+			host = await connectWs(`${server.relayUrl}/r/${ROOM_ID}?role=host`);
+			guest = await connectWs(`${server.relayUrl}/r/${ROOM_ID}?role=guest`);
+			await nextMessage(host);
+			const received: Array<string | ArrayBuffer> = [];
+			guest.onmessage = event => received.push(event.data as string | ArrayBuffer);
+			const close = nextClose(guest);
+			const hostClosed = nextClose(host);
+			const goodbye = packEnvelope(1, new TextEncoder().encode("final goodbye"));
+			host.send(goodbye);
+			host.close();
+			const [, closed] = await Promise.all([hostClosed.then(() => server.stop()), close]);
+			expect(received).toHaveLength(2);
+			expect(await readBinary(received[0]!)).toEqual(goodbye);
+			expect(JSON.parse(received[1] as string)).toEqual({ t: "room-closed" });
+			expect(closed.code).toBe(4001);
+		} finally {
+			host?.close();
+			guest?.close();
+			try {
+				await server.stop();
+			} finally {
+				await fs.rm(dist, { recursive: true, force: true });
+			}
 		}
 	});
 });

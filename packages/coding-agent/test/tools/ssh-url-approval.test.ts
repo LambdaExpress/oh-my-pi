@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as os from "node:os";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -9,7 +9,9 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+
+afterEach(() => vi.restoreAllMocks());
 
 // Minimal ToolSession stub (block-images.test.ts shape). Approval functions are
 // pure over their args, and the write-execute selector reject throws before any
@@ -32,10 +34,6 @@ function callApproval(tool: { approval?: unknown }, args: unknown): string {
 }
 
 describe("ssh:// approval separates fixed reads from remote mutations", () => {
-	beforeAll(async () => {
-		await Settings.init({ inMemory: true });
-	});
-
 	it("read: fixed ssh:// reads and local paths stay read", () => {
 		const tool = new ReadTool(createTestToolSession(os.tmpdir()));
 		expect(callApproval(tool, { path: "ssh://icaro/etc/hostname" })).toBe("read");
@@ -46,10 +44,10 @@ describe("ssh:// approval separates fixed reads from remote mutations", () => {
 
 	it("grep: fixed ssh:// reads remain read tier in delimited and array paths", () => {
 		const tool = new GrepTool(createTestToolSession(os.tmpdir()));
-		expect(callApproval(tool, { paths: "src,ssh://icaro/etc/hosts" })).toBe("read");
-		expect(callApproval(tool, { paths: ["src", "ssh://icaro/etc/hosts"] })).toBe("read");
-		expect(callApproval(tool, { paths: ["src", "lib"] })).toBe("read");
-		expect(callApproval(tool, { paths: "src" })).toBe("read");
+		expect(callApproval(tool, { path: "src,ssh://icaro/etc/hosts" })).toBe("read");
+		expect(callApproval(tool, { path: ["src", "ssh://icaro/etc/hosts"] })).toBe("read");
+		expect(callApproval(tool, { path: ["src", "lib"] })).toBe("read");
+		expect(callApproval(tool, { path: "src" })).toBe("read");
 		expect(callApproval(tool, {})).toBe("read");
 	});
 
@@ -131,7 +129,6 @@ describe("ssh:// approval separates fixed reads from remote mutations", () => {
 			hasHandlers: () => false,
 			hasUI: () => false,
 		} as unknown as ExtensionRunner;
-		const resolvedTiers: string[] = [];
 		try {
 			for (const [mode, input] of [
 				["hashline", "[ssh://icaro/tmp/x#ABCD]\nREM"],
@@ -142,11 +139,9 @@ describe("ssh:// approval separates fixed reads from remote mutations", () => {
 				await expect(
 					tool.execute("remote-edit", { input }, undefined, undefined, {
 						settings: Settings.isolated({ "tools.approvalMode": "write" }),
-						xdevTierResolved: (tier: string) => resolvedTiers.push(tier),
 					} as unknown as AgentToolContext),
 				).rejects.toThrow();
 			}
-			expect(resolvedTiers).toEqual(["exec", "exec", "exec"]);
 			expect(stat).not.toHaveBeenCalled();
 		} finally {
 			stat.mockRestore();
@@ -155,10 +150,6 @@ describe("ssh:// approval separates fixed reads from remote mutations", () => {
 });
 
 describe("write rejects ssh:// line-range/malformed selectors before connecting", () => {
-	beforeAll(async () => {
-		await Settings.init({ inMemory: true });
-	});
-
 	it("execute throws on a line-range or malformed selector without any SSH op", async () => {
 		const tool = new WriteTool(createTestToolSession(os.tmpdir()));
 		const write = vi.spyOn(fileTransfer, "writeRemoteFile").mockRejectedValue(new Error("Unexpected transfer"));

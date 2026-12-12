@@ -8,8 +8,8 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { commitStagedFileAtomic } from "@oh-my-pi/pi-natives";
-import { isEexist, ptree, readLines, sleepLong } from "@oh-my-pi/pi-utils";
+import { commitStagedFileAtomic, type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
+import { ConcatSink, isEexist, ptree, readLines, sleepLong } from "@oh-my-pi/pi-utils";
 import { quotePosixArgument } from "../utils/shell-quote";
 import {
 	buildPowerShellCommand,
@@ -78,6 +78,13 @@ export interface SshFileTransferExecuteOptions {
 	signal?: AbortSignal;
 	onProgress?: (progress: SshFileTransferProgress) => void;
 }
+
+/** Successful HOME lookups, separated by the full host/account connection identity. */
+const remoteHomes = new Map<string, string>();
+
+/** Refuse rather than silently truncate a directory's searchable scope. */
+const DIRECTORY_MAX_BYTES = 1024 * 1024;
+const REMOTE_FILE_TYPES = new Set<string>(Object.values(ShellFsFileType));
 
 /**
  * Ensure the ControlMaster connection and pick a verified transfer backend.
@@ -176,6 +183,8 @@ export interface RemoteFileReadResult {
 }
 
 export interface RemoteFileWriteOptions {
+	/** Atomic create-only commit; an existing entry is never overwritten. */
+	exclusive?: boolean;
 	signal?: AbortSignal;
 	timeoutMs?: number;
 }
@@ -186,11 +195,322 @@ export interface RemoteFileDeleteOptions {
 }
 
 /**
+ * Identity of the host account `target` connects to: the one key the HOME cache
+ * and `ssh://` edit mirrors share. The alias name is a label, not part of the
+ * identity, and the host is compared without case (DNS names are, and OpenSSH
+ * lowercases the destination before matching `Host` patterns), so `ssh://Prod`
+ * and `ssh://prod` share one key. The account name stays case-sensitive.
+ */
+export function sshTargetKey(target: SSHConnectionTarget): string {
+	return JSON.stringify([
+		target.host.trim().toLowerCase(),
+		target.username,
+		target.port,
+		target.keyPath,
+		target.transport,
+		target.distribution,
+		target.proxyJump,
+	]);
+}
+
+/**
+ * Spawn `remoteCommand` on `target` over ssh, piping `stdin` when given, bounded by the caller's signal
+ * and timeout (default {@link DEFAULT_TIMEOUT_MS}).
+ */
+async function spawnSshCommand(
+	target: SSHConnectionTarget,
+	remoteCommand: string,
+	opts: { signal?: AbortSignal; timeoutMs?: number },
+	stdin?: Uint8Array,
+): Promise<ptree.ChildProcess & AsyncDisposable> {
+	const invocation = await buildRemoteCommandInvocation(
+		target,
+		remoteCommand,
+		stdin ? { allowStdin: true } : undefined,
+	);
+	try {
+		const child = ptree.spawn([invocation.executable ?? "ssh", ...invocation.args], {
+			...(stdin ? { stdin } : {}),
+			signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+			env: invocation.env,
+		});
+		return Object.assign(child, {
+			async [Symbol.asyncDispose]() {
+				try {
+					child[Symbol.dispose]();
+					await child.exited.catch(() => undefined);
+				} finally {
+					await invocation.cleanup?.();
+				}
+			},
+		});
+	} catch (error) {
+		await invocation.cleanup?.();
+		throw error;
+	}
+}
+
+/** Resolve the remote account's HOME without shell-expanding any caller-supplied path. */
+export async function remoteHomeDirectory(
+	target: SSHConnectionTarget,
+	opts: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<string> {
+	opts.signal?.throwIfAborted();
+	const key = sshTargetKey(target);
+	const cached = remoteHomes.get(key);
+	if (cached !== undefined) return cached;
+	const mode = await resolveRemoteTransferMode(target);
+	const command =
+		mode.kind === "posix"
+			? wrapInPosixShell(mode.shell, `printf '%s' "$HOME"`)
+			: buildPowerShellCommand(
+					mode.executable,
+					wrapPowerShellTransferScript(`[Console]::Out.Write([Environment]::GetFolderPath('UserProfile'))`),
+				);
+	await using child = await spawnSshCommand(target, command, opts);
+	const home = new TextDecoder("utf-8", { fatal: true }).decode(await child.bytes());
+	await child.exitedCleanly;
+	const absolute = mode.kind === "posix" ? home.startsWith("/") : path.win32.isAbsolute(home);
+	if (!absolute || home.includes("\0"))
+		throw new Error(`ssh://: ${target.name} did not return an absolute remote HOME`);
+	remoteHomes.set(key, home);
+	return home;
+}
+
+/** The cached HOME of `target`'s account, without contacting the host; `undefined` before the first lookup. */
+export function peekRemoteHomeDirectory(target: SSHConnectionTarget): string | undefined {
+	return remoteHomes.get(sshTargetKey(target));
+}
+
+/** Remote exit status `readRemoteFile` reserves for "nothing at the path" (sysexits `EX_NOINPUT`). */
+const REMOTE_MISSING_EXIT = 66;
+const REMOTE_EXISTS_EXIT = 84;
+/** Edit transfers: the file's checksum no longer matches the fetched bytes (sysexits `EX_DATAERR`). */
+const REMOTE_CHANGED_EXIT = 65;
+/** Edit transfers: the path is a symbolic link; stdout carries its target (80s: no sysexits meaning). */
+const REMOTE_SYMLINK_EXIT = 81;
+/** Edit transfers: the path is a directory. */
+const REMOTE_DIRECTORY_EXIT = 82;
+/** Edit transfers: the path is a special file (FIFO, socket, device). */
+const REMOTE_SPECIAL_EXIT = 83;
+
+/** Why an edit transfer refused its path. `linkTarget` is set for `symlink` when the host reported it. */
+export class RemoteEditPathError extends Error {
+	constructor(
+		readonly kind: "missing" | "symlink" | "directory" | "special",
+		readonly linkTarget?: string,
+	) {
+		super(`remote edit refused: ${kind}`);
+		this.name = "RemoteEditPathError";
+	}
+}
+
+/** A guarded update found the file's checksum no longer matches the expected one; nothing was written. */
+export class RemoteFileChangedError extends Error {
+	constructor(readonly remotePath: string) {
+		super(`${remotePath} changed on the remote host; nothing was written`);
+		this.name = "RemoteFileChangedError";
+	}
+}
+
+/**
+ * Shell prelude for edit transfers on `$p`: exit with a reserved status unless
+ * it names an existing regular file that is not a symbolic link (a link prints
+ * its target first).
+ */
+const EDIT_REGULAR_FILE_GUARD =
+	`if [ -L "$p" ]; then readlink -- "$p" 2>/dev/null; exit ${REMOTE_SYMLINK_EXIT}; fi; ` +
+	`[ -e "$p" ] || exit ${REMOTE_MISSING_EXIT}; ` +
+	`if [ -d "$p" ]; then exit ${REMOTE_DIRECTORY_EXIT}; fi; ` +
+	`[ -f "$p" ] || exit ${REMOTE_SPECIAL_EXIT}; `;
+
+/**
+ * Map an edit transfer's reserved exit status to a {@link RemoteEditPathError} or,
+ * for a checksum mismatch, a {@link RemoteFileChangedError}; other failures pass through.
+ */
+async function awaitEditTransfer(
+	child: { exitedCleanly: Promise<unknown> },
+	stdout: Uint8Array,
+	remotePath: string,
+): Promise<void> {
+	try {
+		await child.exitedCleanly;
+	} catch (error) {
+		if (!(error instanceof ptree.NonZeroExitError)) throw error;
+		switch (error.exitCode) {
+			case REMOTE_MISSING_EXIT:
+				throw new RemoteEditPathError("missing");
+			case REMOTE_SYMLINK_EXIT: {
+				const target = new TextDecoder().decode(stdout).replace(/\n$/, "");
+				throw new RemoteEditPathError("symlink", target || undefined);
+			}
+			case REMOTE_DIRECTORY_EXIT:
+				throw new RemoteEditPathError("directory");
+			case REMOTE_SPECIAL_EXIT:
+				throw new RemoteEditPathError("special");
+			case REMOTE_CHANGED_EXIT:
+				throw new RemoteFileChangedError(remotePath);
+		}
+		throw error;
+	}
+}
+
+const POWERSHELL_EDIT_REGULAR_FILE_GUARD = `
+try { $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop }
+catch [System.Management.Automation.ItemNotFoundException] { exit ${REMOTE_MISSING_EXIT} }
+if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+	[Console]::Out.Write([string]$item.Target)
+	exit ${REMOTE_SYMLINK_EXIT}
+}
+if ($item.PSIsContainer) { exit ${REMOTE_DIRECTORY_EXIT} }
+if ($item -isnot [System.IO.FileInfo]) { exit ${REMOTE_SPECIAL_EXIT} }
+`;
+
+/** POSIX cksum over the same open file handle the Windows update will rewrite. */
+const POWERSHELL_POSIX_CKSUM = `
+if (-not ('OmpPosixCksum' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Globalization;
+public static class OmpPosixCksum {
+	public static string Compute(Stream input) {
+		uint[] table = new uint[256];
+		for (uint b = 0; b < 256; b++) {
+			uint value = b << 24;
+			for (int bit = 0; bit < 8; bit++) value = unchecked((value << 1) ^ ((value & 0x80000000U) != 0 ? 0x04c11db7U : 0U));
+			table[b] = value;
+		}
+		uint crc = 0;
+		long count = 0;
+		byte[] bytes = new byte[65536];
+		int read;
+		while ((read = input.Read(bytes, 0, bytes.Length)) > 0) {
+			count += read;
+			for (int index = 0; index < read; index++) crc = unchecked((crc << 8) ^ table[((crc >> 24) ^ bytes[index]) & 255]);
+		}
+		for (ulong length = (ulong)count; length > 0; length >>= 8) crc = unchecked((crc << 8) ^ table[((crc >> 24) ^ (uint)(length & 255)) & 255]);
+		return (~crc).ToString(CultureInfo.InvariantCulture) + " " + count.ToString(CultureInfo.InvariantCulture);
+	}
+}
+'@
+}
+`;
+
+async function executeRemoteEditCommand(
+	target: SSHConnectionTarget,
+	command: string,
+	remotePath: string,
+	opts: RemoteFileWriteOptions,
+	stdin?: Uint8Array,
+): Promise<Uint8Array> {
+	await using child = await spawnSshCommand(target, command, opts, stdin);
+	const raw = await child.bytes();
+	await awaitEditTransfer(child, raw, remotePath);
+	return raw;
+}
+
+/**
+ * Fetch an existing regular file's bytes for an edit, refusing symbolic links,
+ * directories, and special files ({@link RemoteEditPathError}) in the same
+ * remote command that reads it. Fetches `maxBytes + 1` to detect truncation.
+ */
+export async function readRemoteFileForEdit(
+	target: SSHConnectionTarget,
+	remotePath: string,
+	opts: RemoteFileReadOptions,
+): Promise<RemoteFileReadResult> {
+	const mode = await resolveRemoteTransferMode(target);
+	const command =
+		mode.kind === "posix"
+			? wrapInPosixShell(
+					mode.shell,
+					`p=${quotePosixArgument(remotePath)}; ${EDIT_REGULAR_FILE_GUARD}exec head -c ${opts.maxBytes + 1} "$p"`,
+				)
+			: buildPowerShellCommand(
+					mode.executable,
+					wrapPowerShellTransferScript(`
+$p = ${quotePowerShellString(normalizePowerShellSshPath(remotePath))}
+${POWERSHELL_EDIT_REGULAR_FILE_GUARD}
+$stream = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+try {
+	$bytes = [byte[]]::new(${opts.maxBytes + 1})
+	$count = 0
+	while ($count -lt $bytes.Length) {
+		$read = $stream.Read($bytes, $count, $bytes.Length - $count)
+		if ($read -eq 0) { break }
+		$count += $read
+	}
+	[Console]::OpenStandardOutput().Write($bytes, 0, $count)
+} finally { $stream.Dispose() }
+`),
+				);
+	const raw = await executeRemoteEditCommand(target, command, remotePath, opts);
+	const truncated = raw.length > opts.maxBytes;
+	return { bytes: truncated ? raw.subarray(0, opts.maxBytes) : raw, truncated };
+}
+
+/**
+ * Rewrite an existing regular file in place with `content`, only while its POSIX
+ * `cksum` still equals `checksum`, in one remote command: stdin is staged into a
+ * temp beside the file first, then the guard, the checksum comparison, and the
+ * in-place copy run together. A mismatch ({@link RemoteFileChangedError}), a
+ * symbolic link, or a non-regular path ({@link RemoteEditPathError}) leaves the
+ * file untouched. The temp is created under `umask 077`, so the new contents of a
+ * private file are never readable by other users while staged; the in-place copy
+ * keeps the file's own mode.
+ */
+export async function updateRemoteFileIfUnchanged(
+	target: SSHConnectionTarget,
+	remotePath: string,
+	content: Uint8Array,
+	checksum: string,
+	opts: RemoteFileWriteOptions,
+): Promise<void> {
+	const mode = await resolveRemoteTransferMode(target);
+	let command: string;
+	if (mode.kind === "posix") {
+		const tmp = quotePosixArgument(`${remotePath}.omp-tmp.${crypto.randomUUID()}`);
+		command = wrapInPosixShell(
+			mode.shell,
+			`p=${quotePosixArgument(remotePath)}; t=${tmp}; trap 'rm -f -- "$t"' 0; umask 077; cat > "$t" || exit 1; ` +
+				EDIT_REGULAR_FILE_GUARD +
+				`c=$(cksum < "$p" | { read -r crc size && printf '%s %s' "$crc" "$size"; }) || exit 1; ` +
+				`[ "$c" = ${quotePosixArgument(checksum)} ] || exit ${REMOTE_CHANGED_EXIT}; cat "$t" > "$p"`,
+		);
+	} else {
+		command = buildPowerShellCommand(
+			mode.executable,
+			wrapPowerShellTransferScript(`
+$p = ${quotePowerShellString(normalizePowerShellSshPath(remotePath))}
+$tmp = ${quotePowerShellString(`${normalizePowerShellSshPath(remotePath)}.omp-tmp.${crypto.randomUUID()}`)}
+try {
+	$stage = [System.IO.File]::Open($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+	try { [Console]::OpenStandardInput().CopyTo($stage) } finally { $stage.Dispose() }
+	${POWERSHELL_EDIT_REGULAR_FILE_GUARD}
+	${POWERSHELL_POSIX_CKSUM}
+	$destination = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
+	try {
+		if ([OmpPosixCksum]::Compute($destination) -cne ${quotePowerShellString(checksum)}) { exit ${REMOTE_CHANGED_EXIT} }
+		$destination.Position = 0
+		$source = [System.IO.File]::OpenRead($tmp)
+		try { $source.CopyTo($destination); $destination.SetLength($source.Length); $destination.Flush($true) }
+		finally { $source.Dispose() }
+	} finally { $destination.Dispose() }
+} finally { if ([System.IO.File]::Exists($tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction Stop } }
+`),
+		);
+	}
+	await executeRemoteEditCommand(target, command, remotePath, opts, content);
+}
+
+/**
  * Read a remote file's raw bytes. Fetches `maxBytes + 1` so the caller can
  * distinguish an exactly-`maxBytes` file from a larger (truncated) one.
  *
- * Throws `ptree.NonZeroExitError` (carrying the remote stderr tail) when the
- * file is missing/unreadable or the host is unreachable.
+ * Throws an `ENOENT`-coded error when nothing exists at the path (the exit status
+ * says so, which login-shell stdout noise cannot fake), and `ptree.NonZeroExitError`
+ * (carrying the remote stderr tail) when the file is unreadable or the host is unreachable.
  */
 export async function readRemoteFile(
 	target: SSHConnectionTarget,
@@ -198,37 +518,38 @@ export async function readRemoteFile(
 	opts: RemoteFileReadOptions,
 ): Promise<RemoteFileReadResult> {
 	const mode = await resolveRemoteTransferMode(target);
-	let raw: Uint8Array;
+	let command: string;
 	if (mode.kind === "posix") {
-		const command = `head -c ${opts.maxBytes + 1} ${quotePosixArgument(remotePath)}`;
-		const invocation = await buildRemoteCommandInvocation(target, wrapInPosixShell(mode.shell, command));
-		try {
-			using child = ptree.spawn([invocation.executable ?? "ssh", ...invocation.args], {
-				signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-				env: invocation.env,
-			});
-			// Drain stdout before awaiting exit so a full pipe can't deadlock the child.
-			raw = await child.bytes();
-			await child.exitedCleanly;
-		} finally {
-			await invocation.cleanup?.();
-		}
+		const p = quotePosixArgument(remotePath);
+		command = wrapInPosixShell(
+			mode.shell,
+			`head -c ${opts.maxBytes + 1} ${p} || { s=$?; if [ ! -e ${p} ] && [ ! -L ${p} ]; then exit ${REMOTE_MISSING_EXIT}; fi; exit $s; }`,
+		);
 	} else {
-		const script = wrapPowerShellTransferScript(`
+		command = buildPowerShellCommand(
+			mode.executable,
+			wrapPowerShellTransferScript(`
 $p = ${quotePowerShellString(normalizePowerShellSshPath(remotePath))}
+try { $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop }
+catch [System.Management.Automation.ItemNotFoundException] { exit ${REMOTE_MISSING_EXIT} }
 $fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
 try {
 	$buf = [byte[]]::new(${opts.maxBytes + 1})
 	$read = $fs.Read($buf, 0, $buf.Length)
 	[Console]::OpenStandardOutput().Write($buf, 0, $read)
-} finally {
-	$fs.Dispose()
-}
-`);
-		raw = await runRemotePowerShellBytes(target, mode.executable, script, {
-			signal: opts.signal,
-			timeoutMs: opts.timeoutMs,
-		});
+} finally { $fs.Dispose() }
+`),
+		);
+	}
+	await using child = await spawnSshCommand(target, command, opts);
+	const raw = await child.bytes();
+	try {
+		await child.exitedCleanly;
+	} catch (error) {
+		if (error instanceof ptree.NonZeroExitError && error.exitCode === REMOTE_MISSING_EXIT) {
+			throw Object.assign(new Error(error.message, { cause: error }), { code: "ENOENT" });
+		}
+		throw error;
 	}
 	const truncated = raw.length > opts.maxBytes;
 	return { bytes: truncated ? raw.subarray(0, opts.maxBytes) : raw, truncated };
@@ -265,98 +586,70 @@ export async function writeRemoteFile(
 	opts: RemoteFileWriteOptions,
 ): Promise<void> {
 	const mode = await resolveRemoteTransferMode(target);
+	let command: string;
 	if (mode.kind === "posix") {
-		if (remotePath.endsWith("/")) {
-			throw new Error("ssh://: destination is a directory path (trailing '/'); ssh:// write requires a file path");
-		}
+		if (remotePath.endsWith("/"))
+			throw new Error("ssh://: destination is a directory path; write requires a file path");
 		const dest = quotePosixArgument(remotePath);
 		const tmp = quotePosixArgument(`${remotePath}.omp-tmp.${crypto.randomUUID()}`);
-		// Stage stdin into the temp first (so the remote never blocks on an unread
-		// pipe and a dropped connection lands in the temp, never the destination).
-		// An EXIT trap removes the staged temp on every exit path (staging failure,
-		// in-place success, refuse branches, or a failed rename). Commit by
-		// destination kind: a directory (or symlink to one; `-d` follows links) is
-		// refused; an existing non-symlink regular file is rewritten IN PLACE
-		// (preserving inode, permission bits, ACLs, xattrs, hardlinks; setuid/setgid
-		// may clear); an existing special file (FIFO/socket/device) is refused;
-		// anything else (a new path or a symlink to a non-directory) uses temp+rename,
-		// replacing such a symlink rather than writing through it.
-		const command =
-			`t=${tmp}; trap 'rm -f -- "$t"' 0; ` +
-			`mkdir -p -- "$(dirname "$t")" && ` +
-			`cat > "$t" && { ` +
-			`if [ -d ${dest} ]; then echo 'ssh://: destination is a directory' >&2; exit 1; ` +
-			`elif [ -f ${dest} ] && [ ! -L ${dest} ]; then cat "$t" > ${dest} || exit 1; ` +
-			`elif [ -e ${dest} ] && [ ! -L ${dest} ]; then echo 'ssh://: destination is a special file (not a regular file)' >&2; exit 1; ` +
-			`else mv "$t" ${dest}; fi; ` +
-			`}`;
-		const invocation = await buildRemoteCommandInvocation(target, wrapInPosixShell(mode.shell, command), {
-			allowStdin: true,
-		});
-		try {
-			using child = ptree.spawn([invocation.executable ?? "ssh", ...invocation.args], {
-				stdin: content,
-				signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-				env: invocation.env,
-			});
-			await child.exitedCleanly;
-		} finally {
-			await invocation.cleanup?.();
-		}
-		return;
-	}
-
-	const destPath = normalizePowerShellSshPath(remotePath);
-	if (destPath.endsWith("/") || destPath.endsWith("\\")) {
-		throw new Error("ssh://: destination is a directory path (trailing slash); ssh:// write requires a file path");
-	}
-	const tmpPath = `${destPath}.omp-tmp.${crypto.randomUUID()}`;
-	const script = wrapPowerShellTransferScript(`
-$p = ${quotePowerShellString(destPath)}
-$tmp = ${quotePowerShellString(tmpPath)}
+		const commit = opts.exclusive
+			? `ln -- "$t" ${dest} || { s=$?; if [ -e ${dest} ] || [ -L ${dest} ]; then exit ${REMOTE_EXISTS_EXIT}; fi; exit $s; }`
+			: `if [ -d ${dest} ]; then echo 'ssh://: destination is a directory' >&2; exit 1; ` +
+				`elif [ -f ${dest} ] && [ ! -L ${dest} ]; then cat "$t" > ${dest} || exit 1; ` +
+				`elif [ -e ${dest} ] && [ ! -L ${dest} ]; then echo 'ssh://: destination is a special file (not a regular file)' >&2; exit 1; ` +
+				`else mv "$t" ${dest}; fi`;
+		command = wrapInPosixShell(
+			mode.shell,
+			`t=${tmp}; trap 'rm -f -- "$t"' 0; umask 077; mkdir -p -- "$(dirname "$t")" && cat > "$t" && { ${commit}; }`,
+		);
+	} else {
+		const destination = normalizePowerShellSshPath(remotePath);
+		if (destination.endsWith("/") || destination.endsWith("\\"))
+			throw new Error("ssh://: destination is a directory path; write requires a file path");
+		const commit = opts.exclusive
+			? `try { [System.IO.File]::Move($tmp, $p) }
+catch [System.IO.IOException] {
+	if ($null -ne (Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue)) { exit ${REMOTE_EXISTS_EXIT} }
+	throw
+}`
+			: `$item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+$isReparsePoint = $null -ne $item -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+if ($null -ne $item -and $item.PSIsContainer) { throw 'ssh://: destination is a directory' }
+if ($null -ne $item -and $item -is [System.IO.FileInfo] -and -not $isReparsePoint) {
+	$src = [System.IO.File]::OpenRead($tmp)
+	$dest = [System.IO.File]::Open($p, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+	try { $src.CopyTo($dest) } finally { $dest.Dispose(); $src.Dispose() }
+} elseif ($null -ne $item -and -not $isReparsePoint) { throw 'ssh://: destination is a special file (not a regular file)' }
+else { Move-Item -LiteralPath $tmp -Destination $p -Force -ErrorAction Stop }`;
+		command = buildPowerShellCommand(
+			mode.executable,
+			wrapPowerShellTransferScript(`
+$p = ${quotePowerShellString(destination)}
+$tmp = ${quotePowerShellString(`${destination}.omp-tmp.${crypto.randomUUID()}`)}
 try {
 	$parent = [System.IO.Path]::GetDirectoryName($p)
-	if (![string]::IsNullOrEmpty($parent)) {
-		[System.IO.Directory]::CreateDirectory($parent) | Out-Null
-	}
-	$stdinStream = [Console]::OpenStandardInput()
-	$tmpStream = [System.IO.File]::Open($tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-	try {
-		$stdinStream.CopyTo($tmpStream)
-	} finally {
-		$tmpStream.Dispose()
-	}
-	$item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
-	$isReparsePoint = $null -ne $item -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
-	if ($null -ne $item -and $item.PSIsContainer) {
-		throw 'ssh://: destination is a directory'
-	}
-	if ($null -ne $item -and $item -is [System.IO.FileInfo] -and -not $isReparsePoint) {
-		$srcStream = [System.IO.File]::Open($tmp, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-		$destStream = [System.IO.File]::Open($p, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
-		try {
-			$srcStream.CopyTo($destStream)
-		} finally {
-			$destStream.Dispose()
-			$srcStream.Dispose()
-		}
-	} elseif ($null -ne $item -and -not $isReparsePoint) {
-		throw 'ssh://: destination is a special file (not a regular file)'
-	} else {
-		Move-Item -LiteralPath $tmp -Destination $p -Force -ErrorAction Stop
-	}
+	if (![string]::IsNullOrEmpty($parent)) { [System.IO.Directory]::CreateDirectory($parent) | Out-Null }
+	$inputStream = [Console]::OpenStandardInput()
+	$stage = [System.IO.File]::Open($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+	try { $inputStream.CopyTo($stage) } finally { $stage.Dispose() }
+	${commit}
 } finally {
-	if ([System.IO.File]::Exists($tmp)) {
-		Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
-	}
+	if ([System.IO.File]::Exists($tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction Stop }
 }
-`);
-	await runRemotePowerShellBytes(target, mode.executable, script, {
-		stdin: content,
-		allowStdin: true,
-		signal: opts.signal,
-		timeoutMs: opts.timeoutMs,
-	});
+`),
+		);
+	}
+	await using child = await spawnSshCommand(target, command, opts, content);
+	try {
+		await child.exitedCleanly;
+	} catch (error) {
+		if (error instanceof ptree.NonZeroExitError && error.exitCode === REMOTE_EXISTS_EXIT) {
+			throw Object.assign(new Error(`ssh://: destination already exists: ${remotePath}`, { cause: error }), {
+				code: "EEXIST",
+			});
+		}
+		throw error;
+	}
 }
 
 /**
@@ -507,66 +800,69 @@ if ($null -eq $item) {
 	return out === "directory" || out === "file" || out === "other" || out === "missing" ? out : "missing";
 }
 
-/** A single entry in a remote directory listing. */
-export interface RemoteDirEntry {
-	/** Entry name (no path component), trailing `/` stripped. */
-	name: string;
-	/** True when the entry is a directory. */
-	isDirectory: boolean;
-}
-
 /**
- * List a remote directory one level deep with `ls -1Ap` (one per line; all
- * entries incl. dotfiles but not `.`/`..`; trailing `/` marks directories).
- * Plain `ls` (no `| head`) so a permission/race failure surfaces as a non-zero
- * exit instead of being masked as an empty listing. Entries are returned in
- * full, sorted directories-first then by name to mirror the local
- * directory-resource contract, so the read tool can paginate the listing.
+ * List immediate children as NUL-delimited type/name pairs, including dotfiles
+ * and preserving whitespace/newlines in names. POSIX find's prune expression
+ * limits traversal to one level; -exec passes names as argv, never shell text.
+ * Read at most 1 MiB and refuse oversized listings instead of searching only
+ * part of a directory. A find/cd failure propagates, not an empty listing.
  */
 export async function listRemoteDir(
 	target: SSHConnectionTarget,
 	remotePath: string,
 	opts: { signal?: AbortSignal; timeoutMs?: number } = {},
-): Promise<RemoteDirEntry[]> {
+): Promise<ShellFsDirEntry[]> {
 	const mode = await resolveRemoteTransferMode(target);
-	let text: string;
+	let command: string;
+	let stdin: Uint8Array | undefined;
 	if (mode.kind === "posix") {
-		const command = `LC_ALL=C ls -1Ap -- ${quotePosixArgument(remotePath)}`;
-		const invocation = await buildRemoteCommandInvocation(target, wrapInPosixShell(mode.shell, command));
-		try {
-			using child = ptree.spawn([invocation.executable ?? "ssh", ...invocation.args], {
-				signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-				env: invocation.env,
-			});
-			text = new TextDecoder().decode(await child.bytes());
-			await child.exitedCleanly;
-		} finally {
-			await invocation.cleanup?.();
-		}
+		const classify =
+			`for p do ` +
+			`if [ -L "$p" ]; then t=symlink; elif [ -d "$p" ]; then t=dir; elif [ -f "$p" ]; then t=file; ` +
+			`elif [ -p "$p" ]; then t=fifo; elif [ -S "$p" ]; then t=socket; elif [ -c "$p" ]; then t=char; ` +
+			`elif [ -b "$p" ]; then t=block; else continue; fi; printf '%s\\000%s\\000' "$t" "\${p#./}"; done`;
+		const script = `cd ${quotePosixArgument(remotePath)} && LC_ALL=C find . ! -name . -prune -exec ${mode.shell} -c ${quotePosixArgument(classify)} ${mode.shell} {} +\n`;
+		command = `${mode.shell} -s`;
+		stdin = new TextEncoder().encode(script);
 	} else {
-		const script = wrapPowerShellTransferScript(`
+		command = buildPowerShellCommand(
+			mode.executable,
+			wrapPowerShellTransferScript(`
 $p = ${quotePowerShellString(normalizePowerShellSshPath(remotePath))}
-Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop |
-	Sort-Object @{Expression={$_.PSIsContainer};Descending=$true}, Name |
-	ForEach-Object {
-		if ($_.PSIsContainer) {
-			[Console]::Out.WriteLine("$($_.Name)/")
-		} else {
-			[Console]::Out.WriteLine($_.Name)
-		}
+Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | ForEach-Object {
+	$t = if (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { 'symlink' }
+		elseif ($_.PSIsContainer) { 'dir' } elseif ($_ -is [System.IO.FileInfo]) { 'file' } else { $null }
+	if ($null -ne $t) { [Console]::Out.Write($t + [char]0 + $_.Name + [char]0) }
+}
+`),
+		);
 	}
-`);
-		text = await runRemotePowerShellText(target, mode.executable, script, opts);
+	await using child = await spawnSshCommand(target, command, opts, stdin);
+	const buffer = new ConcatSink();
+	let size = 0;
+	for await (const chunk of child.stdout) {
+		size += chunk.length;
+		if (size > DIRECTORY_MAX_BYTES)
+			throw new Error("ssh://: directory listing exceeds the 1 MiB limit; use a narrower directory scope");
+		buffer.append(chunk);
 	}
-	const entries = text
-		.split(/\r?\n/)
-		.filter(line => line.length > 0)
-		.map(line => {
-			const isDirectory = line.endsWith("/");
-			return { name: isDirectory ? line.slice(0, -1) : line, isDirectory };
-		});
-	// JS sort is the order contract (mirrors buildDirectoryResource): dirs first, then by name.
-	entries.sort((a, b) => Number(b.isDirectory) - Number(a.isDirectory) || a.name.localeCompare(b.name));
+	await child.exitedCleanly;
+	const fields = new TextDecoder("utf-8", { fatal: true }).decode(buffer.flush()).split("\0");
+	if (fields.pop() !== "" || fields.length % 2 !== 0)
+		throw new Error("ssh://: malformed directory listing (expected NUL-delimited type/name pairs)");
+	const entries: ShellFsDirEntry[] = [];
+	for (let index = 0; index < fields.length; index += 2) {
+		const fileType = fields[index];
+		const name = fields[index + 1];
+		if (!REMOTE_FILE_TYPES.has(fileType) || !name || name.includes("/") || name === "." || name === "..")
+			throw new Error("ssh://: invalid directory entry");
+		entries.push({ name, fileType: fileType as ShellFsFileType });
+	}
+	entries.sort(
+		(a, b) =>
+			Number(b.fileType === ShellFsFileType.Dir) - Number(a.fileType === ShellFsFileType.Dir) ||
+			a.name.localeCompare(b.name),
+	);
 	return entries;
 }
 

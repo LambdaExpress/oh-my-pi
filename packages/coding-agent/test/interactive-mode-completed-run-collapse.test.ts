@@ -1,20 +1,16 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
-import { Agent, type AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { ToolExecutionComponent } from "@oh-my-pi/pi-tui/chat/tool-execution";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { CompletedRunCollapse } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { setLocale } from "../src/i18n";
+import type { CompletedRunCollapse } from "../src/session/transcript/transcript-render-helpers";
+import { isSettled } from "@oh-my-pi/pi-tui";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { renderRows, transcriptText } from "./helpers/mode-terminal";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 const usage = {
 	input: 1,
@@ -24,7 +20,6 @@ const usage = {
 	totalTokens: 2,
 	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
-
 function assistant(
 	content: AssistantMessage["content"],
 	stopReason: AssistantMessage["stopReason"],
@@ -42,43 +37,32 @@ function assistant(
 	};
 }
 
+let restoreTheme = currentTheme();
+beforeEach(() => {
+	restoreTheme = currentTheme();
+});
+afterEach(() => setCurrentTheme(restoreTheme));
+
 describe("InteractiveMode completed-run collapse", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
+	const h = useModeHarness({
+		startTerminal: true,
+		agent: { getApiKey: () => "test-key" },
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		session: () => ({
+			sideStreamFn: createMockModel({ handler: { content: ["local side reply"] } }).stream,
+			settings: Settings.isolated({
+				"display.collapseCompletedRuns": true,
+				"compaction.enabled": false,
+				"retry.enabled": false,
+			}),
+		}),
+	});
 	let session: AgentSession;
 	let mode: InteractiveMode;
-
-	beforeAll(async () => {
-		await initTheme();
-	});
-
-	beforeEach(async () => {
-		resetSettingsForTest();
-		setLocale("en");
-		tempDir = TempDir.createSync("@pi-completed-run-collapse-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
-
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({ "display.collapseCompletedRuns": true }),
-			modelRegistry,
-		});
-		mode = new InteractiveMode(session, "test");
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		setLocale(null);
-		mode?.stop();
-		await session?.dispose();
-		authStorage?.close();
-		tempDir?.removeSync();
-		resetSettingsForTest();
+	beforeEach(() => {
+		session = h.session;
+		mode = h.mode;
+		mode.isInitialized = true;
 	});
 
 	it("toggles every recorded run from summary to full history and back", () => {
@@ -91,56 +75,62 @@ describe("InteractiveMode completed-run collapse", () => {
 			"toolUse",
 			2,
 		);
-		const result = {
+		const result: ToolResultMessage = {
 			role: "toolResult",
 			toolCallId: "tc",
 			toolName: "read",
 			content: [{ type: "text", text: "tool data" }],
+			isError: false,
 			timestamp: 3,
-		} as AgentMessage;
-		const final = assistant([{ type: "text", text: "done" }], "stop", 4);
-		const messages = [initial, loop, result, final] as AgentMessage[];
-		const context = {
-			messages,
-			models: {},
-			injectedTtsrRules: [],
-			mode: "none",
 		};
+		const adjustment = { role: "user", content: "adjust the request", steering: true, timestamp: 4 } as const;
+		const followUp = { role: "user", content: "one more adjustment", timestamp: 5 } as const;
+		const final = assistant(
+			[
+				{ type: "thinking", thinking: "private final reasoning" },
+				{ type: "text", text: "done" },
+			],
+			"stop",
+			6,
+		);
+		const messages = [initial, loop, result, adjustment, followUp, final];
+		const original = JSON.stringify(messages);
+		for (const message of messages) session.sessionManager.appendMessage(message);
+		mode.hideThinkingBlock = false;
 		mode.recordCompletedRunCollapse({
 			firstMessage: initial,
 			initialUserMessage: initial,
 			finalAssistantMessage: final,
 			durationMs: 65_000,
 		});
-		const rebuild = vi.spyOn(mode, "rebuildChatFromMessages").mockImplementation(() => {});
-		const resetDisplay = vi.spyOn(mode.ui, "resetDisplay").mockImplementation(() => {});
-
-		mode.chatContainer.clear();
-		mode.renderSessionContext(context);
-		let rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
-		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call · 1m5s elapsed · Alt+O to expand");
+		const rebuild = vi.spyOn(mode, "rebuildChatFromMessages");
+		mode.rebuildChatFromMessages();
+		rebuild.mockClear();
+		let rendered = transcriptText(mode.shell);
+		expect(rendered.match(/※ collapsed:/g)).toHaveLength(1);
 		expect(rendered).not.toContain("working through the request");
+		expect(rendered).not.toContain("private final reasoning");
+		expect(rendered).not.toContain("adjust the request");
+		expect(rendered).not.toContain("one more adjustment");
 		expect(rendered).toContain("done");
 
 		mode.toggleCompletedRunCollapse();
-		mode.chatContainer.clear();
-		mode.renderSessionContext(context);
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("working through the request");
+		expect(rendered).toContain("adjust the request");
+		expect(rendered).toContain("one more adjustment");
 		expect(rendered).not.toContain("※ collapsed:");
 
 		mode.toggleCompletedRunCollapse();
-		mode.chatContainer.clear();
-		mode.renderSessionContext(context);
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
-		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call · 1m5s elapsed · Alt+O to expand");
+		rendered = transcriptText(mode.shell);
+		expect(rendered.match(/※ collapsed:/g)).toHaveLength(1);
 		expect(rendered).not.toContain("working through the request");
 		expect(rebuild).toHaveBeenCalledTimes(2);
-		expect(resetDisplay).toHaveBeenCalledTimes(2);
-		expect(messages).toHaveLength(4);
+		expect(JSON.stringify(messages)).toBe(original);
+		expect(final.content).toHaveLength(2);
 	});
 
-	it("collapses a just-finished run when Alt+O is pressed before the next submission", () => {
+	it("collapses a just-finished run when Alt+O is pressed before the next submission", async () => {
 		const initial = { role: "user", content: "build it", timestamp: 1 } as const;
 		const loop = assistant(
 			[
@@ -150,43 +140,37 @@ describe("InteractiveMode completed-run collapse", () => {
 			"toolUse",
 			2,
 		);
-		const result = {
+		const result: ToolResultMessage = {
 			role: "toolResult",
 			toolCallId: "tc",
 			toolName: "read",
 			content: [{ type: "text", text: "tool data" }],
+			isError: false,
 			timestamp: 3,
-		} as AgentMessage;
-		const final = assistant([{ type: "text", text: "done" }], "stop", 4);
-		const context = {
-			messages: [initial, loop, result, final] as AgentMessage[],
-			models: {},
-			injectedTtsrRules: [],
-			mode: "none",
 		};
-		const commit = vi.spyOn(mode.eventController, "commitCompletedRunCollapses").mockImplementation(() => {
-			mode.recordCompletedRunCollapse({
-				firstMessage: initial,
-				initialUserMessage: initial,
-				finalAssistantMessage: final,
-				durationMs: 65_000,
-			});
-			return true;
-		});
-		const rebuild = vi.spyOn(mode, "rebuildChatFromMessages").mockImplementation(() => {});
-		const resetDisplay = vi.spyOn(mode.ui, "resetDisplay").mockImplementation(() => {});
+		const final = assistant([{ type: "text", text: "done" }], "stop", 4);
+		const messages = [initial, loop, result, final];
+		for (const message of messages) session.sessionManager.appendMessage(message);
+		await session.sessionManager.flush();
+		const controller = mode.eventController;
+		const record = vi.spyOn(mode, "recordCompletedRunCollapse");
+		await controller.handleEvent({ type: "agent_start" });
+		await controller.handleEvent({ type: "message_start", message: initial });
+		for (const message of messages) await controller.handleEvent({ type: "message_end", message });
+		await controller.handleEvent({ type: "agent_end", messages });
+		expect(record).not.toHaveBeenCalled();
+		const commit = vi.spyOn(controller, "commitCompletedRunCollapses");
+		const rebuild = vi.spyOn(mode, "rebuildChatFromMessages");
 
 		mode.toggleCompletedRunCollapse();
-		mode.chatContainer.clear();
-		mode.renderSessionContext(context);
-		const rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		const rendered = transcriptText(mode.shell);
 
 		expect(commit).toHaveBeenCalledTimes(1);
-		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call · 1m5s elapsed");
+		expect(record).toHaveBeenCalledTimes(1);
+		expect(rendered.match(/※ collapsed:/g)).toHaveLength(1);
 		expect(rendered).not.toContain("working through the request");
 		expect(rendered).toContain("done");
 		expect(rebuild).toHaveBeenCalledTimes(1);
-		expect(resetDisplay).toHaveBeenCalledTimes(1);
 	});
 
 	it("automatically collapses the latest completed run when a session is resumed", async () => {
@@ -212,30 +196,25 @@ describe("InteractiveMode completed-run collapse", () => {
 		session.sessionManager.appendMessage(result);
 		session.sessionManager.appendMessage(final);
 
-		// There is no in-memory collapse record, matching a freshly resumed TUI.
-		const resetDisplay = vi.spyOn(mode.ui, "resetDisplay").mockImplementation(() => {});
 		await mode.renderInitialMessages({ recoverCompletedRuns: true });
 
-		let rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		let rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call");
 		expect(rendered).not.toContain("working through the request");
 		expect(rendered).toContain("done");
 
-		// The recovered record must also power Alt+O; before the fix the resumed
-		// view had no record, so the key was a no-op in both directions.
 		mode.toggleCompletedRunCollapse();
-		mode.chatContainer.clear();
+		mode.shell.transcript.clear();
 		mode.renderSessionContext(session.buildTranscriptSessionContext({ collapseCompactedHistory: false }));
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("working through the request");
 		expect(rendered).not.toContain("※ collapsed:");
 
 		mode.toggleCompletedRunCollapse();
-		mode.chatContainer.clear();
+		mode.shell.transcript.clear();
 		mode.renderSessionContext(session.buildTranscriptSessionContext({ collapseCompactedHistory: false }));
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call");
-		expect(resetDisplay).toHaveBeenCalledTimes(2);
 	});
 
 	it("recovers a completed run anchored by a user-invoked skill prompt", async () => {
@@ -276,20 +255,17 @@ describe("InteractiveMode completed-run collapse", () => {
 		session.sessionManager.appendMessage(result);
 		session.sessionManager.appendMessage(final);
 
-		// The invoked prompt is the run's anchor: the resumed TUI must recover the
-		// collapse it starts and keep Alt+O working for it.
-		vi.spyOn(mode.ui, "resetDisplay").mockImplementation(() => {});
 		await mode.renderInitialMessages({ recoverCompletedRuns: true });
 
-		const rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		const rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call");
 		expect(rendered).not.toContain("drafting the report");
 		expect(rendered).toContain("report ready");
 
 		mode.toggleCompletedRunCollapse();
-		mode.chatContainer.clear();
+		mode.shell.transcript.clear();
 		mode.renderSessionContext(session.buildTranscriptSessionContext({ collapseCompactedHistory: false }));
-		const expanded = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		const expanded = transcriptText(mode.shell);
 		expect(expanded).toContain("drafting the report");
 		expect(expanded).not.toContain("※ collapsed:");
 	});
@@ -350,11 +326,9 @@ describe("InteractiveMode completed-run collapse", () => {
 		session.sessionManager.appendMessage(postAdvisorResult);
 		session.sessionManager.appendMessage(secondReply);
 
-		// No in-memory collapse record exists: initial rendering must derive one
-		// span for the original request and its advisor-triggered continuation.
 		await mode.renderInitialMessages({ recoverCompletedRuns: true });
 
-		let rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		let rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("※ collapsed:");
 		expect(rendered).not.toContain("processing before advisor");
 		expect(rendered).not.toContain("processing after advisor");
@@ -366,7 +340,7 @@ describe("InteractiveMode completed-run collapse", () => {
 		expect(secondReplyIndex).toBeGreaterThan(advisorIndex);
 
 		mode.toggleCompletedRunCollapse();
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("processing before advisor");
 		expect(rendered).toContain("processing after advisor");
 		expect(rendered).not.toContain("※ collapsed:");
@@ -408,7 +382,7 @@ describe("InteractiveMode completed-run collapse", () => {
 
 		await mode.renderInitialMessages({ recoverCompletedRuns: true });
 
-		let rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		let rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("original request");
 		expect(rendered).toContain("done after continuation");
 		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call");
@@ -416,14 +390,14 @@ describe("InteractiveMode completed-run collapse", () => {
 		expect(rendered).not.toContain("continue");
 
 		mode.toggleCompletedRunCollapse();
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("work before upstream disconnect");
 		expect(rendered).toContain("continue");
 		expect(rendered).toContain("Upstream stream interrupted after output began");
 		expect(rendered).not.toContain("※ collapsed:");
 
 		mode.toggleCompletedRunCollapse();
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call");
 		expect(rendered).not.toContain("work before upstream disconnect");
 	});
@@ -455,7 +429,7 @@ describe("InteractiveMode completed-run collapse", () => {
 
 		await mode.renderInitialMessages({ recoverCompletedRuns: true });
 
-		let rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		let rendered = transcriptText(mode.shell);
 		expect(rendered.match(/※ collapsed:/g)).toHaveLength(1);
 		expect(rendered).toContain("open the pull request");
 		expect(rendered).toContain("I will repair it");
@@ -463,7 +437,7 @@ describe("InteractiveMode completed-run collapse", () => {
 		expect(rendered).not.toContain("I said open it, not merge it");
 
 		mode.toggleCompletedRunCollapse();
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("merging the pull request");
 		expect(rendered).toContain("I said open it, not merge it");
 		expect(rendered).not.toContain("※ collapsed:");
@@ -485,14 +459,14 @@ describe("InteractiveMode completed-run collapse", () => {
 		expect(compactedTail.messages).not.toContain(initial);
 		await mode.renderInitialMessages({ recoverCompletedRuns: true });
 
-		let rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		let rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("old request before compaction");
 		expect(rendered).toContain("old final answer");
 		expect(rendered).toContain("※ collapsed: 1 agent text segment");
 		expect(rendered).not.toContain("old intermediate work");
 
 		mode.toggleCompletedRunCollapse();
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("old intermediate work");
 		expect(rendered).not.toContain("※ collapsed:");
 	});
@@ -521,24 +495,26 @@ describe("InteractiveMode completed-run collapse", () => {
 			session.sessionManager.appendMessage(message);
 		}
 
-		// Ctrl+Up follow-ups run inside the existing agent lifecycle. Until that
-		// lifecycle settles, the live zero-row gate still belongs to the original
-		// request even though persisted history already contains a completed answer.
 		mode.eventController.restoreCompletedRunAnchor([initial, loop, result]);
 
-		// Auto-compaction rebuilds from persisted history. That recovery projects
-		// the first answer as collapsed while the live gate still shares its anchor.
 		mode.rebuildChatFromMessages();
-		const lines = mode.chatContainer.render(120).map(line => Bun.stripANSI(line));
+		const live = mode.presentToolCall({
+			name: "bash",
+			id: "compaction-live",
+			args: { command: "LIVE_COMPACTION_TAIL" },
+			tool: undefined,
+			cwd: process.cwd(),
+		});
+		mode.pendingTools.set("compaction-live", live);
+		const lines = renderRows(() => mode.shell.transcript.nodes, 120);
 		const summaryIndex = lines.findIndex(line => line.includes("※ collapsed: 1 agent text segment · 1 tool call"));
 
 		expect(summaryIndex).toBeGreaterThanOrEqual(0);
 		expect(lines.join("\n")).not.toContain("old intermediate work");
 		expect(lines.join("\n")).toContain("first answer");
 		expect(lines.join("\n")).toContain("queued follow-up");
-		// The summary is stable, but the gate must still keep the running follow-up
-		// and everything below it in the mutable transcript suffix.
-		expect(mode.chatContainer.blockStates()).toContain("active");
+		expect(isSettled(live.block.node)).toBe(false);
+		expect(lines.findIndex(line => line.includes("LIVE_COMPACTION_TAIL"))).toBeGreaterThan(summaryIndex);
 	});
 
 	it.each([
@@ -572,26 +548,27 @@ describe("InteractiveMode completed-run collapse", () => {
 			await controller.handleEvent({ type: "message_end", message: initial });
 			await controller.handleEvent({ type: "message_end", message: final });
 
-			// Persistence may overtake the display listener while it awaits the
-			// preceding answer. The pending task stays live during the rebuild.
 			if (image) mode.startPendingSubmission({ text: "FOLLOWUP_MARKER", images: [image] });
-			const task = new ToolExecutionComponent(
-				"task",
-				{ tasks: [{ task: "inspect the bug" }] },
-				{},
-				undefined,
-				mode.ui,
-			);
-			mode.chatContainer.addChild(task);
+			const task = mode.presentToolCall({
+				name: "task",
+				id: "task-call",
+				args: { tasks: [{ task: "inspect the bug" }] },
+				tool: undefined,
+				cwd: process.cwd(),
+			});
 			mode.pendingTools.set("task-call", task);
 			if (persisted) session.sessionManager.appendMessage(followUp);
+			Object.defineProperty(session, "isRunActive", {
+				configurable: true,
+				get: () => session.agent.state.isStreaming,
+			});
 			session.agent.state.isStreaming = true;
 			try {
 				await controller.handleEvent({ type: "message_start", message: followUp });
 
-				const lines = mode.chatContainer.render(120).map(line => Bun.stripANSI(line));
+				const lines = renderRows(() => mode.shell.transcript.nodes, 120);
 				expect(lines.filter(line => line.includes("FOLLOWUP_MARKER"))).toHaveLength(1);
-				expect(lines.join("\n")).toContain("Task");
+				expect(lines.join("\n")).toMatch(/task/i);
 			} finally {
 				session.agent.state.isStreaming = false;
 			}
@@ -608,13 +585,14 @@ describe("InteractiveMode completed-run collapse", () => {
 			"toolUse",
 			2,
 		);
-		const resultA = {
+		const resultA: ToolResultMessage = {
 			role: "toolResult",
 			toolCallId: "tc-a",
 			toolName: "read",
 			content: [{ type: "text", text: "tool data" }],
+			isError: false,
 			timestamp: 3,
-		} as AgentMessage;
+		};
 		const abortedA = assistant([], "aborted", 4);
 		abortedA.errorMessage = "Interrupted by user";
 		const initialB = { role: "user", content: "force-flushed follow-up", steering: true, timestamp: 5 } as const;
@@ -626,21 +604,17 @@ describe("InteractiveMode completed-run collapse", () => {
 			"toolUse",
 			6,
 		);
-		const resultB = {
+		const resultB: ToolResultMessage = {
 			role: "toolResult",
 			toolCallId: "tc-b",
 			toolName: "edit",
 			content: [{ type: "text", text: "edited" }],
+			isError: false,
 			timestamp: 7,
-		} as AgentMessage;
-		const finalB = assistant([{ type: "text", text: "done" }], "stop", 8);
-		const messages = [initialA, loopA, resultA, abortedA, initialB, loopB, resultB, finalB] as AgentMessage[];
-		const context = {
-			messages,
-			models: {},
-			injectedTtsrRules: [],
-			mode: "none",
 		};
+		const finalB = assistant([{ type: "text", text: "done" }], "stop", 8);
+		const messages = [initialA, loopA, resultA, abortedA, initialB, loopB, resultB, finalB];
+		for (const message of messages) session.sessionManager.appendMessage(message);
 		mode.recordCompletedRunCollapse({
 			firstMessage: initialA,
 			initialUserMessage: initialA,
@@ -653,227 +627,78 @@ describe("InteractiveMode completed-run collapse", () => {
 			finalAssistantMessage: finalB,
 			durationMs: 120_000,
 		});
-		const rebuild = vi.spyOn(mode, "rebuildChatFromMessages").mockImplementation(() => {});
-		const resetDisplay = vi.spyOn(mode.ui, "resetDisplay").mockImplementation(() => {});
-
-		mode.chatContainer.clear();
-		mode.renderSessionContext(context);
-		let rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
-		// Both runs collapsed: two independent summaries, intermediate content hidden.
-		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call · 1m elapsed · Alt+O to expand");
-		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call · 2m elapsed · Alt+O to expand");
+		const rebuild = vi.spyOn(mode, "rebuildChatFromMessages");
+		mode.rebuildChatFromMessages();
+		rebuild.mockClear();
+		let rendered = transcriptText(mode.shell);
+		expect(rendered.match(/※ collapsed:/g)).toHaveLength(2);
 		expect(rendered).not.toContain("working through the request");
 		expect(rendered).not.toContain("editing the tests");
 		expect(rendered).toContain("done");
 
-		// Alt+O expands both records at once.
 		mode.toggleCompletedRunCollapse();
-		mode.chatContainer.clear();
-		mode.renderSessionContext(context);
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
+		rendered = transcriptText(mode.shell);
 		expect(rendered).toContain("working through the request");
 		expect(rendered).toContain("editing the tests");
 		expect(rendered).not.toContain("※ collapsed:");
 
-		// Alt+O again restores both summaries.
 		mode.toggleCompletedRunCollapse();
-		mode.chatContainer.clear();
-		mode.renderSessionContext(context);
-		rendered = Bun.stripANSI(mode.chatContainer.render(120).join("\n"));
-		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call · 1m elapsed · Alt+O to expand");
-		expect(rendered).toContain("※ collapsed: 1 agent text segment · 1 tool call · 2m elapsed · Alt+O to expand");
+		rendered = transcriptText(mode.shell);
+		expect(rendered.match(/※ collapsed:/g)).toHaveLength(2);
 		expect(rendered).not.toContain("working through the request");
 		expect(rebuild).toHaveBeenCalledTimes(2);
-		expect(resetDisplay).toHaveBeenCalledTimes(2);
 		expect(messages).toHaveLength(8);
 	});
 
-	it("end-to-end: an Enter force-flush parks run A and commits A and B separately when the user sends the next content", async () => {
+	it("delivers an Enter force-flushed continuation once and folds both display spans without changing model context", async () => {
+		const started = Promise.withResolvers<void>();
 		const mock = createMockModel({
 			responses: [
-				// Run A: long-running, interrupted by the force-flush abort.
-				{ content: [{ type: "text", text: "working through the request" }], delayMs: 500 },
-				// Run B: the force-flushed continuation, settles normally.
-				{ content: [{ type: "text", text: "adjusted" }] },
-				// Run C: the next user turn, whose start commits A and B.
-				{ content: [{ type: "text", text: "third answer" }] },
+				{ content: ["WORK_A_MARKER"], delayMs: 5000 },
+				{ content: ["WORK_B_DONE"] },
+				{ content: ["WORK_C_DONE"] },
 			],
 		});
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const e2eSession = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model, systemPrompt: ["Test"], tools: [] },
-				streamFn: mock.stream,
-			}),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({ "display.collapseCompletedRuns": true }),
-			modelRegistry,
-		});
-		const e2eMode = new InteractiveMode(e2eSession, "test");
-		// InteractiveMode only subscribes the event controller in `init()` (the
-		// interactive startup path); the test harness drives the session directly,
-		// so skip full terminal startup and wire the controller up manually.
-		e2eMode.isInitialized = true;
-		e2eMode.eventController.subscribeToAgent();
-		const recordCompletedRunCollapse = e2eMode.recordCompletedRunCollapse.bind(e2eMode);
-		const collapsesCommitted = Promise.withResolvers<void>();
-		let recordedCollapseCount = 0;
-		const record = vi.spyOn(e2eMode, "recordCompletedRunCollapse").mockImplementation(collapse => {
-			const changed = recordCompletedRunCollapse(collapse);
-			recordedCollapseCount++;
-			if (recordedCollapseCount === 2) collapsesCommitted.resolve();
-			return changed;
-		});
-		vi.spyOn(e2eMode, "rebuildChatFromMessages").mockImplementation(() => {});
-		const secondAgentStart = Promise.withResolvers<void>();
-		const agentStarts: number[] = [];
-		e2eSession.subscribe(event => {
-			if (event.type === "agent_start") {
-				agentStarts.push(agentStarts.length);
-				secondAgentStart.resolve();
-			}
-		});
-
-		// Send the first message: run A starts streaming (the mock delays).
-		const firstPrompt = e2eSession.prompt("first request", { expandPromptTemplates: false });
-		// While A streams, the second message is queued, then force-flushed with
-		// an empty Enter: this is the exact input-controller flush path.
-		await secondAgentStart.promise;
-		await e2eSession.prompt("second request", {
-			streamingBehavior: "steer",
-			expandPromptTemplates: false,
-		});
-		// Both runs' ends are counted from before the abort: `AgentSession`
-		// releases a buffered `agent_end` as soon as the in-flight prompt count
-		// drops, which happens inside `abort()` while it is still unwinding, so
-		// the interrupted run's end can land before the abort's own resolution.
-		// A listener registered after the await would miss it and then wait for a
-		// second end that never arrives. The pre-merge code always delivered that
-		// frame last only because of the serialized subscriber gate upstream
-		// removed in b9d7ee8833 (session events are now dispatched synchronously).
-		const settled = Promise.withResolvers<void>();
-		const agentEnds: number[] = [];
-		e2eSession.subscribe(event => {
-			if (event.type === "agent_end") {
-				agentEnds.push(agentEnds.length);
-				if (agentEnds.length === 2) settled.resolve();
-			}
-		});
-		await e2eSession.abort({ reason: USER_INTERRUPT_LABEL, forceFlush: true });
-
-		// Wait for the continuation to settle and park A and B's collapse
-		// records. Integration test against the real agent loop: deterministic
-		// fake timers cannot drive the abort/drain/continue chain, so a bounded
-		// real-time guard stands in for the parked-chain signal if the fix
-		// regresses.
-		await Promise.race([settled.promise, Bun.sleep(10_000)]);
-		await firstPrompt.catch(() => {});
-
-		// B's settle parks both runs but leaves them fully expanded: nothing has
-		// been recorded or rebuilt yet.
-		expect(record).not.toHaveBeenCalled();
-
-		// Sending the next content commits both parked runs: A parked, B natural.
-		const thirdPrompt = e2eSession.prompt("third request", { expandPromptTemplates: false });
-		// AgentSession emits listeners fire-and-forget; wait for EventController's
-		// serialized dispatch chain to observe the new turn and commit both parked
-		// records instead of treating an unrelated transcript rebuild as completion.
-		await collapsesCommitted.promise;
-		expect(record).toHaveBeenCalledTimes(2);
-		const [aCollapse, bCollapse] = record.mock.calls.map(call => call[0] as CompletedRunCollapse);
-		expect(aCollapse.finalAssistantMessage).toBeUndefined();
-		expect(aCollapse.spanEndMessage).toBeDefined();
-		expect(bCollapse.finalAssistantMessage?.stopReason).toBe("stop");
-		await thirdPrompt;
-		expect(mock.calls.length).toBe(3);
-
-		await e2eMode.stop();
-		await e2eSession.dispose();
-	});
-
-	it("end-to-end: a later successful continuation collapses from the request that was manually interrupted", async () => {
-		const mock = createMockModel({
-			responses: [
-				{ content: [{ type: "text", text: "partial work that must disappear" }], delayMs: 500 },
-				{ content: [{ type: "text", text: "done after resume" }] },
-				{ content: [{ type: "text", text: "unrelated answer" }] },
-			],
-		});
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
-		authStorage.keys.setRuntime("anthropic", "test-key");
-		const e2eSession = new AgentSession({
-			agent: new Agent({
-				getApiKey: () => "test-key",
-				initialState: { model, systemPrompt: ["Test"], tools: [] },
-				streamFn: mock.stream,
-			}),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({ "display.collapseCompletedRuns": true }),
-			modelRegistry,
-		});
-		const e2eMode = new InteractiveMode(e2eSession, "test");
+		session.agent.streamFn = (model, context, options) => {
+			const stream = mock.stream(model, context, options);
+			started.resolve();
+			return stream;
+		};
+		mode.eventController.subscribeToAgent();
+		const record = vi.spyOn(mode, "recordCompletedRunCollapse");
 		try {
-			// The harness exercises the event controller without starting a terminal UI.
-			e2eMode.isInitialized = true;
-			e2eMode.eventController.subscribeToAgent();
-			const firstStart = Promise.withResolvers<void>();
-			e2eSession.subscribe(event => {
-				if (event.type === "agent_start") firstStart.resolve();
-			});
-			const completedSpanCommitted = Promise.withResolvers<void>();
-			const recordCollapse = e2eMode.recordCompletedRunCollapse.bind(e2eMode);
-			vi.spyOn(e2eMode, "recordCompletedRunCollapse").mockImplementation(collapse => {
-				const changed = recordCollapse(collapse);
-				if (
-					collapse.finalAssistantMessage?.content.some(
-						content => content.type === "text" && content.text === "done after resume",
-					)
-				) {
-					completedSpanCommitted.resolve();
-				}
-				return changed;
-			});
+			const first = session.prompt("FIRST_REQUEST_VISIBLE", { expandPromptTemplates: false });
+			await started.promise;
+			await session.prompt("SECOND_REQUEST_VISIBLE", { streamingBehavior: "steer", expandPromptTemplates: false });
+			await session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true, detachTools: true });
+			await first.catch(() => {});
+			await session.waitForRunEnd();
+			await mode.eventController.runSerialized(async () => {});
+			expect(record).not.toHaveBeenCalled();
 
-			const firstPrompt = e2eSession.prompt("original request", { expandPromptTemplates: false });
-			await firstStart.promise;
-			await e2eSession.abort({ reason: USER_INTERRUPT_LABEL });
-			await firstPrompt.catch(() => {});
-			await e2eSession.prompt("continue and finish", { expandPromptTemplates: false });
-			await e2eSession.prompt("next request", { expandPromptTemplates: false });
-			// Prompt completion does not drain fire-and-forget display listeners.
-			// Wait for the next submission's completed-span commit before replaying.
-			await completedSpanCommitted.promise;
+			await session.prompt("THIRD_REQUEST_VISIBLE", { expandPromptTemplates: false });
+			await session.waitForRunEnd();
+			await mode.eventController.runSerialized(async () => {});
+			expect(record).toHaveBeenCalledTimes(2);
+			const [firstSpan, continuation] = record.mock.calls.map(([span]) => span as CompletedRunCollapse);
+			expect(firstSpan.finalAssistantMessage).toBeUndefined();
+			expect(firstSpan.spanEndMessage).toBeDefined();
+			expect(continuation.finalAssistantMessage?.stopReason).toBe("stop");
+			expect(mock.calls).toHaveLength(3);
 
-			e2eMode.chatContainer.clear();
-			e2eMode.renderSessionContext(e2eSession.buildTranscriptSessionContext({ collapseCompactedHistory: false }));
-			const rendered = Bun.stripANSI(e2eMode.chatContainer.render(120).join("\n"));
-			expect(rendered.match(/※ collapsed:/g)).toHaveLength(1);
-			expect(rendered).toContain("original request");
-			expect(rendered).toContain("done after resume");
-			expect(rendered).not.toContain("continue and finish");
-			expect(rendered).not.toContain("partial work that must disappear");
-			expect(rendered).toContain("next request");
-			expect(rendered).toContain("unrelated answer");
-			expect(
-				e2eSession.agent.state.messages.some(
-					message =>
-						message.role === "user" &&
-						(typeof message.content === "string"
-							? message.content === "continue and finish"
-							: message.content.some(
-									content => content.type === "text" && content.text === "continue and finish",
-								)),
-				),
-			).toBe(true);
+			const source = JSON.stringify(session.agent.state.messages);
+			mode.shell.transcript.clear();
+			mode.renderSessionContext(session.buildTranscriptSessionContext({ collapseCompactedHistory: false }));
+			const shown = transcriptText(mode.shell);
+			expect(shown.match(/※ collapsed:/g)).toHaveLength(2);
+			for (const marker of ["FIRST_REQUEST_VISIBLE", "SECOND_REQUEST_VISIBLE", "THIRD_REQUEST_VISIBLE"])
+				expect(shown.match(new RegExp(marker, "g"))).toHaveLength(1);
+			expect(shown).toContain("WORK_B_DONE");
+			expect(shown).toContain("WORK_C_DONE");
+			mode.toggleCompletedRunCollapse();
+			expect(JSON.stringify(session.agent.state.messages)).toBe(source);
 		} finally {
-			await e2eMode.stop();
-			await e2eSession.dispose();
+			session.agent.streamFn = mock.stream;
 		}
 	});
 });

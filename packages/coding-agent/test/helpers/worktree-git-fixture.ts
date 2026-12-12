@@ -24,29 +24,27 @@ export function createWorktreeGitFixture(
 	let closing: Promise<void> | undefined;
 	let closeReason: ptree.AbortError | undefined;
 
-	function it(name: string, body: TestBody, timeout?: number): void {
-		registerTest(
-			name,
+	function run(body: TestBody): Promise<void> {
+		const state = { promise: Promise.resolve().then(body), settled: false };
+		activeBody = state;
+		void state.promise.then(
 			() => {
-				const state = { promise: Promise.resolve().then(body), settled: false };
-				activeBody = state;
-				void state.promise.then(
-					() => {
-						state.settled = true;
-					},
-					() => {
-						state.settled = true;
-					},
-				);
-				return state.promise.catch(error => {
-					// Bun already reported a timed-out test before teardown aborts
-					// its remaining Git work. Preserve every other body failure.
-					if (closeReason !== undefined && error === closeReason) return;
-					throw error;
-				});
+				state.settled = true;
 			},
-			timeout,
+			() => {
+				state.settled = true;
+			},
 		);
+		return state.promise.catch(error => {
+			// Bun already reported a timed-out test before teardown aborts
+			// its remaining Git work. Preserve every other body failure.
+			if (closeReason !== undefined && error === closeReason) return;
+			throw error;
+		});
+	}
+
+	function it(name: string, body: TestBody, timeout?: number): void {
+		registerTest(name, () => run(body), timeout);
 	}
 
 	async function runGit(cwd: string, args: readonly string[]): Promise<string> {
@@ -128,5 +126,5 @@ export function createWorktreeGitFixture(
 		}
 	}
 
-	return { it, runGit, initRepo, close };
+	return { it, run, runGit, initRepo, close };
 }

@@ -2,7 +2,7 @@
 
 ## 1. 文档目的
 
-本计划以 2026-08-12 的当前源码和实际运行界面为基线，继续收敛 Oh My Pi 桌面客户端与 Codex 桌面端之间的界面差距，并优先修复两个已经影响使用的基础问题：
+本计划保留 2026-08-12 第二轮 UI 改造的调查与设计记录。运行链路和开发命令已更新到官方 19.4.11 的接口；以下两个问题是当时的调查基线，不是当前版本的运行结果：
 
 1. 会话中的图片只能查看，无法复制到系统剪贴板。
 2. Windows 项目路径在 `//?/D:/...`、`D:/...` 和反斜杠形式之间混用，导致左侧项目重复、路径暴露和视觉噪声。
@@ -48,7 +48,7 @@
 ```mermaid
 flowchart LR
     A[Tauri 桌面壳] -->|选择项目| B[CoreEngine]
-    B -->|omp --mode core --cwd| C[ControlHost]
+    B -->|OMP_DESKTOP_HOST=1 + rpc-ui + --cwd| C[AgentSession + desktop collab host]
     C -->|控制房间| D[ControlClient]
     C -->|会话房间| E[GuestClient]
     D --> F[SessionsLayout]
@@ -58,11 +58,12 @@ flowchart LR
     G --> J[AgentsPanel]
 ```
 
-- `packages/tauri-shell` 负责项目目录、最近项目、窗口生命周期和 core 子进程。
+- `packages/tauri-shell` 负责项目目录、最近项目、窗口生命周期和 RPC 子进程。它启动 `omp --mode rpc-ui --cwd <project>` 并设置 `OMP_DESKTOP_HOST=1`，使用同一个 `AgentSession`。
 - `packages/collab-web` 同时服务 Tauri WebView 和普通浏览器。
 - `SessionSummary.cwd` 与 `SessionState.cwd` 来自 coding-agent 会话。
 - 消息图片与工具结果图片已经通过 wire 传输为 Base64 数据和 MIME 类型。
-- Tauri 页面运行在 core 提供的随机 `http://127.0.0.1:<port>` 地址上，通过受限 remote capability 调用桌面命令。
+- 子进程的 ready JSON 在 `collab` 中返回 `controlLink` 与 `sessionLink`。Tauri 保持 stdout/stderr 消费，关闭 stdin 时给 RPC 会话正常退出的机会；项目切换不遗留旧宿主。
+- Tauri 页面使用 desktop host 提供的本地 Web 资源，通过受限 remote capability 调用桌面命令。资源来自 `OMP_COLLAB_WEB_DIST` 或真实 embedded/source `packages/collab-web/dist`；缺失构件不会变成空白成功页面。
 
 ### 3.2 本轮可直接复用的真实能力
 
@@ -469,7 +470,7 @@ export interface ToolRenderHost {
 - `Session` 创建的 `toolHost` 注入真实 image clipboard 与 preview 动作。
 - `ResultImages()` 在 host 提供能力时显示 Copy。
 - standalone HTML export 没有 host 时继续安全显示和打开图片，不假定 Tauri 存在。
-- 修改共享 `tool-render` 后重新运行 `gen:tool-views` 并验证 HTML 导出。
+- 修改共享导出视图后重新运行 `gen:export-viewer`；HTML 导出使用真实 streaming payload、storage 与 trace，并保留 SSH 配置省略/密码保护。
 
 ### 7.4 消息复制
 
@@ -747,7 +748,7 @@ bun --cwd=packages/utils run check
 共享工具渲染器有修改后运行：
 
 ```sh
-bun --cwd=packages/collab-web run gen:tool-views
+bun --cwd=packages/collab-web run gen:export-viewer
 bun --cwd=packages/coding-agent test test/export-html-template.test.ts
 bun --cwd=packages/coding-agent test test/export-html-markdown.test.ts
 ```
@@ -757,9 +758,11 @@ bun --cwd=packages/coding-agent test test/export-html-markdown.test.ts
 ### 10.1 Web UI
 
 ```sh
-bun --cwd=packages/collab-web run mock-host
+bun --cwd=packages/collab-web run mock-host --port 7466
 bun --cwd=packages/collab-web run dev
 ```
+
+`dev` 运行 Bun 的 `index.html` 开发服务器，不依赖 Vite。`mock-host` 启动独立本地 relay 并打印 join link；使用它打印的真实链接连接页面。
 
 验证：
 
@@ -771,6 +774,8 @@ bun --cwd=packages/collab-web run dev
 - 浏览器不支持 clipboard 时的错误反馈。
 
 ### 10.2 Tauri Windows
+
+`OMP_SHELL_DEV_REPO` 选择仓库源码启动器；未设置源码仓库时，`OMP_SHELL_OMP_BIN` 可选择真实 omp 可执行文件。两者都进入相同的 `rpc-ui` desktop host，不另建旧 core 引擎。
 
 ```powershell
 bun --cwd=packages/collab-web run build

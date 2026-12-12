@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import { getTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ManagedTabInfo } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
+import { browserInvoker, browserValue, managedChromiumSession } from "../helpers/ucodingagen7";
 import {
 	type BrowserIssueCdpProxy,
 	createBrowserIssueCdpProxy,
@@ -13,29 +12,17 @@ import {
 } from "./browser-issues-fixture";
 
 function host(maxTimeout = 0) {
-	const session: ToolSession = {
-		cwd: process.cwd(),
-		hasUI: false,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
+	const session = managedChromiumSession(process.cwd(), {
 		settings: Settings.isolated({
+			"browser.webkit": false,
 			"browser.enabled": true,
 			"browser.headless": true,
 			"browser.cmux": false,
 			"browser.tern": false,
 			"tools.maxTimeout": maxTimeout,
 		}),
-	};
-	const prelude = createBrowserPrelude(session);
-	return (parameters: unknown) =>
-		prelude.invoke(parameters, { session, toolCallId: `browser-issues-${crypto.randomUUID()}` });
-}
-
-function valueOf<T>(result: { details?: unknown }): T {
-	if (!result.details || typeof result.details !== "object" || !("value" in result.details)) {
-		throw new Error(`Browser helper did not return a value:\n${JSON.stringify(result, null, 2)}`);
-	}
-	return result.details.value as T;
+	});
+	return browserInvoker(session, "browser-issues");
 }
 
 async function failureOf(operation: Promise<unknown>): Promise<Error> {
@@ -64,13 +51,13 @@ export async function runBrowserIssueRegressions(options: { longWaits: boolean; 
 	const execute = (code: string, timeout = 15, tabName = name) =>
 		invoke({ action: "run", name: tabName, code, timeout });
 	const run = async <T>(code: string, timeout = 15, tabName = name): Promise<T> =>
-		valueOf<T>(await execute(code, timeout, tabName));
+		browserValue<T>(await execute(code, timeout, tabName));
 	try {
 		await invoke({
 			action: "open",
 			name,
 			url: startUrl,
-			app: { tern: false },
+			app: "chromium",
 			viewport: { width: 1000, height: 700, deviceScaleFactor: 1.5 },
 		});
 		const owned = getTab(name);
@@ -146,7 +133,7 @@ try {
 }`);
 		assert.deepEqual(race, { count: 1, value: "Activity selected" });
 		checks.push("34: zero-match watchdog cannot invalidate a resolved, already-dispatched target");
-		screenshotPath = valueOf<string>(
+		screenshotPath = browserValue<string>(
 			await invoke({
 				action: "call",
 				name,
@@ -182,8 +169,8 @@ return {failures,...await tab.evaluate(() => ({downs:globalThis.fixtureDowns,cli
 		assert.deepEqual(refused, { failures: 3, downs: 1, clicks: 0 });
 		checks.push("03/34: disabled, inert and genuinely dropped input remain failures, never replayed");
 
-		proxy = createBrowserIssueCdpProxy(owned.browser.browser.wsEndpoint());
-		await invoke({ action: "open", name: borrowedName, app: { cdp_url: proxy.url, target: startUrl }, timeout: 20 });
+		proxy = createBrowserIssueCdpProxy(owned.browser.wsEndpoint);
+		await invoke({ action: "open", name: borrowedName, app: proxy.url, target: startUrl, timeout: 20 });
 		const borrowed = getTab(borrowedName);
 		assert(borrowed?.backend === "worker");
 		const borrowedWorker = borrowed.worker;
@@ -199,7 +186,7 @@ return frame.detached;`,
 			borrowedName,
 		);
 		assert.equal(detached, true);
-		const listed = valueOf<ManagedTabInfo[]>(await invoke({ action: "tabs" }));
+		const listed = browserValue<ManagedTabInfo[]>(await invoke({ action: "tabs" }));
 		assert.equal(listed.find(tab => tab.name === borrowedName)?.mainFrameDetached, true);
 		const recovered = await run<{ title: string; body: unknown; scriptValue: number; detached: boolean }>(
 			`await tab.reload();
@@ -244,7 +231,7 @@ return {
 		);
 
 		await execute(`await tab.goto(${JSON.stringify(`${site.url}blank`)});`, 5, borrowedName);
-		const blankPath = valueOf<string>(
+		const blankPath = browserValue<string>(
 			await invoke({
 				action: "call",
 				name: borrowedName,
@@ -252,7 +239,7 @@ return {
 			}),
 		);
 		try {
-			const image = decodePng(await Bun.file(blankPath).bytes());
+			const image = await decodePng(await Bun.file(blankPath).bytes());
 			const pixel = (Math.floor(image.height / 2) * image.width + Math.floor(image.width / 2)) * 4;
 			assert.deepEqual([...image.pixels.subarray(pixel, pixel + 4)], [255, 255, 255, 255]);
 		} finally {
@@ -322,7 +309,7 @@ try {
 			10,
 		);
 		started = performance.now();
-		const found = valueOf<boolean>(
+		const found = browserValue<boolean>(
 			await invoke({
 				action: "call",
 				name,
@@ -340,7 +327,7 @@ try {
   }, 500), {once:true});
   document.body.append(frame);
 });`);
-		const foundInFrame = valueOf<boolean>(
+		const foundInFrame = browserValue<boolean>(
 			await invoke({
 				action: "call",
 				name,
@@ -373,7 +360,7 @@ try {
 			assert.equal(getTab(name), owned);
 		}
 		checks.push("44: explicit outer and tools.maxTimeout deadlines still cap long helper waits");
-		await invoke({ action: "open", name: lostName, url: "about:blank", app: { tern: false } });
+		await invoke({ action: "open", name: lostName, url: "about:blank", app: "chromium" });
 		const lost = getTab(lostName);
 		assert(lost?.backend === "worker");
 		const lostPage = (await lost.browser.browser.pages()).find(page => {
@@ -385,7 +372,7 @@ try {
 		await lostPage.close();
 		// Await the browser socket's close event through its managed worker, not a fixed sleep.
 		await failureOf(invoke({ action: "run", name: lostName, code: "return await tab.title();", timeout: 5 }));
-		const liveAfterClose = valueOf<ManagedTabInfo[]>(await invoke({ action: "tabs" }));
+		const liveAfterClose = browserValue<ManagedTabInfo[]>(await invoke({ action: "tabs" }));
 		assert.equal(
 			liveAfterClose.some(tab => tab.name === lostName),
 			false,

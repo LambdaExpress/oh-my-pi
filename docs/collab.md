@@ -30,19 +30,18 @@ The guest's previous session is restored on `/leave` (or when the host stops).
 
 ### Commands
 
-| Command           | Effect                                                                              |
-| ----------------- | ----------------------------------------------------------------------------------- |
-| `/collab`         | Start full-control sharing; reuse a control room or replace a view-only room        |
-| `/collab <relay>` | Start sharing through a specific relay (`relay.example.com`, `ws://localhost:7475`) |
-| `/collab view [relay]` | Start read-only sharing, or print the existing room's read-only link/QR        |
-| `/collab status`  | Show link + participants                                                            |
-| `/collab stop`    | Stop sharing                                                                        |
-| `/collab list`    | List every active local Collab host (no links)                                      |
-| `/join <link>`    | Join a shared session as a guest                                                    |
-| `/leave`          | Leave (guest) or stop sharing (host)                                                |
+| Command                | Effect                                                                              |
+| ---------------------- | ----------------------------------------------------------------------------------- |
+| `/collab`              | Start full-control sharing; reuse a control room or replace a view-only room        |
+| `/collab <relay>`      | Start sharing through a specific relay (`relay.example.com`, `ws://localhost:7475`) |
+| `/collab view [relay]` | Start read-only sharing, or print the existing room's read-only link/QR             |
+| `/collab status`       | Show link + participants                                                            |
+| `/collab stop`         | Stop sharing                                                                        |
+| `/collab list`         | List every active local Collab host (no links)                                      |
+| `/join <link>`         | Join a shared session as a guest                                                    |
+| `/leave`               | Leave (guest) or stop sharing (host)                                                |
 
 `/collab start [relay]` is also accepted. Passing a relay while a reusable room is active does not move that room to another relay; stop it first to change the relay.
-
 
 ### Sharing every session automatically
 
@@ -57,6 +56,8 @@ Set `collab.autoStart` to `view` or `control` and every interactive session host
 Rooms follow the session, not the process. `/new`, `/resume`, `/fork`, and branching stop the current room — guests are told goodbye and its registry entry is withdrawn — before starting a replacement under the live auto-start policy. A guest holding the old link never sees a different session. During an uncommitted `/resume`, the old room instead suspends while the target session is provisionally active; rollback restores access to the original room without needing a callback. Shutdown makes the room unavailable immediately and finishes its cleanup before disposing the session. After a failed session change, `/collab` and `/join` use current-session hosting state and retire any stale owned room before proceeding; joining still refuses to replace a live host.
 
 Explicit stop also cancels pending automatic launches without changing the saved policy. Application frames still queued or being encrypted are discarded; only the final goodbye drains. Bytes already handed to the transport cannot be recalled. A later distinct session change or manual start can host again.
+
+Normal host shutdown completes after the underlying WebSocket closes. An owned local relay stops after that producer completion, preserving the final goodbye before closing guests, including guests that never sent a hello.
 
 A room can also end on its own: the relay closes it for good, or the host's send backlog exceeds its limit (`Collab ended: …`). Its guests must rejoin to resync, but the session keeps following the live auto-start policy: once the ended room has withdrawn, a replacement room (next generation) is hosted for the same session. An auto-started room the relay never opens — the relay is unreachable, or the connection times out — is retried the same way; no guest or registry reader ever saw it, so the retry reuses its generation and a session that recovers still publishes generation 1 first. The first replacement is immediate; if rooms keep ending, or the relay stays unavailable, within five minutes of each other, each further replacement waits twice as long (1 s, 2 s, 4 s, … up to 60 s). `/collab`, a session switch, `/collab stop`, and shutdown are not held behind that wait. With auto-start `off`, a manually started room that ends this way stays down until `/collab` is run again.
 
@@ -81,6 +82,8 @@ omp collab link <instanceId> --json      # {"version": 1, "instanceId", "generat
 ```
 
 Each host row carries a stable `instanceId` (random per process, kept across the rooms that process hosts), the room `generation` (increments every time the process starts a new room, e.g. on `/resume`), PID, session ID and name, working directory, model, start time, participant count, whether the relay connection is currently open, whether a host-side question is waiting for a writable guest (`inputRequired`), whether the session is running a turn (`busy`, rendered `working` or `idle`), and the highest `access` the registry will hand out (`view` or `control`). Hosts are sorted by start time, then PID, then instance ID. An empty result ("No active Collab hosts.") is a successful outcome, not an error.
+
+`inputKind` distinguishes a permission (`"approval"`) from a question in an ask or form (`"ask"`) and any other mirrored picker or editor (`"dialog"`, including a slash command's picker). When more than one is pending, that order is their priority. It is `null` when nothing is pending. If a host omits the field or reports a kind the client does not recognize, the listing omits `inputKind` and still reports `inputRequired`. Neither field carries the prompt or its answers.
 
 `busy` is true for the whole turn — response streaming and tool execution alike — and false once the agent ends, so polling it is how a dashboard notices that a still-published session stopped working; a host that vanishes from the listing has died or become unreachable, which is a different thing. It is `null` from a host running an omp older than the field, and unknown must not be read as idle. `busy` reports a turn in flight, not scheduled work: it reads false during scheduling pauses (queued follow-ups, async-job waits, compaction) even when the session resumes on its own, so a `true`→`false` edge means the turn ended, not that the work finished.
 
@@ -136,12 +139,11 @@ Guests with a full link can:
 - prompt the agent (rendered with their name badge on every participant's transcript; the LLM sees the prompt text verbatim — names are display-only),
 - interrupt the agent (Esc),
 - use [Agent Hub](./agent-hub.md) against the host's subagents: live table and progress, chat (steers the host's subagent), kill, revive, and transcript viewing (fetched from the host on demand).
-- answer host interactive `select` and `editor` requests. The host broadcasts each pending request only to writable guests; the first submitted or cancelled response settles it and dismisses the other presentations.
+- answer host interactive `select`, `editor` and HTML form requests. The host broadcasts each pending request only to writable guests; the first submitted or cancelled response settles it and dismisses the other presentations. Forms return named values, checkbox arrays and booldeck booleans; user cancellation and host withdrawal remain real outcomes.
 
 Guests with a view-only link can read everything live — back-transcript, streaming text, tool cards, subagent transcripts — but the host rejects prompting, interrupting, and agent control from them.
 
 Advisor records are not guest-visible subagents: they are excluded from roster snapshots and transcript fetches, and advisor chat/kill/revive commands are rejected.
-
 
 Other session/machine commands remain host-only: `/model`, `/compact`, `/resume`, `/branch`, bash (`!`), python (`$`), skills, etc. Guests keep a small local allowlist (`/dump`, `/export`, `/copy`, `/open`, `/help`, `/hotkeys`, `/theme`, `/settings`, `/leave`, `/collab`, `/exit`, `/quit`).
 
@@ -153,6 +155,25 @@ When a guest joins during an assistant turn, that in-flight turn appears on the 
 
 Set `collab.webUrl` when the browser UI is hosted separately from the websocket relay. When empty, `/collab` derives `http(s)://host[:port]` from `collab.relayUrl`; explicit web UI URLs must use `https://` except for localhost/loopback `http://` development origins, and cannot contain a query string or fragment. The generated browser URL still carries the relay-specific collab link in the fragment.
 
+## Local desktop host
+
+The Tauri shell runs the same `AgentSession` through `omp --mode rpc-ui --cwd <project>` with `OMP_DESKTOP_HOST=1`. The ready JSON carries `collab: { controlLink, sessionLink }`; the shell reads those real links, continues draining stdout/stderr and closes stdin for orderly RPC shutdown. The canonical project path stays internal for identity checks; the CLI receives ordinary Win32/UNC spelling so project switching does not create a second session identity.
+
+The desktop host calls the existing `SessionManager.ensureOnDisk` before capturing/hosting a fresh or resumed control session, so its listed sessions are genuinely persisted and resumable. The registry list remains disk-backed: an externally deleted JSONL file is not re-created or listed from an in-memory fallback. Generic SDK/session lazy persistence is unchanged.
+
+The desktop host waits for its control and session rooms to close before stopping its owned local relay. It leaves the borrowed RPC primary session and its `SessionManager` intact.
+
+Web assets come from `OMP_COLLAB_WEB_DIST` or the real embedded/source `packages/collab-web/dist` build. A missing build is an error, not an empty fallback page. `OMP_SHELL_DEV_REPO` selects the repository's source launcher; without it, `OMP_SHELL_OMP_BIN` can select a real binary.
+
+For source UI development:
+
+```sh
+bun --cwd=packages/collab-web run mock-host --port 7466
+bun --cwd=packages/collab-web run dev
+```
+
+The mock host owns its local relay and prints the join link. The dev command serves `index.html` with Bun, not Vite. `bun --cwd=packages/collab-web run build` creates the real static distribution; `bun --cwd=packages/collab-web run gen:export-viewer` refreshes the shared HTML export viewer.
+
 ## Settings
 
 | Setting               | Default               | Meaning                                                                                                        |
@@ -160,9 +181,9 @@ Set `collab.webUrl` when the browser UI is hosted separately from the websocket 
 | `collab.relayUrl`     | `wss://my.omp.sh`     | Relay used by `/collab` when no relay is passed inline                                                         |
 | `collab.webUrl`       | empty                 | Browser UI URL for `/collab` links; empty derives from relay; explicit `http://` is allowed only for localhost |
 | `collab.displayName`  | OS username           | Name shown to other participants                                                                               |
-| `collab.autoStart`    | `off`                 | `view` / `control`: host every interactive session as it starts and publish it to the local registry            |
+| `collab.autoStart`    | `off`                 | `view` / `control`: host every interactive session as it starts and publish it to the local registry           |
 | `share.serverUrl`     | `https://my.omp.sh/s` | Share viewer/upload base used by `/share` (links are `<base>/<id>#<key>`)                                      |
-| `share.store`         | `blob`                | `/share` uploads to the blob server; `gist` uses an authenticated secret gist with blob fallback             |
+| `share.store`         | `blob`                | `/share` uploads to the blob server; `gist` uses an authenticated secret gist with blob fallback               |
 | `share.redactSecrets` | `true`                | Run the secret obfuscator over `/share` snapshots before upload                                                |
 
 ## Self-hosting the relay
@@ -193,13 +214,17 @@ The relay is a small content-blind Go service. It keeps no state beyond live con
 Hub topology — the host is authoritative, guests never peer:
 
 1. `welcome` + `snapshot-chunk` frames — initial state and transcript. The transcript is byte-bounded into chunks so each arrival resets the guest's progress timeout; oversized replicated entries are shrunk before transmission.
-2. `entry` frames — durable session entries, broadcast pre-blob-externalization so images stay inline (guests cannot resolve host blob refs). Guests append them with ids preserved to a replica session file under `~/.omp/collab/<roomId>.jsonl` and into the agent's message array, which is why `/dump` and context estimates work.
+2. `entry` frames — durable session entries, broadcast pre-blob-externalization so images stay inline (guests cannot resolve host blob refs). Guests append them with ids preserved to a replica session file under `~/.omp/collab/<roomId>.jsonl` and into the agent's message array, which is why `/dump` and context estimates work. The host sends each with its `parentId`, and an `activeLeafId` that names an entry, set to the nearest ancestor guests receive, or to none past a `/clear` boundary, where the host's context starts, since guests receive none of the session's other entries (such as the `tool_execution_start` record before each tool result).
 3. `event` frames — live agent events, fed straight into the guest's normal event controller; rendering is events-only to prevent double-render.
 4. `state` frames — debounced footer snapshots: streaming flag, the host's full model object and thinking level (applied to the guest's replica agent state, so model display and context-window math are native), host context numbers, and participants.
 5. `bus` frames — mirrored task-subagent lifecycle/progress EventBus traffic, republished on the guest's local bus so the subagent HUD and status-line count work natively.
 6. `agents` frames — agent-registry snapshots feeding a guest-local registry, so the Agent Hub table renders host subagents.
 7. `ui-request` / `ui-request-end` frames — host select/editor prompts presented to full-control guests and dismissed everywhere once settled. Guests answer with `ui-response`.
 
+An open plan review is one such prompt. Writers see the plan text and the host's enabled choices, including Refine when there is feedback. Approving uses the tier selected on the host; edits in the review and tier changes replace the pending request. Save writes the plan under its default file name on the host and leaves the review open. The first decision from a writer, the terminal or an extension wins. View-only guests do not receive the prompt.
+
 Guest→host: `hello`, `prompt`, `abort`, `agent-cmd` (hub chat/kill/revive), `fetch-transcript` (incremental subagent-transcript reads answered by targeted `transcript` frames), and `ui-response`. The replica loads through the regular `/resume` machinery, so theming, ctrl+o, and transcript behavior are native by construction; the guest process never chdirs to host paths.
 
-Transcript fetches are capped at 4 MiB per reply and end on complete JSONL lines. Guests continue from `newSize`; a single entry exceeding the cap produces a terminal transcript error instead of an endless empty-read retry.
+Transcript fetches are capped at 4 MiB per reply and end on complete JSONL lines. Guests continue from `newSize`; a single entry exceeding the cap produces a terminal transcript error instead of an endless empty-read retry. A guest that reads on from an earlier reply sends back that reply's `file`: the identity of the file the host read (its `dev`, `ino` and birth time, each left out where the file system reports none). A guest whose `fromByte` also ends a whole record it read sets `atRecordStart`. When the transcript is now another file (pruning, compaction and header rewrites write a new file and rename it over the old one), or, for a read with `atRecordStart`, no record ends at `fromByte` any more, the host answers an empty `text` with `newSize: 0` and no `file`; its answer for an empty transcript names the `file`. The transcript viewer restarts at byte 0. The activity index probes the new size and starts 256 KiB from the end, or at byte 0 for smaller files. It sends the probe's `file` with that read, even at byte 0. If the request named a file, a reply with `newSize: 0` and no `file` asks the index to probe again. A zero-size reply that names its file means the transcript is empty. So when another rewrite lands in between, it probes again and picks the tail from the new end. Until a read reaches past a tail it picked above byte 0, the index does not take that tail as read: a transcript that ends at or before it gets the tail picked again from that end. A transcript that keeps changing under it is left to its next sync, which goes on from the last tail picked.
+
+The host reads transcripts from session files only (it opens the agent's `sessionFile` with `fs.open` and takes the size and identity from the open file), so this check covers file session storage. A rewrite can go undetected if the reported device, inode, and birth time still match, and either the old cursor still follows a newline or the read did not set `atRecordStart`, as the activity index's reads from inside a record do not. For example, this can happen when a file system reuses an inode number and reports no birth time.

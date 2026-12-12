@@ -7,6 +7,12 @@ import { ptree, TempDir } from "@oh-my-pi/pi-utils";
 // runner helpers private, and importing it would execute the real repo suite.
 async function createRunnerFixture(dir: TempDir, count: number, firstTest?: string): Promise<string[]> {
 	await Bun.write(dir.join("scripts/ci-test-ts.ts"), Bun.file(path.join(import.meta.dir, "ci-test-ts.ts")));
+	// The copied runner resolves workspace imports from this candidate, not the original checkout.
+	await fs.symlink(
+		path.join(import.meta.dir, "..", "node_modules"),
+		dir.join("node_modules"),
+		process.platform === "win32" ? "junction" : "dir",
+	);
 	const names: string[] = [];
 	for (let index = 0; index < count; index++) {
 		const name = `native-case-${String(index).padStart(3, "0")}`;

@@ -8,14 +8,13 @@
  * piped stdin never sees lines the first one already consumed.
  */
 import * as readline from "node:readline";
-import {
-	type AuthStorage,
-	type OAuthLoginIdentity,
-	type OAuthProviderId,
-	type OAuthProviderInfo,
-	PASTE_CODE_LOGIN_PROVIDERS,
-} from "@oh-my-pi/pi-ai";
+import type { AuthStorage, OAuthLoginIdentity } from "@oh-my-pi/pi-ai";
+import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai/registry/derived";
+import type { OAuthProviderId, OAuthProviderInfo } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import { t } from "../i18n";
+import { providerLoginNotice, providerManageUrl } from "@oh-my-pi/pi-catalog/compat/auth";
+import { APP_NAME } from "@oh-my-pi/pi-utils";
+import { connectedProviderName } from "../modes/view-model/chrome/format";
 import { openPath } from "../utils/open";
 
 /**
@@ -187,7 +186,7 @@ export async function runTerminalOAuthLogin(
 		...(usesManualInput
 			? {
 					onManualCodeInput(signal) {
-						return ask(t("Paste the authorization code (or full redirect URL):"), signal);
+						return ask(t("Paste the address from your browser (or the code it shows):"), signal);
 					},
 				}
 			: undefined),
@@ -205,4 +204,36 @@ export function formatLoginIdentity(identity: OAuthLoginIdentity | undefined): s
 	const org = identity.orgName ?? identity.orgId;
 	if (base) return org ? `${base} (${org})` : base;
 	return org;
+}
+
+/**
+ * Lines `/login` and `omp login` print under their success line: why the
+ * provider is off when the sign-in did not grant its `required-scope`, else
+ * its `login-notice`; then its `manage-url`. `loginCommand` is how the caller's
+ * surface signs in again (`/login acme`).
+ */
+export function loginFollowUps(
+	providerId: string,
+	identity: OAuthLoginIdentity,
+	loginCommand: string,
+): { tone: "dim" | "warning"; text: string }[] {
+	const lines: { tone: "dim" | "warning"; text: string }[] = [];
+	const notice = providerLoginNotice(providerId);
+	if (identity.accessOff) {
+		lines.push({
+			tone: "warning",
+			text: t("{provider} is off: the sign-in did not grant it. Run {command} to turn it on.", {
+				provider: connectedProviderName(providerId),
+				command: loginCommand,
+			}),
+		});
+	} else if (notice) {
+		// The terms a sign-in agrees to: shown once, so it must not read as boilerplate.
+		lines.push({ tone: "warning", text: notice });
+	}
+	const manageUrl = providerManageUrl(providerId);
+	if (manageUrl) {
+		lines.push({ tone: "dim", text: t("Manage {app}'s access: {url}", { app: APP_NAME, url: manageUrl }) });
+	}
+	return lines;
 }

@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { $which } from "@oh-my-pi/pi-utils";
+import { resolveTestPythonPath } from "../../helpers/codingagen-18";
 
 /**
  * Regression tests for the Python runner's stdin isolation (tool-issue reports
@@ -24,16 +25,12 @@ interface RunnerFrame {
 	evalue?: string;
 }
 
-const pythonPath =
-	Bun.env.PYTHON ??
-	(process.platform === "win32" ? ($which("python") ?? $which("python3")) : ($which("python3") ?? $which("python"))) ??
-	"python";
 const gitPath = $which("git");
 const runnerPath = path.resolve(import.meta.dir, "../../../src/eval/py/runner.py");
 const encoder = new TextEncoder();
 
 async function runCell(code: string, cwd?: string): Promise<{ frames: RunnerFrame[]; elapsedMs: number }> {
-	const proc = Bun.spawn([pythonPath, "-u", runnerPath], {
+	const proc = Bun.spawn([resolveTestPythonPath(), "-u", runnerPath], {
 		cwd: cwd ?? path.resolve(import.meta.dir, "../../.."),
 		stdin: "pipe",
 		stdout: "pipe",
@@ -124,7 +121,7 @@ function makeGitRepo(): { dir: string; cleanup: () => void } {
 	return { dir, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
 }
 
-describe.skipIf(!pythonPath)("Python runner stdin isolation", () => {
+describe("Python runner stdin isolation", () => {
 	it("runs a subprocess with default stdin (capture_output) without hanging", async () => {
 		// The exact repro from the tool-issue reports: subprocess.run inherits
 		// fd 0, and pre-fix the child hung in the loader on Windows until the

@@ -51,6 +51,18 @@ async function settle(): Promise<void> {
 	for (let index = 0; index < 12; index++) await Promise.resolve();
 }
 
+function inputCommands(socket: ExtensionSocket): RelayToExtMessage[] {
+	return socket.messages.filter(
+		message =>
+			message.t === "rpc" &&
+			message.op === "send" &&
+			(message.method.startsWith("Input.") ||
+				message.method === "Page.bringToFront" ||
+				message.method === "Runtime.evaluate" ||
+				message.method === "Runtime.callFunctionOn"),
+	);
+}
+
 async function setup() {
 	const bridge = new RelayBridge();
 	const owned = new ExtensionSocket();
@@ -79,8 +91,10 @@ describe("relay native pointer activation", () => {
 			throw new Error("Page.bringToFront did not request native Chrome activation");
 		}
 		expect(activation.tabId).toBe(7);
-		expect(owned.messages.filter(message => message.t === "rpc" && message.op === "send")).toEqual([]);
-		expect(other.messages.filter(message => message.t === "rpc")).toEqual([]);
+		expect(owned.messages.filter(message => message.t === "rpc" && message.op === "activateTab")).toHaveLength(1);
+		expect(inputCommands(owned)).toEqual([]);
+		expect(inputCommands(other)).toEqual([]);
+		expect(other.messages.filter(message => message.t === "rpc" && message.op === "activateTab")).toEqual([]);
 		expect(cdp.messages.find(message => message.id === 2)).toBeUndefined();
 		bridge.extMessage(owned, JSON.stringify({ t: "rpcResult", id: activation.id, ok: true, result: {} }));
 		await settle();
@@ -107,7 +121,10 @@ describe("relay native pointer activation", () => {
 			id: 2,
 			error: { message: "Window activation denied" },
 		});
-		expect(owned.messages.filter(message => message.t === "rpc" && message.op === "send")).toEqual([]);
+		expect(owned.messages.filter(message => message.t === "rpc" && message.op === "activateTab")).toHaveLength(1);
+		expect(inputCommands(owned)).toEqual([]);
+		expect(inputCommands(other)).toEqual([]);
+		expect(other.messages.filter(message => message.t === "rpc" && message.op === "activateTab")).toEqual([]);
 		bridge.cdpClosed(connectionId);
 		bridge.extClosed(owned);
 		bridge.extClosed(other);

@@ -2,22 +2,23 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { Process } from "@oh-my-pi/pi-natives";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import { disposeVmContextsByOwner } from "../../src/eval/js/context-manager";
 import { executeJs } from "../../src/eval/js/executor";
 import type { JsExecutorOptions } from "../../src/eval/js/executor";
 import { resolveJsPackageEnvironment } from "../../src/eval/js/package-installer";
 import type { ToolSession } from "../../src/tools";
+import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
 
-function makeSession(cwd: string, evalSessionId: string, options?: { autoProvision?: boolean }): ToolSession {
+import { Process } from "@oh-my-pi/pi-natives";
+const kernelOwners = new Set<string>();
+function makeSession(cwd: string, sessionId: string): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"eval.autoProvision": options?.autoProvision ?? true,
+			"eval.autoProvision": true,
 			"task.isolation.enabled": false,
 			"task.enableLsp": true,
 		}),
@@ -28,16 +29,39 @@ function makeSession(cwd: string, evalSessionId: string, options?: { autoProvisi
 		getActiveModelString: () => "p/active",
 		getModelString: () => "p/fallback",
 		getArtifactsDir: () => null,
-		getSessionId: () => evalSessionId,
-		getEvalSessionId: () => evalSessionId,
+		getSessionId: () => sessionId,
+		getEvalSessionId: () => sessionId,
+		getEvalKernelOwnerId: () => sessionId,
 	};
 }
-
-const kernelOwners = new Set<string>();
-
 function executorOptions(session: ToolSession, sessionId: string): JsExecutorOptions {
 	kernelOwners.add(sessionId);
 	return { cwd: session.cwd, sessionId, kernelOwnerId: sessionId, session };
+}
+
+/** Executor options for a fresh eval session rooted at `cwd`. */
+function evalOptions(cwd: string, prefix: string, autoProvision = true): JsExecutorOptions {
+	const sessionId = `${prefix}:${crypto.randomUUID()}`;
+	const session: ToolSession = {
+		cwd,
+		hasUI: false,
+		settings: Settings.isolated({
+			"eval.autoProvision": autoProvision,
+			"task.isolation.enabled": false,
+			"task.enableLsp": true,
+		}),
+		taskDepth: 0,
+		enableLsp: true,
+		getSessionFile: () => null,
+		getSessionSpawns: () => "*",
+		getActiveModelString: () => "p/active",
+		getModelString: () => "p/fallback",
+		getArtifactsDir: () => null,
+		getSessionId: () => sessionId,
+		getEvalSessionId: () => sessionId,
+	};
+	kernelOwners.add(sessionId);
+	return { cwd, sessionId, kernelOwnerId: sessionId, session };
 }
 
 function canResolve(specifier: string, fromDir: string): boolean {
@@ -50,43 +74,23 @@ function canResolve(specifier: string, fromDir: string): boolean {
 }
 
 /**
- * Picks a package OMP itself resolves but the workspace cannot. Prefers `@babel/parser`; a stray
- * `node_modules` above the temp dir (e.g. `npm i` run in the Windows profile dir) legitimately puts
- * it in the workspace's ancestry, so fall back to any other package installed for OMP.
+ * Picks a package OMP itself resolves but none of `roots` can. Prefers `@babel/parser`; a stray
+ * `node_modules` above a root (e.g. `npm i` run in the Windows profile dir) legitimately puts
+ * it in that root's ancestry, so fall back to any other package installed for OMP.
  */
-function ompOnlyPackage(workspaceDir: string): string {
+function ompOnlyPackage(...roots: string[]): string {
 	const ompDir = path.resolve(import.meta.dir, "../..");
 	const repoModules = path.resolve(ompDir, "../../node_modules");
 	const candidates = [
 		"@babel/parser",
 		...fsSync.readdirSync(repoModules).filter(name => !name.startsWith(".") && !name.startsWith("@")),
 	];
-	const picked = candidates.find(name => canResolve(name, ompDir) && !canResolve(name, workspaceDir));
-	if (!picked) throw new Error(`Every OMP dependency is also resolvable from ${workspaceDir}`);
+	const picked = candidates.find(name => canResolve(name, ompDir) && !roots.some(root => canResolve(name, root)));
+	if (!picked) throw new Error(`Every OMP dependency is also resolvable from ${roots.join(" or ")}`);
 	return picked;
 }
 
 describe("persistent JavaScript package environments", () => {
-	const managedRoots: string[] = [];
-	const kernelProcesses: Process[] = [];
-
-	afterEach(async () => {
-		await Promise.all([...kernelOwners].map(owner => disposeVmContextsByOwner(owner)));
-		kernelOwners.clear();
-		for (const kernel of kernelProcesses.splice(0)) {
-			// Owner disposal acknowledges closure before the subprocess has necessarily exited.
-			expect(await kernel.waitForExit({ timeoutMs: 10_000 })).toBe(true);
-		}
-		await Promise.all(
-			managedRoots
-				.splice(0)
-				.flatMap(root => [
-					fs.rm(root, { recursive: true, force: true }),
-					fs.rm(`${root}.install.lock`, { force: true }),
-				]),
-		);
-	}, 15_000);
-
 	it("requires absolute package directories through main and index in the isolated kernel", async () => {
 		const workspace = TempDir.createSync("@omp-js-directory-require-");
 		// Dispose the kernel before removing its cwd on Windows.
@@ -141,70 +145,9 @@ describe("persistent JavaScript package environments", () => {
 		]);
 	}, 20_000);
 
-	it("refuses an implicit managed environment bootstrap when auto-provisioning is disabled", async () => {
-		using workspace = TempDir.createSync("@omp-js-package-policy-");
-		const sessionId = `js-package-policy:${crypto.randomUUID()}`;
-		const session = makeSession(workspace.path(), sessionId, { autoProvision: false });
-		const environment = resolveJsPackageEnvironment(workspace.path());
-		managedRoots.push(environment.root);
-
-		const result = await executeJs("", {
-			...executorOptions(session, sessionId),
-			packages: ["package-that-must-not-be-fetched"],
-		});
-		expect(result.exitCode).toBe(1);
-		expect(result.output).toContain("eval.autoProvision is disabled");
-		await expect(fs.access(path.join(environment.root, "package.json"))).rejects.toBeDefined();
-	});
-
-	it("resolves file imports from the filename while preserving cwd and repeat execution", async () => {
-		using workspace = TempDir.createSync("@omp-js-file-workspace-");
-		using scriptDir = TempDir.createSync("@omp-js-file-script-");
-		const filename = path.join(scriptDir.path(), "loaded.ts");
-		const source = [
-			'import { amount } from "./sibling.ts";',
-			"globalThis.fileLoadCount = (globalThis.fileLoadCount ?? 0) + 1;",
-			"var fileLoadedValue = fileSeed + amount;",
-			"function fileAnswer() { return fileLoadedValue; }",
-			"var fileObservedCwd = process.cwd();",
-		].join("\n");
-		await Bun.write(path.join(scriptDir.path(), "sibling.ts"), "export const amount = 2;\n");
-		await Bun.write(filename, source);
-
-		const sessionId = `js-file:${crypto.randomUUID()}`;
-		const session = makeSession(workspace.path(), sessionId);
-		const options = executorOptions(session, sessionId);
-		await executeJs("var fileSeed = 10;", options);
-		const first = await executeJs(source, { ...options, filename });
-		const second = await executeJs(source, { ...options, filename });
-		expect(first.exitCode).toBe(0);
-		expect(second.exitCode).toBe(0);
-		expect(first.output).not.toContain(source);
-		expect(second.output).not.toContain(source);
-
-		const reloadSource = "fileLoadedValue += 1; fileLoadedValue;";
-		await Bun.write(filename, reloadSource);
-		const reloaded = await executeJs(reloadSource, { ...options, filename });
-		expect(reloaded.output.trim()).toBe("13");
-
-		const retained = await executeJs("JSON.stringify([fileAnswer(), fileObservedCwd, fileLoadCount])", options);
-		expect(JSON.parse(retained.output.trim())).toEqual([13, await fs.realpath(workspace.path()), 2]);
-	});
-
-	it("does not resolve a missing project package from OMP's own dependencies", async () => {
-		// Dynamic import is the behavior under test: a static import would be
-		// resolved by this test module's own dependency graph.
-		using workspace = TempDir.createSync("@omp-js-package-missing-");
-		const sessionId = `js-package-missing:${crypto.randomUUID()}`;
-		const session = makeSession(workspace.path(), sessionId);
-		const specifier = ompOnlyPackage(workspace.path());
-		const result = await executeJs(`await import(${JSON.stringify(specifier)})`, executorOptions(session, sessionId));
-		expect(result.exitCode).toBe(1);
-		expect(result.output).toContain("JS package environment fallback");
-	});
-
 	it("imports and refreshes workspace exports with type-only imports and realpath-relative dependencies", async () => {
-		using workspace = TempDir.createSync("@omp-js-workspace-exports-");
+		const workspace = TempDir.createSync("@omp-js-workspace-exports-");
+		managedRoots.push(workspace.path());
 		const packageDir = workspace.join("packages/library");
 		await Bun.write(
 			path.join(packageDir, "package.json"),
@@ -263,7 +206,8 @@ describe("persistent JavaScript package environments", () => {
 	});
 
 	it("preserves module-owned require and filename bindings", async () => {
-		using workspace = TempDir.createSync("@omp-js-module-bindings-");
+		const workspace = TempDir.createSync("@omp-js-module-bindings-");
+		managedRoots.push(workspace.path());
 		await Bun.write(workspace.join("directory.ts"), 'export const directory = "module-dir";\n');
 		await Bun.write(
 			workspace.join("block-shadow.ts"),
@@ -290,7 +234,8 @@ describe("persistent JavaScript package environments", () => {
 	});
 
 	it("uses the selected package environment only when the project does not own the package", async () => {
-		using workspace = TempDir.createSync("@omp-js-package-boundary-");
+		const workspace = TempDir.createSync("@omp-js-package-boundary-");
+		managedRoots.push(workspace.path());
 		const environment = resolveJsPackageEnvironment(workspace.path());
 		managedRoots.push(environment.root);
 		await Bun.write(
@@ -330,15 +275,113 @@ describe("persistent JavaScript package environments", () => {
 	});
 
 	it("imports repository modules whose transitive graph uses import.meta during initialization", async () => {
-		using workspace = TempDir.createSync("@omp-js-repository-import-");
+		const workspace = TempDir.createSync("@omp-js-repository-import-");
+		managedRoots.push(workspace.path());
 		const filename = path.resolve(import.meta.dir, "../../src/tools/path-utils.ts");
 		const sessionId = `js-repository-import:${crypto.randomUUID()}`;
 		const session = makeSession(workspace.path(), sessionId);
+		const asset = workspace.join("nested", "asset.txt");
+		await Bun.write(asset, "repository graph initialized\n");
 		const result = await executeJs(
-			`import { parseFindPattern } from ${JSON.stringify(filename)}; JSON.stringify(parseFindPattern("D:/IDA*/"));`,
+			[
+				`import { resolveReadPath } from ${JSON.stringify(filename)};`,
+				'const resolved = await resolveReadPath("nested/asset.txt", process.cwd());',
+				"print(await read(resolved));",
+			].join("\n"),
 			executorOptions(session, sessionId),
 		);
 		expect(result.exitCode, result.output).toBe(0);
-		expect(JSON.parse(result.output.trim())).toEqual({ basePath: "D:/", globPattern: "IDA*/", hasGlob: true });
+		expect(result.output.trim()).toBe("repository graph initialized");
 	}, 30_000);
+
+	const managedRoots: string[] = [];
+	const kernelProcesses: Process[] = [];
+
+	afterEach(async () => {
+		await Promise.all([...kernelOwners].map(owner => disposeVmContextsByOwner(owner)));
+		kernelOwners.clear();
+		for (const kernel of kernelProcesses.splice(0))
+			expect(await kernel.waitForExit({ timeoutMs: 10_000 })).toBe(true);
+		await Promise.all(
+			managedRoots
+				.splice(0)
+				.flatMap(root => [
+					fs.rm(root, { recursive: true, force: true }),
+					fs.rm(`${root}.install.lock`, { force: true }),
+				]),
+		);
+	});
+
+	it("refuses an implicit managed environment bootstrap when auto-provisioning is disabled", async () => {
+		const workspace = TempDir.createSync("omp-js-package-policy-");
+		managedRoots.push(workspace.path());
+		const environment = resolveJsPackageEnvironment(workspace.path());
+		managedRoots.push(environment.root);
+
+		const result = await executeJs("", {
+			...evalOptions(workspace.path(), "js-package-policy", false),
+			packages: ["package-that-must-not-be-fetched"],
+		});
+		expect(result.exitCode).toBe(1);
+		expect(result.output).toContain("eval.autoProvision is disabled");
+		await expect(fs.access(path.join(environment.root, "package.json"))).rejects.toBeDefined();
+	});
+
+	it("resolves file imports from the filename while preserving cwd and repeat execution", async () => {
+		const workspace = TempDir.createSync("omp-js-file-workspace-");
+		managedRoots.push(workspace.path());
+		const scriptDir = TempDir.createSync("omp-js-file-script-");
+		managedRoots.push(scriptDir.path());
+		const filename = path.join(scriptDir.path(), "loaded.ts");
+		const source = [
+			'import { amount } from "./sibling.ts";',
+			"globalThis.fileLoadCount = (globalThis.fileLoadCount ?? 0) + 1;",
+			"var fileLoadedValue = fileSeed + amount;",
+			"function fileAnswer() { return fileLoadedValue; }",
+			"var fileObservedCwd = process.cwd();",
+		].join("\n");
+		await Bun.write(path.join(scriptDir.path(), "sibling.ts"), "export const amount = 2;\n");
+		await Bun.write(filename, source);
+
+		const options = evalOptions(workspace.path(), "js-file");
+		await executeJs("var fileSeed = 10;", options);
+		const first = await executeJs(source, { ...options, filename });
+		const second = await executeJs(source, { ...options, filename });
+		for (const result of [first, second]) {
+			expect(result.exitCode).toBe(0);
+			expect(result.output).not.toContain(source);
+		}
+
+		const reloadSource = "fileLoadedValue += 1; fileLoadedValue;";
+		await Bun.write(filename, reloadSource);
+		const reloaded = await executeJs(reloadSource, { ...options, filename });
+		expect(reloaded.output.trim()).toBe("13");
+
+		const retained = await executeJs("JSON.stringify([fileAnswer(), fileObservedCwd, fileLoadCount])", options);
+		expect(JSON.parse(retained.output.trim())).toEqual([13, await fs.realpath(workspace.path()), 2]);
+	});
+
+	it("does not resolve a missing project package from OMP's own dependencies", async () => {
+		// Dynamic import is the behavior under test: a static import would be
+		// resolved by this test module's own dependency graph.
+		const workspace = TempDir.createSync("omp-js-package-missing-");
+		managedRoots.push(workspace.path());
+		// The eval falls back to the managed environment, which lives under the agent cache dir (the agent dir, by
+		// default in HOME, unless XDG caching is on), so a `node_modules` beside it would supply the package. Root
+		// the agent dir in the workspace instead; a custom agent dir never takes the XDG location.
+		const settingsState = beginSettingsTest();
+		setAgentDir(workspace.join("agent"));
+		try {
+			// The package must be missing from both roots the eval resolves from: the project and its fallback.
+			const { packageRoot } = resolveJsPackageEnvironment(workspace.path());
+			if (packageRoot === undefined) throw new Error("The managed JS package environment has no fallback root");
+			const specifier = ompOnlyPackage(workspace.path(), packageRoot);
+			const options = evalOptions(workspace.path(), "js-package-missing");
+			const result = await executeJs(`await import(${JSON.stringify(specifier)})`, options);
+			expect(result.exitCode).toBe(1);
+			expect(result.output).toContain("JS package environment fallback");
+		} finally {
+			restoreSettingsTestState(settingsState);
+		}
+	});
 });

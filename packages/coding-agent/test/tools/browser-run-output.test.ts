@@ -1,37 +1,28 @@
 import { describe, expect, it } from "bun:test";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
-import {
-	formatSelectorMatchHint,
-	type HandleOpGuard,
-	toActionableHandle,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
+import { formatSelectorMatchHint } from "@oh-my-pi/pi-coding-agent/tools/browser/selector-wait";
+import { type HandleOpGuard, toActionableHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ElementHandle } from "puppeteer-core";
 
-// Regression coverage for the invisible-output failure mode: `display("string")`,
-// `console.log`, and `print` reach the runtime as `onText` chunks, which the browser
+// Regression coverage for the invisible-output failure mode: `console.log` and
+// `print` reach the runtime as `onText` chunks, which the browser
 // embedders used to route to the debug log only — the tool result showed a bare
 // "Ran code on tab" while the displayed text vanished.
 describe("browser run output — stream text reaches the tool result", () => {
 	it("surfaces buffered stream text as a display entry on finish", () => {
 		const output = new RunOutput();
-		output.pushText("plain string via display()\n");
+		output.pushText("plain string via print()\n");
 		output.pushText("console.log line\n");
 
-		expect(output.finish()).toEqual([{ type: "text", text: "plain string via display()\nconsole.log line" }]);
+		expect(output.finish()).toEqual([{ type: "text", text: "plain string via print()\nconsole.log line" }]);
 	});
 
-	it("keeps stream text ordered around display() payloads", () => {
+	it("adds nothing for views, whose text is already in the stream", () => {
 		const output = new RunOutput();
-		output.pushText("before\n");
-		output.pushDisplay({ type: "json", data: { a: 1 } });
-		output.pushText("after\n");
+		output.pushText("{ a: 1 }\n");
+		output.pushDisplay({ type: "view", text: "{ a: 1 }\n", view: { kind: "json", value: { a: 1 } } });
 
-		const entries = output.finish();
-		expect(entries.map(e => (e.type === "text" ? e.text : e.type))).toEqual([
-			"before",
-			JSON.stringify({ a: 1 }, null, 2),
-			"after",
-		]);
+		expect(output.finish()).toEqual([{ type: "text", text: "{ a: 1 }" }]);
 	});
 
 	it("flushes pending text before pre-built entries (screenshot captions) and emits images verbatim", () => {
@@ -51,6 +42,54 @@ describe("browser run output — stream text reaches the tool result", () => {
 		expect(new RunOutput().finish()).toEqual([]);
 	});
 });
+
+function fillableStub() {
+	const node = { value: "old", focused: false };
+	const stub = {
+		evaluate: async (fn: (el: unknown, ...args: unknown[]) => unknown, ...args: unknown[]) =>
+			fn(
+				{
+					get value() {
+						return node.value;
+					},
+					set value(v: string) {
+						node.value = v;
+					},
+					focus: () => {
+						node.focused = true;
+					},
+					namespaceURI: "http://www.w3.org/1999/xhtml",
+					localName: "input",
+					type: "text",
+					matches: () => false,
+					getAttribute: () => null,
+					closest: () => null,
+					getRootNode() {
+						return { activeElement: this };
+					},
+				},
+				...args,
+			),
+		type: async () => {},
+		remoteObject: () => ({ objectId: "field" }),
+		frame: {
+			client: {
+				send: async (_method: string, params: { returnByValue?: boolean; arguments: Array<{ value: unknown }> }) =>
+					params.returnByValue
+						? { result: { value: node.value === params.arguments[1]?.value ? "matched" : "mismatch" } }
+						: {},
+			},
+			page: () => ({
+				keyboard: {
+					sendCharacter: async (text: string) => {
+						node.value += text;
+					},
+				},
+			}),
+		},
+	} as unknown as ElementHandle;
+	return { node, stub };
+}
 
 // Regression (#9535): handles from tab.id()/tab.ref()/tab.waitFor() used to return raw
 // puppeteer methods that ran outside the per-op guard, so a stalled `(await tab.id(n)).click()`
@@ -73,29 +112,32 @@ describe("browser handle enrichment — guarded actions", () => {
 	};
 
 	// handle.click() resolves a stable, unoccluded click point (boundingBox + the
-	// actionability probe), watches for the page receiving it, and then dispatches
-	// through the page mouse, so a stub stands in for those seams rather than a
-	// raw `click` method. The watch reports the click as delivered.
-	const clickableStub = (mouseClick: () => Promise<void>, extra: Record<string, unknown> = {}): ElementHandle =>
-		({
+	// actionability probe), checks the page has not replaced the element, watches
+	// for the page receiving the click, and then dispatches through the page mouse,
+	// so a stub stands in for those seams rather than a raw `click` method. The
+	// watch's in-page state reports the element attached and the click delivered.
+	// The element sits in the main frame, which outlives any press.
+	/** A clickable handle whose page's mouse press is `mousePress`; the move before it and the release succeed. */
+	const clickableStub = (mousePress: () => Promise<void>, extra: Record<string, unknown> = {}): ElementHandle => {
+		const page = {
+			mouse: { move: async () => {}, down: mousePress, up: async () => {} },
+			mainFrame: () => frame,
+		};
+		const frame = { page: () => page };
+		return {
 			boundingBox: async () => ({ x: 10, y: 10, width: 20, height: 20 }),
 			evaluate: async () => ({ ok: true, x: 20, y: 20 }),
-			evaluateHandle: async () => ({ evaluate: async () => true, dispose: async () => {} }),
-			frame: { page: () => ({ mouse: { click: mouseClick } }) },
+			evaluateHandle: async () => ({
+				evaluate: async (fn: (state: unknown) => unknown) =>
+					fn({ detached: false, result: Promise.resolve(true), finish: () => {}, stop: () => {} }),
+				dispose: async () => {},
+			}),
+			frame,
 			type: async () => {},
 			dispose: async () => {},
 			...extra,
-		}) as unknown as ElementHandle;
-
-	it("fails a stalled handle.click() fast with a named error instead of hanging", async () => {
-		const stalled = Promise.withResolvers<void>();
-		// never settles — a busy popup/navigation stall
-		const stub = clickableStub(() => stalled.promise);
-		const { guard, labels } = makeGuard(50);
-
-		await expect(toActionableHandle(stub, guard).click()).rejects.toThrow("handle.click() timed out after 50ms");
-		expect(labels).toEqual(["handle.click()"]);
-	});
+		} as unknown as ElementHandle;
+	};
 
 	it("invalidates a timed-out handle before rejecting and blocks a caught retry", async () => {
 		let clicks = 0;
@@ -113,12 +155,13 @@ describe("browser handle enrichment — guarded actions", () => {
 				},
 			},
 		);
-		const { guard } = makeGuard(50);
+		const { guard, labels } = makeGuard(50);
 		const handle = toActionableHandle(stub, guard, async () => {
 			cacheCleared = true;
 		});
 
 		await expect(handle.click()).rejects.toThrow("handle.click() timed out after 50ms");
+		expect(labels).toEqual(["handle.click()"]);
 		expect(disposed).toBe(true);
 		expect(cacheCleared).toBe(true);
 		await expect(handle.click()).rejects.toThrow("this handle was invalidated after handle.click() timed out");
@@ -132,9 +175,19 @@ describe("browser handle enrichment — guarded actions", () => {
 		const firstFinished = Promise.withResolvers<void>();
 		const stub = {
 			type: async () => {},
-			evaluate: async (fn: (el: unknown) => unknown) => {
-				fn({ focus: () => {}, matches: () => false });
-			},
+			evaluate: async (fn: (el: unknown, ...args: unknown[]) => unknown, ...args: unknown[]) =>
+				fn(
+					{
+						focus: () => {},
+						matches: () => false,
+						getAttribute: () => null,
+						closest: () => null,
+						getRootNode() {
+							return { activeElement: this };
+						},
+					},
+					...args,
+				),
 			frame: {
 				page: () => ({
 					keyboard: {
@@ -174,29 +227,32 @@ describe("browser handle enrichment — guarded actions", () => {
 		} as unknown as ElementHandle;
 		const { guard, labels } = makeGuard(1_000);
 
-		expect(await toActionableHandle(stub, guard).drag({ x: 1, y: 2 })).toEqual({ items: [], dragOperationsMask: 1 });
+		// The handle is the same object, enriched in place; Puppeteer types `drag()`'s `this` as its own handle.
+		toActionableHandle(stub, guard);
+		expect(await stub.drag({ x: 1, y: 2 })).toEqual({ items: [], dragOperationsMask: 1 });
 		expect(received).toEqual([[{ x: 1, y: 2 }]]);
 		expect(labels).toEqual(["handle.drag()"]);
 	});
 
-	it("guards drag and touch input methods, not just click/type", async () => {
-		const makeStalled = (method: string): ElementHandle =>
-			({
-				[method]: () => Promise.withResolvers<void>().promise, // stalled CDP input
-				type: async () => {},
-				evaluate: async () => {},
-				dispose: async () => {},
-			}) as unknown as ElementHandle;
+	it.each(["drag", "touchStart"])("times out a stalled handle.%s()", async method => {
+		const stub = {
+			[method]: () => Promise.withResolvers<void>().promise,
+			type: async () => {},
+			evaluate: async () => {},
+			dispose: async () => {},
+		} as unknown as ElementHandle;
 		const { guard, labels } = makeGuard(50);
+		const handle = toActionableHandle(stub, guard) as unknown as Record<string, () => Promise<void>>;
+		await expect(handle[method]!()).rejects.toThrow(`handle.${method}() timed out after 50ms`);
+		expect(labels).toEqual([`handle.${method}()`]);
+	});
 
-		const drag = toActionableHandle(makeStalled("drag"), guard) as unknown as Record<string, () => Promise<void>>;
-		await expect(drag.drag!()).rejects.toThrow("handle.drag() timed out after 50ms");
-		const touch = toActionableHandle(makeStalled("touchStart"), guard) as unknown as Record<
-			string,
-			() => Promise<void>
-		>;
-		await expect(touch.touchStart!()).rejects.toThrow("handle.touchStart() timed out after 50ms");
-		expect(labels).toEqual(["handle.drag()", "handle.touchStart()"]);
+	it.each([true, false])("clears the focused field when filling (operation guard: %p)", async guarded => {
+		const { node, stub } = fillableStub();
+		const { guard, labels } = makeGuard(1_000);
+		await toActionableHandle(stub, guarded ? guard : undefined).fill("fresh");
+		expect(node).toEqual({ value: "fresh", focused: true });
+		expect(labels).toEqual(guarded ? ["handle.fill()"] : []);
 	});
 
 	it("rewraps a cached handle from its original methods for each browser run", async () => {

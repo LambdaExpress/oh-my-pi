@@ -1,3 +1,4 @@
+import type { ThemePreference } from "@oh-my-pi/omp-stats/client/theme-store";
 import {
 	ArrowLeft,
 	CircleGauge,
@@ -14,7 +15,7 @@ import {
 	Sun,
 } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
-import { type ThemePreference, useThemePreference } from "../../lib/theme";
+import { collabTheme } from "../../lib/theme";
 
 export interface SettingsModalProps {
 	onClose(): void;
@@ -72,7 +73,7 @@ export function SettingsModal({
 	model,
 	context,
 }: SettingsModalProps): ReactNode {
-	const { preference, resolved, setPreference } = useThemePreference();
+	const { preference, resolved, setPreference } = collabTheme.useThemePreference();
 	const [section, setSection] = useState<SettingsSection>("general");
 	const surfaceRef = useRef<HTMLDivElement>(null);
 	const onCloseRef = useRef(onClose);

@@ -12,14 +12,6 @@ function fixture(provider: GeneratedProvider, predicate?: (candidate: Model) => 
 	return found;
 }
 
-test("google-antigravity vetoes caller output caps while the gemini-cli lane preserves them", () => {
-	// Both providers ride the google-gemini-cli api; only the provider-scoped
-	// preserves-max-output-tokens rule may separate them.
-	expect(fixture("google-antigravity").api).toBe(fixture("google-gemini-cli").api);
-	expect(supportsOutputTokenLimit(fixture("google-antigravity"))).toBe(false);
-	expect(supportsOutputTokenLimit(fixture("google-gemini-cli"))).toBe(true);
-});
-
 test("transports that cannot encode output limits are omitted", () => {
 	expect(supportsOutputTokenLimit(fixture("openai-codex", m => m.api === "openai-codex-responses"))).toBe(false);
 	expect(supportsOutputTokenLimit(fixture("cursor", m => m.api === "cursor-agent"))).toBe(false);
@@ -49,4 +41,24 @@ test("native Codex lanes veto model steering without changing the Responses API 
 	const responses = getBundledModel<"openai-responses">("openai", "gpt-6.1-sol");
 	expect(native.compat.supportsSteering).toBe(false);
 	expect(responses.compat.supportsSteering).toBe(true);
+});
+
+test("reviewed premium context thresholds do not invent relay pricing", () => {
+	const model = buildModel({
+		id: "openai/gpt-5.6-sol",
+		name: "GPT-5.6 Sol",
+		api: "openai-completions",
+		provider: "relay-provider",
+		baseUrl: "https://relay.example/v1",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 1_050_000,
+		maxTokens: 128_000,
+	});
+	expect(model.longContextInputThreshold).toBe(272_000);
+	expect(model.cost.longContext).toBeUndefined();
+	const { compat: _compat, ...spec } = model;
+	const unrelated = buildModel({ ...spec, id: "gpt-5.5", name: "GPT-5.5" });
+	expect(unrelated.longContextInputThreshold).toBeUndefined();
 });

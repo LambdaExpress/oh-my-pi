@@ -1,84 +1,146 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
-import { TodoReminderComponent } from "@oh-my-pi/pi-tui/chat/todo-reminder";
-import { ToolActivityContainer } from "@oh-my-pi/pi-tui/chrome/tool-activity";
-import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
-import { TtsrNotificationComponent } from "@oh-my-pi/pi-tui/chat/ttsr-notification";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
-import { Text } from "@oh-my-pi/pi-tui";
-import { setLocale } from "../../../src/i18n";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
+	SKILL_PROMPT_MESSAGE_TYPE,
+} from "@oh-my-pi/pi-coding-agent/session/messages";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
-const darkTheme = await getThemeByName("dark");
+const restoreTheme = currentTheme();
+afterAll(() => {
+	setCurrentTheme(restoreTheme);
+	resetSettingsForTest();
+});
+const contexts: InteractiveModeContext[] = [];
+const controllers: EventController[] = [];
+afterEach(() => {
+	for (const controller of controllers.splice(0)) controller.dispose();
+	for (const ctx of contexts.splice(0)) ctx.shell.transcript.clear();
+});
+
+beforeAll(async () => {
+	await Settings.init({ inMemory: true });
+});
+
+const rule: Rule = {
+	name: "ts-no-tiny-functions",
+	path: "/rules/ts-no-tiny-functions.md",
+	content: "Inline tiny wrappers.",
+	_source: {
+		provider: "test",
+		providerName: "Test",
+		path: "/rules/ts-no-tiny-functions.md",
+		level: "project",
+	},
+};
 
 describe("tool activity visibility", () => {
-	beforeEach(() => {
-		setLocale("en");
-		if (!darkTheme) throw new Error("Failed to load dark theme");
-		setThemeInstance(darkTheme);
-	});
-
-	afterEach(() => {
-		setLocale(null);
-	});
-
-	it("applies visibility to mounted and subsequently added activity blocks", () => {
-		const rule: Rule = {
-			name: "ts-no-tiny-functions",
-			path: "/rules/ts-no-tiny-functions.md",
-			content: "Inline tiny wrappers.",
-			_source: {
-				provider: "test",
-				providerName: "Test",
-				path: "/rules/ts-no-tiny-functions.md",
-				level: "project",
-			},
-		};
-		const transcript = new TranscriptContainer();
-		transcript.addChild(new TtsrNotificationComponent([rule]));
-		transcript.addChild(new TodoReminderComponent([{ content: "finish the task", status: "in_progress" }], 1, 3));
-		transcript.addChild(new ToolActivityContainer(new Text("tool warning", 1, 0)));
-
-		const visible = stripVTControlCharacters(transcript.render(120).join("\n"));
+	it("hides TTSR notices and todo reminders with tool activity, including ones added while hidden", async () => {
+		const ctx = createInteractiveModeContext();
+		const controller = new EventController(ctx);
+		contexts.push(ctx);
+		controllers.push(controller);
+		await controller.handleEvent({ type: "ttsr_triggered", rules: [rule] } as AgentSessionEvent);
+		const visible = renderTranscript(ctx).join("\n");
 		expect(visible).toContain("ts-no-tiny-functions");
-		expect(visible).toContain("finish the task");
-		expect(visible).toContain("tool warning");
 
-		transcript.setToolActivityVisible(false);
-		expect(stripVTControlCharacters(transcript.render(120).join("\n"))).toBe("");
-		transcript.addChild(new ToolActivityContainer(new Text("late activity", 1, 0)));
-		expect(stripVTControlCharacters(transcript.render(120).join("\n"))).toBe("");
+		ctx.toolActivity = "hidden";
+		expect(renderTranscript(ctx).join("\n")).not.toContain("ts-no-tiny-functions");
+		await controller.handleEvent({
+			type: "todo_reminder",
+			todos: [{ content: "finish the task", status: "in_progress" }],
+			attempt: 1,
+			maxAttempts: 3,
+		} as AgentSessionEvent);
+		expect(renderTranscript(ctx).join("\n")).not.toContain("finish the task");
 
-		transcript.setToolActivityVisible(true);
-		const restored = stripVTControlCharacters(transcript.render(120).join("\n"));
+		ctx.toolActivity = "detailed";
+		const restored = renderTranscript(ctx).join("\n");
 		expect(restored).toContain("ts-no-tiny-functions");
 		expect(restored).toContain("finish the task");
-		expect(restored).toContain("tool warning");
-		expect(restored).toContain("late activity");
 	});
 
-	it("forwards Ctrl+O expansion to wrapped expandable components", () => {
-		// The transcript expansion traversal only visits top-level children;
-		// without forwarding, a wrapped renderer freezes at insertion-time state.
-		const states: boolean[] = [];
-		class ExpandableText extends Text {
-			setExpanded(expanded: boolean): void {
-				states.push(expanded);
-			}
+	it("folds Inject, skills, TTSR, todo reminders and late LSP notices through the real transcript flags", async () => {
+		const ctx = createInteractiveModeContext({ foldToolRows: true });
+		const controller = new EventController(ctx);
+		contexts.push(ctx);
+		controllers.push(controller);
+		ctx.flushDeferredInjectNotice();
+		ctx.presentInjectNotice([{ kind: "context-file", label: "AGENTS.md", preview: "POLICY_PREVIEW_BODY" }]);
+		ctx.presentMessage({
+			role: "custom",
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: "SKILL_MODEL_PROMPT_BODY",
+			display: true,
+			attribution: "user",
+			details: {
+				name: "review",
+				path: "/skills/review/SKILL.md",
+				args: "inspect auth",
+				prompt: "/skill:review inspect auth",
+				lineCount: 1,
+			},
+			timestamp: 2,
+		});
+		await controller.handleEvent({ type: "ttsr_triggered", rules: [rule] } as AgentSessionEvent);
+		await controller.handleEvent({
+			type: "todo_reminder",
+			todos: [
+				{ content: "finish the task", status: "in_progress" },
+				{ content: "NEXT_TODO_BODY", status: "pending" },
+			],
+			attempt: 1,
+			maxAttempts: 3,
+		} as AgentSessionEvent);
+		ctx.presentMessage({
+			role: "custom",
+			customType: LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
+			content: "diagnostics",
+			display: true,
+			timestamp: 3,
+			details: {
+				files: [
+					{
+						path: "src/a.ts",
+						summary: "1 error",
+						errored: true,
+						messages: ["src/a.ts:1:1 error TYPE_ERROR_BODY"],
+					},
+					{ path: "src/b.ts", summary: "1 warning", messages: ["src/b.ts:2:1 warning WARNING_BODY"] },
+				],
+			},
+		});
+
+		for (const width of [120, 48]) {
+			const rows = renderTranscript(ctx, width);
+			for (const label of ["Inject: AGENTS.md", "Inject: review", "TTSR:", "Reminder:", "Late diagnostics:"])
+				expect(rows.filter(row => row.includes(label))).toHaveLength(1);
+			for (const row of rows) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(width);
+			for (const hidden of ["POLICY_PREVIEW_BODY", "SKILL_MODEL_PROMPT_BODY", "NEXT_TODO_BODY", "TYPE_ERROR_BODY"])
+				expect(rows.join("\n")).not.toContain(hidden);
 		}
-		const wrapper = new ToolActivityContainer(new ExpandableText("activity", 1, 0));
-		wrapper.setExpanded(true);
-		wrapper.setExpanded(false);
-		expect(states).toEqual([true, false]);
-	});
-
-	it("folds activity panels into one row through the transcript fold", () => {
-		const transcript = new TranscriptContainer();
-		transcript.addChild(new TodoReminderComponent([{ content: "finish the task", status: "in_progress" }], 1, 3));
-
-		transcript.setToolRowsFolded(true);
-
-		const rows = stripVTControlCharacters(transcript.render(120).join("\n")).split("\n").filter(Boolean);
-		expect(rows).toEqual([" Reminder: finish the task"]);
+		expect(ctx.viewSession.messages).toEqual([]);
+		ctx.toolOutputExpanded = true;
+		const expanded = renderTranscript(ctx).join("\n");
+		for (const body of [
+			"POLICY_PREVIEW_BODY",
+			"SKILL_MODEL_PROMPT_BODY",
+			"NEXT_TODO_BODY",
+			"TYPE_ERROR_BODY",
+			"WARNING_BODY",
+		])
+			expect(expanded).toContain(body);
+		ctx.toolActivity = "hidden";
+		const hidden = renderTranscript(ctx).join("\n");
+		for (const body of ["AGENTS.md", "ts-no-tiny-functions", "NEXT_TODO_BODY", "TYPE_ERROR_BODY"])
+			expect(hidden).not.toContain(body);
+		ctx.toolOutputExpanded = false;
+		ctx.toolActivity = "detailed";
+		expect(renderTranscript(ctx).filter(row => row.includes("Late diagnostics:"))).toHaveLength(1);
 	});
 });

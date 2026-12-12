@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
-	createMCPTimeout,
 	isMCPTimeoutEnabled,
-	resolveMCPRequestTimeoutMs,
+	resolveMCPRequestDeadline,
 	resolveMCPTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/mcp/timeout";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -17,175 +16,105 @@ afterEach(() => {
 	}
 });
 
+function setTimeoutOverride(value: string | undefined): void {
+	if (value === undefined) delete process.env.OMP_MCP_TIMEOUT_MS;
+	else process.env.OMP_MCP_TIMEOUT_MS = value;
+}
+
 describe("MCP timeout configuration", () => {
-	test("uses the default timeout when no config or env override is set", () => {
-		delete process.env.OMP_MCP_TIMEOUT_MS;
-
-		expect(resolveMCPTimeoutMs()).toBe(30_000);
-		expect(resolveMCPRequestTimeoutMs("tools/list")).toBe(30_000);
-		expect(resolveMCPRequestTimeoutMs("tools/call")).toBe(300_000);
+	test.each([
+		["default", undefined, undefined, 30_000],
+		["server config", undefined, 120_000, 120_000],
+		["disabled by env", "0", 30_000, 0],
+		["overridden by env", "180000", 30_000, 180_000],
+	] as const)("resolves %s", (_name, env, config, expected) => {
+		setTimeoutOverride(env);
+		const timeout = resolveMCPTimeoutMs(config);
+		expect(timeout).toBe(expected);
+		expect(isMCPTimeoutEnabled(timeout)).toBe(expected > 0);
 	});
 
-	test("uses per-server timeout when env override is unset", () => {
-		delete process.env.OMP_MCP_TIMEOUT_MS;
-
-		expect(resolveMCPTimeoutMs(120_000)).toBe(120_000);
-		expect(resolveMCPRequestTimeoutMs("tools/call", 120_000)).toBe(120_000);
-	});
-
-	test.each(["resources/read", "resources/list", "resources/templates/list"])(
-		"bounds %s without inheriting a long tool deadline",
-		method => {
-			delete process.env.OMP_MCP_TIMEOUT_MS;
-
-			expect(resolveMCPRequestTimeoutMs(method, 360_000)).toBe(30_000);
-			expect(resolveMCPRequestTimeoutMs(method, 250)).toBe(250);
-			expect(resolveMCPRequestTimeoutMs(method, 0)).toBe(0);
-			expect(resolveMCPRequestTimeoutMs("tools/call", 360_000)).toBe(360_000);
-		},
-	);
-
-	test("preserves explicit environment resource deadlines, including disabled timeouts", () => {
-		process.env.OMP_MCP_TIMEOUT_MS = "60000";
-		expect(resolveMCPRequestTimeoutMs("resources/read", 250)).toBe(60_000);
-		process.env.OMP_MCP_TIMEOUT_MS = "0";
-		expect(resolveMCPRequestTimeoutMs("resources/read", 360_000)).toBe(0);
-	});
-
-	test("does not let an invalid override remove the resource deadline bound", () => {
-		process.env.OMP_MCP_TIMEOUT_MS = "not-a-number";
+	test.each([
+		["-1", 120_000, 120_000],
+		["not-a-number", undefined, 30_000],
+	] as const)("warns and falls back when the env is %s", (env, config, expected) => {
+		setTimeoutOverride(env);
 		const warn = spyOn(logger, "warn").mockImplementation(() => {});
 		try {
-			expect(resolveMCPRequestTimeoutMs("resources/read", 360_000)).toBe(30_000);
-		} finally {
-			warn.mockRestore();
-		}
-	});
-
-	test("allows the env override to disable MCP client-side timeouts", () => {
-		process.env.OMP_MCP_TIMEOUT_MS = "0";
-
-		const timeout = resolveMCPTimeoutMs(30_000);
-		expect(timeout).toBe(0);
-		expect(isMCPTimeoutEnabled(timeout)).toBe(false);
-	});
-
-	test("allows the env override to set one timeout for every server", () => {
-		process.env.OMP_MCP_TIMEOUT_MS = "180000";
-
-		expect(resolveMCPTimeoutMs(30_000)).toBe(180_000);
-		expect(resolveMCPRequestTimeoutMs("tools/call", 30_000)).toBe(180_000);
-	});
-
-	test("rejects negative env values and warns, falling back to the default", () => {
-		process.env.OMP_MCP_TIMEOUT_MS = "-1";
-		const warn = spyOn(logger, "warn").mockImplementation(() => {});
-
-		try {
-			expect(resolveMCPTimeoutMs(120_000)).toBe(120_000);
+			expect(resolveMCPTimeoutMs(config)).toBe(expected);
 			expect(warn).toHaveBeenCalledTimes(1);
 			expect(warn.mock.calls[0]?.[0]).toContain("OMP_MCP_TIMEOUT_MS");
 		} finally {
 			warn.mockRestore();
 		}
 	});
+});
 
-	test("rejects non-numeric env values and falls back to the default", () => {
-		process.env.OMP_MCP_TIMEOUT_MS = "not-a-number";
+describe("MCP per-request timeout", () => {
+	test.each(["resources/read", "resources/list", "resources/templates/list"])(
+		"bounds %s independently of a long tool deadline",
+		method => {
+			setTimeoutOverride(undefined);
+			for (const [configured, expected] of [
+				[360_000, 30_000],
+				[250, 250],
+				[0, 0],
+			] as const) {
+				expect(resolveMCPRequestDeadline(configured, method)).toEqual({
+					timeoutMs: expected,
+					maxTotalMs: expected,
+				});
+			}
+			expect(resolveMCPRequestDeadline(360_000, "tools/call").timeoutMs).toBe(360_000);
+		},
+	);
+
+	test.each([
+		["60000", 250, 60_000],
+		["0", 360_000, 0],
+	] as const)("preserves the explicit %s environment resource deadline", (env, configured, expected) => {
+		setTimeoutOverride(env);
+		expect(resolveMCPRequestDeadline(configured, "resources/read")).toEqual({
+			timeoutMs: expected,
+			maxTotalMs: expected,
+		});
+	});
+
+	test("an invalid environment override cannot remove the resource deadline bound", () => {
+		setTimeoutOverride("not-a-number");
 		const warn = spyOn(logger, "warn").mockImplementation(() => {});
-
 		try {
-			expect(resolveMCPTimeoutMs()).toBe(30_000);
-			expect(warn).toHaveBeenCalledTimes(1);
+			expect(resolveMCPRequestDeadline(360_000, "resources/read")).toEqual({
+				timeoutMs: 30_000,
+				maxTotalMs: 30_000,
+			});
 		} finally {
 			warn.mockRestore();
 		}
 	});
-});
 
-describe("createMCPTimeout abort-source tracking", () => {
-	test("reports timedOut when the timer fires", async () => {
-		const op = createMCPTimeout(50);
-		try {
-			expect(op.signal).toBeDefined();
-			expect(op.timedOut()).toBe(false);
-			// Wait for the timer to fire
-			await Bun.sleep(60);
-			expect(op.timedOut()).toBe(true);
-			expect(op.isTimeoutAbort(new DOMException("aborted", "AbortError"))).toBe(true);
-		} finally {
-			op.clear();
-		}
-	});
-	test("preserves timeout when caller signal aborts after the timer fires", async () => {
-		const caller = new AbortController();
-		const op = createMCPTimeout(50, caller.signal);
-		try {
-			await Bun.sleep(60);
-			// Timer fired, caller hasn't aborted yet
-			expect(op.timedOut()).toBe(true);
-			// Now the caller aborts — simulating the race where the caller's
-			// signal becomes aborted after the timer but before the catch block
-			caller.abort();
-			expect(op.timedOut()).toBe(true);
-			expect(op.isTimeoutAbort(new DOMException("aborted", "AbortError"))).toBe(true);
-			// A SyntaxError from a truncated body read is also a timeout consequence
-			expect(op.isTimeoutAbort(new SyntaxError("Unexpected end of JSON input"))).toBe(true);
-		} finally {
-			op.clear();
-		}
+	test("gives tool calls a long progress-extended default and keeps configured timeouts hard", () => {
+		delete process.env.OMP_MCP_TIMEOUT_MS;
+		expect(resolveMCPRequestDeadline(undefined, "tools/list")).toEqual({ timeoutMs: 30_000, maxTotalMs: 30_000 });
+		expect(resolveMCPRequestDeadline(undefined, "tools/call", { name: "x", arguments: {} })).toEqual({
+			timeoutMs: 600_000,
+			maxTotalMs: 3_600_000,
+		});
+		expect(resolveMCPRequestDeadline(45_000, "tools/call", { name: "x", arguments: {} })).toEqual({
+			timeoutMs: 45_000,
+			maxTotalMs: 45_000,
+		});
 	});
 
-	test("does not treat a SyntaxError as timeout when the signal is not aborted", () => {
-		const op = createMCPTimeout(10_000);
-		try {
-			// Timer hasn't fired, signal not aborted — a SyntaxError is a
-			// genuinely malformed response, not a timeout
-			expect(op.isTimeoutAbort(new SyntaxError("Unexpected token"))).toBe(false);
-			expect(op.timedOut()).toBe(false);
-		} finally {
-			op.clear();
-		}
-	});
-
-	test("immediately aborts when the caller signal is already aborted", () => {
-		const caller = new AbortController();
-		caller.abort();
-		const op = createMCPTimeout(10_000, caller.signal);
-		try {
-			// Timer never started; not a timeout
-			expect(op.timedOut()).toBe(false);
-			expect(op.isTimeoutAbort(new DOMException("aborted", "AbortError"))).toBe(false);
-			expect(op.signal?.aborted).toBe(true);
-		} finally {
-			op.clear();
-		}
-	});
-
-	test("disabled timeout never reports timed out", () => {
-		const op = createMCPTimeout(0);
-		try {
-			expect(op.timedOut()).toBe(false);
-			expect(op.isTimeoutAbort(new DOMException("aborted", "AbortError"))).toBe(false);
-		} finally {
-			op.clear();
-		}
-	});
-
-	test("does not report timeout when caller aborts before the timer fires", async () => {
-		const caller = new AbortController();
-		const op = createMCPTimeout(10_000, caller.signal);
-		try {
-			// Caller aborts first — timer is cancelled, not a timeout
-			caller.abort();
-			expect(op.timedOut()).toBe(false);
-			expect(op.isTimeoutAbort(new DOMException("aborted", "AbortError"))).toBe(false);
-			// Even if we wait past the timeoutMs, the timer was cancelled and
-			// must not fire
-			await Bun.sleep(20);
-			expect(op.timedOut()).toBe(false);
-		} finally {
-			op.clear();
-		}
+	test("raises a tool call's deadline to the wait its arguments request", () => {
+		delete process.env.OMP_MCP_TIMEOUT_MS;
+		const call = (args: Record<string, unknown>) =>
+			resolveMCPRequestDeadline(30_000, "tools/call", { arguments: args }).timeoutMs;
+		expect(call({ timeout: 1_500_000 })).toBe(1_530_000);
+		expect(call({ timeoutInSeconds: 120 })).toBe(150_000);
+		expect(call({ wait_seconds: 45 })).toBe(75_000);
+		expect(call({ timeout_ms: 90_000 })).toBe(120_000);
+		expect(call({ timeout: 5 })).toBe(35_000);
+		expect(call({ limit: 999_999 })).toBe(30_000);
 	});
 });

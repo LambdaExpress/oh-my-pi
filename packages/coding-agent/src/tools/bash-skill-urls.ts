@@ -9,7 +9,7 @@ import { InternalUrlRouter, type LocalProtocolOptions, resolveLocalUrlToPath } f
 import { validateRelativePath } from "../internal-urls/filesystem-resource";
 import type { ResolveContext } from "../internal-urls/types";
 import type { ImageAttachmentEntry } from ".";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 /**
  * A `skill://` URL that resolves outside its plugin root or to a missing target.

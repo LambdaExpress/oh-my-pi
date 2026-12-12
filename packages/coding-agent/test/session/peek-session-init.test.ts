@@ -1,188 +1,136 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { PersistedSessionInit } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { FileSessionStorage, MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import {
+	FileSessionStorage,
+	MemorySessionStorage,
+	type SessionStorage,
+} from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { makeAssistantMessage } from "../session-manager/helpers";
 
 const tempDirs: TempDir[] = [];
-const LARGE_SESSION_BYTES = 9 * 1024 * 1024;
+const managers: SessionManager[] = [];
 
-function makeTempDir(prefix: string): string {
-	const dir = TempDir.createSync(prefix);
+afterEach(async () => {
+	for (const manager of managers.splice(0)) await manager.close();
+	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
+});
+
+function tempDir(): string {
+	const dir = TempDir.createSync("pi-peek-");
 	tempDirs.push(dir);
 	return dir.path();
 }
 
-afterEach(async () => {
-	await Promise.all(tempDirs.splice(0).map(dir => dir.remove()));
-});
-
-class LargeFileSessionStorage extends FileSessionStorage {
-	override statSync(filePath: string) {
-		return { ...super.statSync(filePath), size: LARGE_SESSION_BYTES };
-	}
-	override async readText(): Promise<string> {
+/**
+ * Plain file storage reporting a 9 MiB file and refusing a full read, so only streaming can load it.
+ * Instance overrides keep it plain: a subclass counts as a custom backend, which never streams.
+ */
+function largeFileStorage(): FileSessionStorage {
+	const storage = new FileSessionStorage();
+	const statSync = storage.statSync.bind(storage);
+	storage.statSync = filePath => ({ ...statSync(filePath), size: 9 * 1024 * 1024 });
+	storage.readText = async () => {
 		throw new Error("Large sessions must stream");
-	}
+	};
+	return storage;
 }
 
-function assistantMessage(text: string) {
-	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
-	if (!model) throw new Error("Expected built-in anthropic model to exist");
-	return {
-		role: "assistant" as const,
-		content: [{ type: "text" as const, text }],
-		api: model.api,
-		provider: model.provider,
-		model: model.id,
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		},
-		stopReason: "stop" as const,
-		timestamp: Date.now(),
-	};
+/** A persisted session holding `inits`, flushed to storage by a trailing assistant message. */
+async function persistedSession(inits: PersistedSessionInit[], storage?: SessionStorage) {
+	const cwd = tempDir();
+	const manager = SessionManager.create(cwd, path.join(cwd, "sessions"), storage);
+	managers.push(manager);
+	for (const init of inits) manager.appendSessionInit(init);
+	manager.appendMessage(makeAssistantMessage());
+	await manager.flush();
+	return { cwd: manager.getCwd(), file: manager.getSessionFile()! };
+}
+
+async function writeJsonl(entries: object[]): Promise<string> {
+	const file = path.join(tempDir(), "session.jsonl");
+	await Bun.write(file, `${entries.map(entry => JSON.stringify(entry)).join("\n")}\n`);
+	return file;
 }
 
 describe("SessionManager.peekSessionInit", () => {
-	it("returns the latest session_init contract (tools/spawns/readSummarize) and the header cwd", async () => {
-		const cwd = makeTempDir("@pi-peek-cwd-");
-		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
-
-		manager.appendSessionInit({ systemPrompt: ["first"], task: "t1", tools: ["read"], spawns: "" });
-		manager.appendSessionInit({
+	it.each([
+		{ name: "the default file storage", makeStorage: () => undefined, owns: false },
+		{
+			name: "large file storage, streaming without a full read",
+			makeStorage: largeFileStorage,
+			owns: false,
+		},
+		{ name: "non-file storage", makeStorage: () => new MemorySessionStorage(), owns: true },
+	])("returns the latest session_init contract and the header cwd from $name", async ({ makeStorage, owns }) => {
+		const storage = makeStorage();
+		const latest = {
 			systemPrompt: ["second", "rules"],
 			task: "t2",
 			tools: ["read", "bash", "yield"],
-			mountedXdevTools: ["bash"],
+			mountedTools: ["bash"],
 			spawns: "task",
 			readSummarize: false,
 			restrictToolNames: true,
-		});
-		// Flush buffered entries (header + inits) so the lock-free peek can read them off disk.
-		manager.appendMessage(assistantMessage("flush"));
-
-		const peek = await SessionManager.peekSessionInit(sessionFile);
-		expect(peek?.cwd).toBe(manager.getCwd());
-		// Latest init wins — the reviver must rebuild from the most recent contract.
-		expect(peek?.init?.systemPrompt).toEqual(["second", "rules"]);
-		expect(peek?.init?.tools).toEqual(["read", "bash", "yield"]);
-		expect(peek?.init?.mountedXdevTools).toEqual(["bash"]);
-		expect(peek?.init?.spawns).toBe("task");
-		expect(peek?.init?.readSummarize).toBe(false);
-		expect(peek?.init?.restrictToolNames).toBe(true);
-	});
-
-	it("streams large file-backed sessions without a full read", async () => {
-		const cwd = makeTempDir("@pi-peek-stream-");
-		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
-
-		manager.appendSessionInit({ systemPrompt: ["first"], task: "task", tools: ["read"], spawns: "" });
-		manager.appendSessionInit({ systemPrompt: ["second"], task: "task", tools: ["read"], spawns: "" });
-		manager.appendMessage(assistantMessage("journal tail"));
-
-		const peek = await SessionManager.peekSessionInit(sessionFile, new LargeFileSessionStorage());
-		expect(peek?.cwd).toBe(manager.getCwd());
-		expect(peek?.init?.systemPrompt).toEqual(["second"]);
-	});
-
-	it("preserves non-file storage behavior", async () => {
-		const cwd = makeTempDir("@pi-peek-memory-");
-		const storage = new MemorySessionStorage();
-		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"), storage);
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
-		manager.appendSessionInit({ systemPrompt: ["first"], task: "task", tools: ["read"], spawns: "" });
-		manager.appendSessionInit({ systemPrompt: ["second"], task: "task", tools: ["read"], spawns: "" });
-		manager.appendMessage(assistantMessage("journal tail"));
-
-		const peek = await SessionManager.peekSessionInit(sessionFile, storage);
-		expect(peek?.cwd).toBe(manager.getCwd());
-		expect(peek?.init?.systemPrompt).toEqual(["second"]);
+		};
+		const first = { systemPrompt: ["first"], task: "t1", tools: ["read"], spawns: "" };
+		const { cwd, file } = await persistedSession([first, latest], owns ? storage : undefined);
+		// Latest init wins: the reviver must rebuild from the most recent contract.
+		expect(await SessionManager.peekSessionInit(file, storage)).toMatchObject({ cwd, init: latest });
 	});
 
 	it("returns init: null for a session file with no session_init (a main/legacy session)", async () => {
-		const cwd = makeTempDir("@pi-peek-legacy-");
-		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
-		const sessionFile = manager.getSessionFile();
-		if (!sessionFile) throw new Error("Expected a persisted session file path");
-		manager.appendMessage(assistantMessage("hi"));
-
-		const peek = await SessionManager.peekSessionInit(sessionFile);
-		expect(peek?.cwd).toBe(manager.getCwd());
-		expect(peek?.init).toBeNull();
+		const { cwd, file } = await persistedSession([]);
+		expect(await SessionManager.peekSessionInit(file)).toEqual({ cwd, init: null });
 	});
 
 	it("reads a legacy joined-string system prompt as one block", async () => {
-		const file = path.join(makeTempDir("@pi-peek-legacy-prompt-"), "legacy.jsonl");
-		const content = [
-			{ type: "session", version: 3, id: "legacy", timestamp: "2026-08-15T00:00:00.000Z", cwd: "/tmp" },
-			{
-				type: "session_init",
-				id: "legacy-init",
-				parentId: null,
-				timestamp: "2026-08-15T00:00:00.000Z",
-				systemPrompt: "base\n\nrules",
-				task: "task",
-				tools: [],
-			},
-		]
-			.map(entry => JSON.stringify(entry))
-			.join("\n");
-		await Bun.write(file, `${content}\n`);
-
-		const peek = await SessionManager.peekSessionInit(file);
-		expect(peek?.init?.systemPrompt).toEqual(["base\n\nrules"]);
+		const file = await writeJsonl([
+			{ type: "session", id: "legacy", cwd: "/tmp" },
+			{ type: "session_init", id: "init", systemPrompt: "base\n\nrules" },
+		]);
+		expect((await SessionManager.peekSessionInit(file))?.init?.systemPrompt).toEqual(["base\n\nrules"]);
 	});
 
-	it("returns null when the first entry is not a session header", async () => {
-		const file = path.join(makeTempDir("@pi-peek-invalid-header-"), "invalid.jsonl");
-		const content = [
-			{
-				type: "session_init",
-				id: "invalid-first",
-				parentId: null,
-				timestamp: "2026-08-15T00:00:00.000Z",
-				systemPrompt: "invalid",
-				task: "task",
-				tools: [],
-			},
-			{
-				type: "session",
-				version: 3,
-				id: "late-header",
-				timestamp: "2026-08-15T00:00:00.000Z",
-				cwd: "/wrong",
-			},
-			{
-				type: "session_init",
-				id: "late-init",
-				parentId: "late-header",
-				timestamp: "2026-08-15T00:00:00.000Z",
-				systemPrompt: "late",
-				task: "task",
-				tools: [],
-			},
-		]
-			.map(entry => JSON.stringify(entry))
-			.join("\n");
-		await Bun.write(file, `${content}\n`);
-
+	it("returns null when the first entry is not a session header, or the file cannot be read", async () => {
+		const file = await writeJsonl([
+			{ type: "session_init", id: "invalid-first", systemPrompt: "invalid" },
+			{ type: "session", id: "late-header", cwd: "/wrong" },
+			{ type: "session_init", id: "late-init", parentId: "late-header", systemPrompt: "late" },
+		]);
 		expect(await SessionManager.peekSessionInit(file)).toBeNull();
-		expect(await SessionManager.peekSessionInit(file, new LargeFileSessionStorage())).toBeNull();
+		expect(await SessionManager.peekSessionInit(file, largeFileStorage())).toBeNull();
+		expect(await SessionManager.peekSessionInit(path.join(tempDir(), "nope.jsonl"))).toBeNull();
 	});
-
-	it("returns null for a file that cannot be read", async () => {
-		const peek = await SessionManager.peekSessionInit(path.join(makeTempDir("@pi-peek-missing-"), "nope.jsonl"));
-		expect(peek).toBeNull();
-	});
+	it.each([
+		{ name: "buffered", storage: () => new FileSessionStorage() },
+		{ name: "streamed", storage: largeFileStorage },
+	])(
+		"normalizes legacy mounted permissions with current-field precedence on $name open and cold peek",
+		async ({ storage }) => {
+			for (const [init, mountedTools] of [
+				[{ mountedXdevTools: ["mcp__legacy_query"] }, ["mcp__legacy_query"]],
+				[{ mountedXdevTools: ["mcp__legacy_query"], mountedTools: ["mcp__current_query"] }, ["mcp__current_query"]],
+				[{ mountedXdevTools: ["mcp__legacy_query"], mountedTools: [] }, []],
+			] as const) {
+				const cwd = tempDir();
+				const file = await writeJsonl([
+					{ type: "session", id: crypto.randomUUID(), cwd, timestamp: new Date().toISOString() },
+					{ type: "session_init", id: "init", systemPrompt: ["base"], tools: ["read", "bash"], ...init },
+				]);
+				const peek = await SessionManager.peekSessionInit(file, storage());
+				expect(peek?.init).toMatchObject({ mountedTools });
+				expect(peek?.init).not.toHaveProperty("mountedXdevTools");
+				const manager = await SessionManager.open(file, path.dirname(file), storage(), {
+					suppressBreadcrumb: true,
+				});
+				managers.push(manager);
+				const loaded = manager.getEntries().find(entry => entry.type === "session_init");
+				expect(loaded).toMatchObject({ mountedTools });
+				expect(loaded).not.toHaveProperty("mountedXdevTools");
+			}
+		},
+	);
 });

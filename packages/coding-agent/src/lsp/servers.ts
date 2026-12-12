@@ -1,24 +1,28 @@
+import * as os from "node:os";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, normalizePathForComparison, pathIsWithinLexical } from "@oh-my-pi/pi-utils";
 import { throwIfAborted } from "../tools/tool-errors";
 import {
 	getActiveClients,
 	getActiveOrPendingClient,
 	getOrCreateClient,
 	isRustAnalyzerClient,
+	isTypeScriptLanguageServerClient,
+	listCargoManifests,
 	type LspServerStatus,
 	notifySaved,
+	reconcileOpenFilesFromDisk,
 	refreshFile,
+	refreshOpenFiles,
 	sendNotification,
 	sendRequest,
-	shutdownClientInstance,
+	shutdownClientServer,
 	syncContent,
 	WARMUP_TIMEOUT_MS,
 } from "./client";
-import { getServersForFile, hasRootMarkers, type LspConfig, loadConfig } from "./config";
-import { MUX_RESTART_METHOD } from "./mux/protocol";
+import { getConfig, getServersForFile, hasRootMarkers, type LspConfig, type LspSourcePolicy } from "./config";
 import type { LspClient, ServerConfig } from "./types";
-import { uriToFile } from "./utils";
+import { uriToFile } from "./uri";
 
 /**
  * LSP actions that do not mutate the workspace or language-server state.
@@ -57,9 +61,10 @@ export interface LspWarmupOptions {
 
 export function discoverStartupLspServers(
 	cwd: string,
+	sourcePolicy: LspSourcePolicy,
 	status: LspStartupServerInfo["status"] = "connecting",
 ): LspStartupServerInfo[] {
-	const config = loadConfig(cwd);
+	const config = getConfig(cwd, sourcePolicy);
 	return getLspServers(config).map(([name, serverConfig]) => ({
 		name,
 		status,
@@ -75,8 +80,12 @@ export function discoverStartupLspServers(
  * @param options - Optional callbacks for progress reporting
  * @returns Status of each server that was started
  */
-export async function warmupLspServers(cwd: string, options?: LspWarmupOptions): Promise<LspWarmupResult> {
-	const config = loadConfig(cwd);
+export async function warmupLspServers(
+	cwd: string,
+	sourcePolicy: LspSourcePolicy,
+	options?: LspWarmupOptions,
+): Promise<LspWarmupResult> {
+	const config = getConfig(cwd, sourcePolicy);
 	const servers: LspWarmupResult["servers"] = [];
 	const lspServers = getLspServers(config);
 
@@ -142,22 +151,10 @@ export async function syncFileContent(
 	signal?: AbortSignal,
 	createMissing = true,
 ): Promise<void> {
-	throwIfAborted(signal);
-	await Promise.allSettled(
-		servers.map(async ([_serverName, serverConfig]) => {
-			throwIfAborted(signal);
-			if (serverConfig.createClient) {
-				return;
-			}
-			const client = createMissing
-				? await getOrCreateClient(serverConfig, cwd, undefined, signal)
-				: await getActiveOrPendingClient(serverConfig, cwd, signal);
-			if (!client) return;
-			throwIfAborted(signal);
-			await syncContent(client, absolutePath, content, signal);
-		}),
-	);
-	throwIfAborted(signal);
+	await forEachServerClient(servers, cwd, signal, createMissing, absolutePath, async client => {
+		throwIfAborted(signal);
+		await syncContent(client, absolutePath, content, signal);
+	});
 }
 
 /**
@@ -175,6 +172,23 @@ export async function notifyFileSaved(
 	signal?: AbortSignal,
 	createMissing = true,
 ): Promise<void> {
+	await forEachServerClient(servers, cwd, signal, createMissing, absolutePath, client =>
+		notifySaved(client, absolutePath, signal),
+	);
+}
+
+/**
+ * Runs `action` on every LSP server's client, settling all of them: custom linters are
+ * skipped, and without `createMissing` only already running or starting clients are used.
+ */
+async function forEachServerClient(
+	servers: Array<[string, ServerConfig]>,
+	cwd: string,
+	signal: AbortSignal | undefined,
+	createMissing: boolean,
+	filePath: string,
+	action: (client: LspClient) => Promise<void>,
+): Promise<void> {
 	throwIfAborted(signal);
 	await Promise.allSettled(
 		servers.map(async ([_serverName, serverConfig]) => {
@@ -182,11 +196,12 @@ export async function notifyFileSaved(
 			if (serverConfig.createClient) {
 				return;
 			}
+			const serverCwd = getLspFileCwd(filePath, serverConfig, cwd);
 			const client = createMissing
-				? await getOrCreateClient(serverConfig, cwd, undefined, signal)
-				: await getActiveOrPendingClient(serverConfig, cwd, signal);
+				? await getOrCreateClient(serverConfig, serverCwd, undefined, signal)
+				: await getActiveOrPendingClient(serverConfig, serverCwd, signal);
 			if (!client) return;
-			await notifySaved(client, absolutePath, signal);
+			await action(client);
 		}),
 	);
 	throwIfAborted(signal);
@@ -235,7 +250,15 @@ export function findLspProjectRoot(filePath: string, rootMarkers: string[]): str
 /** Resolve every concrete tool target independently, never into an unrelated session checkout. */
 export function getLspFileCwd(filePath: string, config: ServerConfig, sessionCwd: string): string {
 	const root = findLspProjectRoot(filePath, config.rootMarkers) ?? findLspProjectRoot(filePath, [".git"]);
-	if (root) return root;
+	if (root) {
+		const normalizedRoot = normalizePathForComparison(root);
+		// Touching a dotfiles checkout must not make an unrelated server index home.
+		if (
+			!pathIsWithinLexical(normalizedRoot, normalizePathForComparison(os.homedir())) ||
+			normalizedRoot === normalizePathForComparison(sessionCwd)
+		)
+			return root;
+	}
 	const relative = path.relative(path.resolve(sessionCwd), path.resolve(filePath));
 	return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
 		? path.dirname(path.resolve(filePath))
@@ -347,44 +370,32 @@ export function reloadConfigurationParams(config: ServerConfig): { settings: Rec
 
 export async function reloadServer(client: LspClient, serverName: string, signal?: AbortSignal): Promise<string> {
 	throwIfAborted(signal);
+	await reconcileOpenFilesFromDisk(client, signal, undefined, "close");
 	if (isCsharpLspServer(serverName, client.config)) {
-		// didChangeConfiguration does not reload csharp-ls/MSBuild's project graph.
-		// Restart the process rooted at this file's workspace, not the session's
-		// main checkout. A mux detach alone would reuse the same stale graph.
 		const files = Array.from(client.openFiles.keys(), uriToFile);
-		if (client.proc.sharedMux) {
-			await sendNotification(client, MUX_RESTART_METHOD, undefined, signal);
-		}
-		if (!(await shutdownClientInstance(client))) {
-			throw new Error(`Failed to restart ${serverName} in ${client.cwd}: server process did not exit after kill`);
-		}
+		await restartServer(client, serverName);
 		throwIfAborted(signal);
 		const replacement = await getOrCreateClient(client.config, client.cwd, undefined, signal);
 		for (const file of files) await refreshFile(replacement, file, signal);
 		return `Restarted ${serverName} in ${client.cwd}`;
 	}
-	// Reconcile every open overlay with disk before asking the server to reload.
-	// A configuration notification alone does not invalidate tsgo/tsserver's
-	// cached dependency snapshots, so a target file can keep reporting errors
-	// from an exported signature that already changed on disk.
-	for (const uri of client.openFiles?.keys() ?? []) {
-		await refreshFile(client, uriToFile(uri), signal);
+	if (serverName === "typescript-language-server" || isTypeScriptLanguageServerClient(client)) {
+		// The wrapper can still acknowledge writes after its tsserver child dies.
+		// Replacing the wrapper, not refreshing its settings, recovers that child.
+		return restartServer(client, serverName);
 	}
-	// rust-analyzer exposes a real reload request. Only rust-analyzer implements
-	// it, so gate the request on the binary (or registered name) rather than
-	// probing every server: some servers (Roslyn) crash the whole process on an
-	// unknown method instead of replying with method-not-found — killing the
-	// server `lsp reload` was meant to refresh (issue #8571, dotnet/roslyn#84890).
-	// A caller cancel or tool timeout must propagate, never be mistaken for an
-	// unsupported method and swallowed into a bogus "Restarted" (issue #6369).
+	// Gate on the binary: some servers (Roslyn) crash on an unknown method (#8571).
 	if (isRustAnalyzerClient(client) || serverName === "rust-analyzer") {
+		// reloadWorkspace refreshes only the projects found at initialize; a new crate needs a restart.
+		const [initial, current] = await Promise.all([client.cargoManifests, listCargoManifests(client.cwd, signal)]);
+		if (initial === undefined || initial !== current) return restartServer(client, serverName);
 		try {
 			await sendRequest(client, "rust-analyzer/reloadWorkspace", undefined, signal);
 			return `Reloaded ${serverName}`;
 		} catch (err) {
+			// A cancel must propagate, never read as an unsupported method (#6369).
 			throwIfAborted(signal);
 			if (!isMethodNotFoundError(err)) throw err;
-			// Method not supported — fall through to the generic reload.
 		}
 	}
 	// workspace/didChangeConfiguration is a notification per spec; sending it
@@ -396,22 +407,16 @@ export async function reloadServer(client: LspClient, serverName: string, signal
 	} catch {
 		throwIfAborted(signal);
 		// The reload notification could not be delivered — the connection is
-		// wedged or the process already died. Tear the client down (removing it
-		// from the registry by identity and awaiting confirmed process exit) so
-		// the next request cold-starts a fresh client. A kill that never confirms
-		// exit is not a restart: surface the teardown failure truthfully.
-		//
-		// On a broker-shared link a per-session teardown only detaches this
-		// process while the wedged server keeps serving everyone else — ask the
-		// mux to kill the shared server first (best-effort; it also severs us).
-		if (client.proc.sharedMux) {
-			await sendNotification(client, MUX_RESTART_METHOD, undefined, AbortSignal.timeout(2_000)).catch(() => {});
-		}
-		if (!(await shutdownClientInstance(client))) {
-			throw new Error(`Failed to restart ${serverName}: server process did not exit after kill`);
-		}
-		return `Restarted ${serverName}`;
+		// wedged or the process already died. A restart must confirm teardown.
+		return restartServer(client, serverName);
 	}
-	await Promise.all(Array.from(client.openFiles.keys(), uri => refreshFile(client, uriToFile(uri), signal)));
+	await refreshOpenFiles(client, signal);
 	return `Reloaded ${serverName}`;
+}
+
+async function restartServer(client: LspClient, serverName: string): Promise<string> {
+	if (!(await shutdownClientServer(client))) {
+		throw new Error(`Failed to restart ${serverName}: server process did not exit after kill`);
+	}
+	return `Restarted ${serverName}`;
 }

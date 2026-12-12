@@ -1,18 +1,10 @@
 name: "Compose bazel cache config"
 description: >
-   Emits a bazelrc fragment using the cluster remote cache when credentials
-   are available. Hosted release jobs with an explicit scope restore a disk
-   cache; inputless callers without credentials build uncached.
-
-   Scoped v3 keys cover toolchain/build config and source separately. The
-   action-only profile excludes downloaded repositories/toolchains from the
-   archive and uses a distinct key. Restores fall back to the config prefix,
-   then scope+os+arch, then an optional sibling scope on the same runner image.
-   Bazel's content-addressed action keys safely reject stale entries. Only
-   main saves refreshed archives; tag/branch archives would consume the shared
-   quota without seeding other refs. Disk entries untouched for 14 days are
-   pruned, but repository-cache contents retain upstream archive mtimes and
-   must never be pruned file-by-file.
+   Emits a bazelrc fragment using the vmon node cache when available, the
+   configured cluster cache otherwise, or a scoped hosted disk cache.
+   Inputless hosted callers without credentials build uncached. Scoped v3
+   keys retain config/source separation and action-only profiles; only main
+   refreshes GitHub cache archives, and repository mtimes are never pruned.
 
 inputs:
    scope:
@@ -42,7 +34,7 @@ outputs:
       description: Whether a scoped hosted run on main needs to save a new exact-key archive
       value: ${{ steps.compose.outputs.save-needed }}
    remote:
-      description: Whether the shell probe selected the cluster remote cache
+      description: Whether the shell probe selected a remote cache
       value: ${{ steps.backend.outputs.remote }}
 
 runs:
@@ -68,14 +60,16 @@ runs:
                exit 1
                ;;
            esac
-           if [ -n "${BAZEL_REMOTE_USER:-}" ] || [ -n "${BAZEL_REMOTE_PASSWORD:-}" ]; then
+           if [ "${VMON_CI:-}" = 1 ] && [ -n "${VMON_CACHE_URL:-}" ]; then
+             remote=true
+           elif [ -n "${BAZEL_REMOTE_USER:-}" ] || [ -n "${BAZEL_REMOTE_PASSWORD:-}" ]; then
              if [ -z "${BAZEL_REMOTE_USER:-}" ] || [ -z "${BAZEL_REMOTE_PASSWORD:-}" ]; then
                echo "::error::BAZEL_REMOTE_USER and BAZEL_REMOTE_PASSWORD must both be set"
                exit 1
              fi
              remote=true
            elif [ -z "$CACHE_SCOPE" ]; then
-             echo "::notice title=Bazel cache::No cluster remote-cache credentials on this runner; building uncached."
+             echo "::notice title=Bazel cache::No remote cache on this runner; building uncached."
            fi
            key="bazel-disk-v3${profile}-${CACHE_SCOPE}-${{ runner.os }}-${{ runner.arch }}-$CONFIG_HASH-$SOURCE_HASH"
            prefix="bazel-disk-v3${profile}-${CACHE_SCOPE}-${{ runner.os }}-${{ runner.arch }}-$CONFIG_HASH-"
@@ -103,7 +97,6 @@ runs:
         if: steps.backend.outputs.remote != 'true' && inputs.scope != ''
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-           # Restore and save consume the same profile-specific path list.
            path: ${{ steps.backend.outputs.cache-paths }}
            key: ${{ steps.backend.outputs.cache-key }}
            restore-keys: |
@@ -125,26 +118,40 @@ runs:
            if [ "$REMOTE" != "true" ] && [ -n "$CACHE_SCOPE" ] && [ "$RESTORE_HIT" != "true" ] && [ "$ON_MAIN" = "true" ]; then
              save_needed=true
            fi
-
            rc="$RUNNER_TEMP/bazel-cache.rc"
            if [ "$REMOTE" = "true" ]; then
-             # Mask credentials before --announce_rc can print remote_header.
-             raw_auth="${BAZEL_REMOTE_USER}:${BAZEL_REMOTE_PASSWORD}"
-             auth="$(printf %s "$raw_auth" | base64 | tr -d '\n')"
-             echo "::add-mask::$raw_auth"
-             echo "::add-mask::$auth"
-             {
-               # The PVC lives outside HOME; pods use a per-job output root.
-               echo "startup --output_user_root=$RUNNER_TEMP/bazel-root"
-               echo "common --config=ci"
-               echo "common --repository_cache=/opt/bazel-repo-cache"
-               echo "common --repo_env=OMP_XWIN_CACHE_DIR=/opt/bazel-repo-cache/xwin"
-               echo "common --config=cache-rw"
-               echo "common --remote_cache=grpcs://bazel-remote.bazel-cache.svc.cluster.local:9092"
-               echo "common --tls_certificate=infra/bazel-remote/ca.crt"
-               echo "common --remote_header='authorization=Basic ${auth}'"
-               echo "common --remote_download_toplevel"
-             } > "$rc"
+             case "${GITHUB_EVENT_NAME:-}" in
+               pull_request*) mode=cache-ro ;;
+               *) mode=cache-rw ;;
+             esac
+             if [ "${VMON_CI:-}" = 1 ] && [ -n "${VMON_CACHE_URL:-}" ]; then
+               echo "::add-mask::$VMON_CACHE_URL"
+               {
+                 echo "startup --output_user_root=$RUNNER_TEMP/bazel-root"
+                 echo "common --config=ci"
+                 echo "common --repository_cache=/opt/bazel-repo-cache"
+                 echo "common --repo_env=OMP_XWIN_CACHE_DIR=/opt/bazel-repo-cache/xwin"
+                 echo "common --config=${mode}"
+                 echo "common --remote_cache=${VMON_CACHE_URL%/}/bazel"
+               } > "$rc"
+               echo "::notice title=Bazel cache::Using the vmon node's Bazel cache (${mode})."
+             else
+               raw_auth="${BAZEL_REMOTE_USER}:${BAZEL_REMOTE_PASSWORD}"
+               auth="$(printf %s "$raw_auth" | base64 | tr -d '\n')"
+               echo "::add-mask::$raw_auth"
+               echo "::add-mask::$auth"
+               {
+                 echo "startup --output_user_root=$RUNNER_TEMP/bazel-root"
+                 echo "common --config=ci"
+                 echo "common --repository_cache=/opt/bazel-repo-cache"
+                 echo "common --repo_env=OMP_XWIN_CACHE_DIR=/opt/bazel-repo-cache/xwin"
+                 echo "common --config=${mode}"
+                 echo "common --remote_cache=grpcs://bazel-remote.bazel-cache.svc.cluster.local:9092"
+                 echo "common --tls_certificate=infra/bazel-remote/ca.crt"
+                 echo "common --remote_header='authorization=Basic ${auth}'"
+                 echo "common --remote_download_toplevel"
+               } > "$rc"
+             fi
            elif [ -n "$CACHE_SCOPE" ]; then
              mkdir -p "$HOME/.cache/omp-bazel-disk" "$HOME/.cache/omp-bazel-repo"
              # Repository contents keep archive mtimes; prune only disk actions.
@@ -154,6 +161,13 @@ runs:
                echo "common --disk_cache=$HOME/.cache/omp-bazel-disk"
                echo "common --repository_cache=$HOME/.cache/omp-bazel-repo"
              } > "$rc"
+           elif [ "${VMON_CI:-}" = 1 ]; then
+             {
+               echo "common --config=ci"
+               echo "common --repository_cache=/opt/bazel-repo-cache"
+               echo "common --repo_env=OMP_XWIN_CACHE_DIR=/opt/bazel-repo-cache/xwin"
+             } > "$rc"
+             echo "::warning title=Bazel cache::The vmon node serves no remote cache."
            else
              echo "common --config=ci" > "$rc"
            fi

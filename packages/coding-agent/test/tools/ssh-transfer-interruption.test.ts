@@ -32,7 +32,7 @@ function invocation(script: string) {
 function session(manager?: AsyncJobManager): ToolSession {
 	return {
 		cwd: directory,
-		settings: Settings.isolated({ "async.enabled": true }),
+		settings: Settings.isolated({}),
 		asyncJobManager: manager,
 		getAgentId: () => "Main",
 		getAgentScopeId: () => "interrupted-transfer",

@@ -1,4 +1,4 @@
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import type { AdbUiBounds, AdbUiElement, AdbUiObservation } from "./ui-types";
 
 function contains(bounds: AdbUiBounds, x: number, y: number): boolean {

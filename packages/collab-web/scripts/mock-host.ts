@@ -9,7 +9,14 @@
  * of the fixture JSONL — exactly the frames a real `omp /collab` host emits.
  */
 
-import type { AgentSnapshot, HostFrame, SessionEntry, SessionState, WireFrame } from "@oh-my-pi/pi-wire";
+import type {
+	AgentSnapshot,
+	GuestFrame,
+	HostFrame,
+	SessionEntry,
+	SessionState,
+	TranscriptFileIdentity,
+} from "@oh-my-pi/pi-wire";
 import { generateRoomKey, importRoomKey, open, seal } from "../src/lib/codec";
 import { COLLAB_PROTO, formatCollabLink, generateRoomId, packEnvelope, unpackEnvelope } from "../src/lib/link";
 import {
@@ -23,30 +30,13 @@ import {
 	type ScriptedStep,
 	subagentTranscriptJsonl,
 } from "./fixture";
-import { startLocalRelay } from "./local-relay";
+import { parsePortFlag, startLocalRelay } from "./local-relay";
 
-const DEFAULT_PORT = 7466;
 const STEP_INTERVAL_MS = 40;
 const TICK_INTERVAL_MS = 2_000;
 const AGENTS_SNAPSHOT_EVERY = 5;
 
-function parsePort(argv: string[]): number {
-	let raw: string | undefined;
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === "--port") raw = argv[i + 1];
-		else if (arg.startsWith("--port=")) raw = arg.slice("--port=".length);
-	}
-	if (raw === undefined) return DEFAULT_PORT;
-	const port = Number(raw);
-	if (!Number.isInteger(port) || port < 1 || port > 65_535) {
-		console.error(`mock-host: invalid --port ${raw}`);
-		process.exit(1);
-	}
-	return port;
-}
-
-const port = parsePort(Bun.argv.slice(2));
+const port = parsePortFlag(Bun.argv.slice(2), "mock-host", 1);
 const relay = startLocalRelay(port);
 const roomId = generateRoomId();
 const rawKey = generateRoomKey();
@@ -99,6 +89,7 @@ function buildState(): SessionState {
 	const tokens = 51_000 + entries.length * 120;
 	return {
 		isStreaming: streaming,
+		isRunActive: streaming || replayTimer !== null || replayQueue.length > 0,
 		queuedMessageCount: queuedPrompts,
 		sessionName: fixtureHeader.title,
 		cwd: fixtureHeader.cwd,
@@ -106,6 +97,7 @@ function buildState(): SessionState {
 		thinkingLevel: configuredThinkingLevel === "auto" ? "medium" : configuredThinkingLevel,
 		configuredThinkingLevel,
 		availableThinkingLevels: ["off", "auto", "low", "medium", "high"],
+		continueShortcuts: [".", "c"],
 		contextUsage: {
 			tokens,
 			contextWindow: fixtureModel.contextWindow,
@@ -245,15 +237,29 @@ function handleAgentCmd(cmd: string, agentId: string, fromPeer: number): void {
 	notice("info", `${peerName(fromPeer)} sent agent-cmd ${cmd} → ${agentId}`);
 }
 
-function handleFetchTranscript(reqId: number, fromByte: number, fromPeer: number): void {
+function handleFetchTranscript(
+	reqId: number,
+	fromByte: number,
+	atRecordStart: boolean,
+	lastFile: TranscriptFileIdentity | undefined,
+	fromPeer: number,
+): void {
 	const total = transcriptBytes.byteLength;
+	// The fixture is an in-memory transcript: it reports no filesystem identity values.
+	if (
+		(lastFile && Object.values(lastFile).some(value => value !== undefined)) ||
+		(atRecordStart && fromByte > 0 && fromByte <= total && transcriptBytes[fromByte - 1] !== 0x0a)
+	) {
+		sendFrame({ t: "transcript", reqId, text: "", newSize: 0 }, fromPeer);
+		return;
+	}
 	const start = Math.max(0, Math.min(fromByte, total));
 	const text = start >= total ? "" : transcriptDecoder.decode(transcriptBytes.subarray(start));
 	// We always serve to EOF, so the next offset base is the full size.
-	sendFrame({ t: "transcript", reqId, text, newSize: total }, fromPeer);
+	sendFrame({ t: "transcript", reqId, text, newSize: total, file: {} }, fromPeer);
 }
 
-function handleFrame(frame: WireFrame, fromPeer: number): void {
+function handleFrame(frame: GuestFrame, fromPeer: number): void {
 	switch (frame.t) {
 		case "hello":
 			handleHello(frame.name, frame.proto, fromPeer);
@@ -264,11 +270,30 @@ function handleFrame(frame: WireFrame, fromPeer: number): void {
 		case "abort":
 			handleAbort(fromPeer);
 			break;
+		case "resume":
+			cancelReplay();
+			startReplay();
+			break;
+		case "deliver-queue":
+			if (streaming && queuedPrompts > 0) {
+				cancelReplay();
+				queuedPrompts--;
+				startReplay();
+			}
+			break;
 		case "agent-cmd":
 			handleAgentCmd(frame.cmd, frame.agentId, fromPeer);
 			break;
 		case "fetch-transcript":
-			handleFetchTranscript(frame.reqId, frame.fromByte, fromPeer);
+			handleFetchTranscript(frame.reqId, frame.fromByte, frame.atRecordStart === true, frame.file, fromPeer);
+			break;
+		case "model-list":
+			sendFrame({ t: "model-list", models: [fixtureModel] }, fromPeer);
+			break;
+		case "model-change":
+			if (frame.provider !== fixtureModel.provider || frame.id !== fixtureModel.id) {
+				sendFrame({ t: "error", message: `Model not found: ${frame.provider}/${frame.id}` }, fromPeer);
+			} else broadcastState();
 			break;
 		case "thinking-change":
 			if (["off", "auto", "low", "medium", "high"].includes(frame.level)) {
@@ -317,7 +342,7 @@ ws.onmessage = event => {
 	recvChain = recvChain
 		.then(async () => {
 			const frame = await open(key, envelope.payload);
-			handleFrame(frame, envelope.peerId);
+			handleFrame(frame as GuestFrame, envelope.peerId);
 		})
 		.catch((err: unknown) => {
 			console.error("mock-host: dropping undecryptable frame:", err);

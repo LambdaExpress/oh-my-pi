@@ -3,23 +3,23 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type ExtensionRunner, ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
-import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { ExtensionRunner, ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
+import { ExtensionRuntime } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as connectionManager from "@oh-my-pi/pi-coding-agent/ssh/connection-manager";
 import * as fileTransfer from "@oh-my-pi/pi-coding-agent/ssh/file-transfer";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { type SSHToolDetails, SshTool } from "@oh-my-pi/pi-coding-agent/tools/ssh";
 import { Snowflake } from "@oh-my-pi/pi-utils";
+import { noopContextActions, noopExtensionActions } from "../helpers/sdk-bare-session";
 
 // Fixed SSH filesystem reads pass the production read gate. Mutations and
 // arbitrary SSH commands still require exec approval before any transfer.
 const BASE_SETTINGS = {
-	"async.enabled": false,
-	"bash.autoBackground.enabled": false,
+	"tools.commands": false,
 	"bashInterceptor.enabled": false,
 } as const;
 
@@ -27,40 +27,41 @@ const APPROVAL_RE = /requires approval but no interactive UI available/;
 
 describe("SSH read and exec boundaries through the production approval wrapper", () => {
 	let tempDir: string;
-	let session: AgentSession;
+	let tools: Tool[];
+	let cwd: string;
+	let settings: Settings;
+	let session: ToolSession;
+	let sessionManager: SessionManager;
+	let authStorage: AuthStorage;
+	let modelRegistry: ModelRegistry;
+	let runner: ExtensionRunner;
 
 	beforeAll(async () => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-ssh-approval-${Snowflake.next()}-`));
-		const cwd = path.join(tempDir, "cwd");
+		cwd = path.join(tempDir, "cwd");
 		fs.mkdirSync(cwd, { recursive: true });
 		fs.writeFileSync(path.join(cwd, "local.txt"), "hello-local\n");
-		const sessionManager = SessionManager.create(cwd, path.join(tempDir, "sessions"));
-		const created = await createAgentSession({
+		settings = Settings.isolated(BASE_SETTINGS);
+		sessionManager = SessionManager.inMemory(cwd);
+		authStorage = await AuthStorage.create(path.join(tempDir, "testauth.db"));
+		modelRegistry = new ModelRegistry(authStorage);
+		runner = new ExtensionRunner([], new ExtensionRuntime(), cwd, sessionManager, modelRegistry, undefined, settings);
+		runner.initialize(noopExtensionActions(), noopContextActions());
+		session = {
 			cwd,
-			agentDir: tempDir,
-			sessionManager,
-			settings: Settings.isolated(BASE_SETTINGS),
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			disableExtensionDiscovery: true,
-			skills: [],
-			contextFiles: [],
-			workspaceTree: { rootPath: cwd, rendered: ".\n", truncated: false, totalLines: 1, agentsMdFiles: [] },
-			promptTemplates: [],
-			slashCommands: [],
-			enableMCP: false,
-			enableLsp: false,
-			toolNames: ["read", "grep", "glob", "write", "edit"],
-		});
-		session = created.session;
+			hasUI: false,
+			settings,
+			getSessionFile: () => sessionManager.getSessionFile() ?? null,
+			getSessionId: () => sessionManager.getSessionId(),
+			getSessionSpawns: () => "*",
+		};
+		tools = await createTools(session, ["read", "grep", "glob", "write", "edit"]);
 	});
 
 	afterAll(async () => {
-		await session.dispose();
-		try {
-			fs.rmSync(tempDir, { recursive: true, force: true });
-		} catch {
-			// best-effort cleanup; the OS reclaims the temp dir
-		}
+		await sessionManager.close();
+		authStorage.close();
+		await fs.promises.rm(tempDir, { recursive: true, force: true });
 	});
 
 	afterEach(() => {
@@ -68,15 +69,22 @@ describe("SSH read and exec boundaries through the production approval wrapper",
 	});
 
 	function tool(name: "read" | "grep" | "glob" | "write" | "edit") {
-		const found = session.getToolByName(name);
+		const found = tools.find(candidate => candidate.name === name);
 		if (!found) throw new Error(`Expected ${name} tool`);
-		return found;
+		return new ExtensionToolWrapper(found, runner);
 	}
 
 	function ctx(approvalMode: "always-ask" | "write"): AgentToolContext {
+		settings.set("tools.approvalMode", approvalMode);
 		return {
-			settings: Settings.isolated({ ...BASE_SETTINGS, "tools.approvalMode": approvalMode }),
-		} as AgentToolContext;
+			sessionManager,
+			modelRegistry,
+			settings,
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+		};
 	}
 
 	it("read: fixed SSH and local reads run at read tier", async () => {
@@ -133,21 +141,9 @@ describe("SSH read and exec boundaries through the production approval wrapper",
 
 	it("arbitrary SSH commands remain exec-gated before host probing", async () => {
 		const probe = vi.spyOn(connectionManager, "ensureHostInfo").mockRejectedValue(new Error("must not probe"));
-		const toolSession: ToolSession = {
-			cwd: tempDir,
-			hasUI: false,
-			settings: Settings.isolated(BASE_SETTINGS),
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-		};
-		const runner = {
-			consumeToolCallEmitted: () => false,
-			hasHandlers: () => false,
-			hasUI: () => false,
-		} as unknown as ExtensionRunner;
 		const ssh = new ExtensionToolWrapper<SshTool["parameters"], SSHToolDetails>(
 			new SshTool(
-				toolSession,
+				session,
 				["fixture"],
 				new Map([["fixture", { name: "fixture", host: "fixture.invalid" }]]),
 				"fixture",

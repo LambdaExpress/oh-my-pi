@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -6,8 +6,8 @@ import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import type { LspClient, ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
-import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/utils";
-import type { LspToolDetails } from "@oh-my-pi/pi-tui/tools/lsp";
+import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
+import type { LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -193,7 +193,12 @@ function answerInitialize(message: RpcMessage, srv: FakeLspServer): void {
 }
 
 describe("lsp cold-start retries", () => {
+	let sharedLsp: { release(): void };
+	beforeEach(() => {
+		sharedLsp = lspClient.holdSharedLsp(false);
+	});
 	afterEach(() => {
+		sharedLsp.release();
 		vi.restoreAllMocks();
 	});
 

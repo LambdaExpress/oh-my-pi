@@ -3,7 +3,7 @@ name = "omp-shell"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Tauri desktop host for the omp headless core engine"
+description = "Tauri desktop host for the omp RPC engine and local collab control plane"
 
 # Self-contained workspace root: do NOT join the repo root workspace
 # (Tauri's dependency tree would drag `check:rs` and its strict clippy gate).

@@ -12,15 +12,23 @@
  * Usage: `installInMemoryRelay()` in `beforeAll`/`beforeEach`,
  * `uninstallInMemoryRelay()` in the matching `afterAll`/`afterEach`.
  */
+import { type Mock, spyOn } from "bun:test";
+import * as os from "node:os";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { rewriteEnvelopePeer, unpackEnvelope } from "@oh-my-pi/pi-coding-agent/collab/protocol";
+import { getModelDbPath, refreshDirsFromEnv, TempDir } from "@oh-my-pi/pi-utils";
 
 /** Active relay the fake transport routes through; set between install/uninstall. */
 let activeRelay: InMemoryRelay | null = null;
 
-/** Pristine constructor captured before any test swaps it. */
+/** Pristine constructor and home directory captured before any test swaps them. */
 const RealWebSocket = globalThis.WebSocket;
+const RealHomedir = os.homedir();
 
-export class FakeWebSocket {
+let relayHomeDir: TempDir | null = null;
+let relayHomedirSpy: Mock<typeof os.homedir> | null = null;
+
+export class FakeWebSocket extends EventTarget {
 	static readonly CONNECTING = 0;
 	static readonly OPEN = 1;
 	static readonly CLOSING = 2;
@@ -37,9 +45,9 @@ export class FakeWebSocket {
 	onerror: (() => void) | null = null;
 	onclose: ((event: { code: number; reason: string }) => void) | null = null;
 	readonly #relay: InMemoryRelay;
-	readonly #pongListeners: Array<() => void> = [];
 
 	constructor(url: string) {
+		super();
 		const relay = activeRelay;
 		if (!relay) throw new Error("FakeWebSocket: no active in-memory relay");
 		this.#relay = relay;
@@ -62,16 +70,10 @@ export class FakeWebSocket {
 		this.#relay.forward(this, bytes);
 	}
 
-	addEventListener(type: string, listener: () => void): void {
-		if (type === "pong") this.#pongListeners.push(listener);
-	}
-
 	/** The relay answers every ping, as a live one does. */
 	ping(): void {
 		if (this.readyState !== FakeWebSocket.OPEN) return;
-		queueMicrotask(() => {
-			for (const listener of this.#pongListeners) listener();
-		});
+		queueMicrotask(() => this.dispatchEvent(new Event("pong")));
 	}
 
 	terminate(): void {
@@ -82,14 +84,25 @@ export class FakeWebSocket {
 		if (this.readyState === FakeWebSocket.CLOSED) return;
 		this.readyState = FakeWebSocket.CLOSED;
 		this.#relay.disconnect(this);
-		queueMicrotask(() => this.onclose?.({ code: 1000, reason: "closed" }));
+		this.#dispatchClose(1000, "closed");
 	}
 
 	/** Relay-initiated close with a fatal code, as when the room disappears. */
 	closeFatal(): void {
 		if (this.readyState === FakeWebSocket.CLOSED) return;
 		this.readyState = FakeWebSocket.CLOSED;
-		queueMicrotask(() => this.onclose?.({ code: 4001, reason: "room closed" }));
+		this.#dispatchClose(4001, "room closed");
+	}
+
+	#dispatchClose(code: number, reason: string): void {
+		const event = new CloseEvent("close", { code, reason });
+		queueMicrotask(() => {
+			try {
+				this.onclose?.(event);
+			} finally {
+				this.dispatchEvent(event);
+			}
+		});
 	}
 
 	/** Relay → this socket: a binary frame, delivered as ArrayBuffer (binaryType "arraybuffer"). */
@@ -155,21 +168,57 @@ export class InMemoryRelay {
 }
 
 /**
- * Create a fresh relay and route `new WebSocket(...)` through it.
+ * Redirect an unmocked `os.homedir()` / `getConfigRootDir()` into a temporary
+ * directory. Suites that stand up a real `Bun.serve` relay instead of
+ * {@link installInMemoryRelay} call this directly and pair it with
+ * {@link uninstallTestCollabHome}.
+ */
+export function installTestCollabHome(): void {
+	if (os.homedir() === RealHomedir) {
+		relayHomeDir ??= TempDir.createSync("omp-relay-home-");
+		relayHomedirSpy ??= spyOn(os, "homedir").mockReturnValue(relayHomeDir.path());
+		refreshDirsFromEnv();
+	}
+}
+
+/**
+ * Restore `os.homedir()` and remove any temporary home directory created by
+ * {@link installTestCollabHome} or {@link installInMemoryRelay}.
+ */
+export function uninstallTestCollabHome(): void {
+	const homeDir = relayHomeDir;
+	const homedirSpy = relayHomedirSpy;
+	if (homeDir) closeModelCache(getModelDbPath());
+	relayHomeDir = null;
+	relayHomedirSpy = null;
+	if (homedirSpy) {
+		homedirSpy.mockRestore();
+		refreshDirsFromEnv();
+	}
+	homeDir?.removeSync();
+}
+
+/**
+ * Create a fresh relay, isolate `os.homedir()` / `getConfigRootDir()` into a
+ * temporary directory unless the caller already redirected `os.homedir()`, and
+ * route `new WebSocket(...)` through the relay.
  * Pair with {@link uninstallInMemoryRelay} in the matching after-hook.
  */
 export function installInMemoryRelay(): InMemoryRelay {
+	installTestCollabHome();
 	activeRelay = new InMemoryRelay();
 	globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
 	return activeRelay;
 }
 
 /**
- * Restore the real WebSocket constructor and drop the active relay. Sockets
- * already constructed keep their own relay reference, so in-flight teardown
- * (e.g. `host.stop()`) still works after uninstall.
+ * Restore the real WebSocket constructor, drop the active relay, and remove
+ * any temporary home directory installed by {@link installInMemoryRelay}.
+ * Stop active `CollabHost` / `CollabGuestLink` instances before calling so IPC
+ * sockets and replica files close before the temporary home is deleted.
  */
 export function uninstallInMemoryRelay(): void {
 	globalThis.WebSocket = RealWebSocket;
 	activeRelay = null;
+	uninstallTestCollabHome();
 }

@@ -1,24 +1,28 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getThemeByName, initTheme, type Theme } from "@oh-my-pi/pi-tui/theme";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ReadToolDetails, ReadTruncationStats } from "@oh-my-pi/pi-tui/tools/read";
-import { formatTruncationMetaNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
+import type { ReadToolDetails, ReadTruncationStats } from "@oh-my-pi/pi-coding-agent/tools/details/read";
+import { formatTruncationMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { readToolRenderer } from "@oh-my-pi/pi-tui/tools/read";
+import { printRows } from "../../src/ui/print-rows";
+import { ToolBlock } from "../../src/ui/transcript/tool-block";
+import { artifactSession } from "../helpers/Ucodingagen5";
+import { toolCall, toolText } from "../helpers/tool-text";
+import { spillUrl } from "@oh-my-pi/pi-utils";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 function textOutput(result: AgentToolResult<ReadToolDetails>): string {
-	return result.content
-		.filter(block => block.type === "text")
-		.map(block => block.text)
-		.join("\n");
+	return result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
 
 function persistedResult(result: AgentToolResult<ReadToolDetails>): AgentToolResult<ReadToolDetails> {
@@ -32,32 +36,15 @@ describe("read truncation metadata", () => {
 	let root: string;
 	let session: ToolSession;
 	let tool: ReadTool;
-	let uiTheme: Theme;
-
-	beforeAll(async () => {
-		await initTheme(false, undefined, undefined, "dark", "light");
-		const theme = await getThemeByName("dark");
-		if (!theme) throw new Error("Expected dark theme");
-		uiTheme = theme;
-	});
 
 	beforeEach(async () => {
 		root = await fs.mkdtemp(path.join(os.tmpdir(), "read-truncation-metadata-"));
-		const getArtifactsDir = () => path.join(root, "artifacts");
-		session = {
-			cwd: root,
-			hasUI: false,
-			getSessionFile: () => path.join(root, "session.jsonl"),
-			getSessionSpawns: () => "*",
-			getArtifactsDir,
-			localProtocolOptions: { getArtifactsDir },
-			settings: Settings.isolated({
-				"read.summarize.enabled": false,
-				"edit.mode": "hashline",
-				readLineNumbers: true,
-				"tools.outputMaxColumns": 0,
-			}),
-		};
+		session = artifactSession(root, {
+			"read.summarize.enabled": false,
+			"edit.mode": "hashline",
+			readLineNumbers: true,
+			"tools.outputMaxColumns": 0,
+		});
 		tool = new ReadTool(session);
 	});
 
@@ -70,7 +57,7 @@ describe("read truncation metadata", () => {
 		await Bun.write(path.join(root, "bytes.txt"), lines.join("\n"));
 
 		const result = persistedResult(await tool.execute("local-bytes", { path: "bytes.txt:raw:1-100" }));
-		const expectedBody = lines.slice(0, 49).join("\n");
+		const expectedBody = `${lines.slice(0, 49).join("\n")}\n`;
 		expect(textOutput(result)).toBe(expectedBody);
 		expect(result.details?.displayContent?.text).toBe(expectedBody);
 		expect(result.details?.truncation).toMatchObject({
@@ -79,17 +66,14 @@ describe("read truncation metadata", () => {
 			totalLines: 100,
 			totalBytes: Buffer.byteLength(lines.join("\n")),
 			outputLines: 49,
-			outputBytes: Buffer.byteLength(expectedBody),
+			outputBytes: Buffer.byteLength(lines.slice(0, 49).join("\n")),
 			firstLineExceedsLimit: false,
 			lastLinePartial: false,
 		} satisfies ReadTruncationStats);
-		expect(result.details?.meta?.truncation).toMatchObject({
-			shownRange: { start: 1, end: 49 },
-			nextOffset: 50,
-		});
 		const meta = result.details?.meta?.truncation;
 		if (!meta) throw new Error("Expected continuation metadata");
-		expect(formatTruncationMetaNotice(meta)).toContain("Use :50 to continue");
+		expect(meta).toMatchObject({ shownRange: { start: 1, end: 49 }, nextOffset: 50 });
+		expect(formatTruncationMetaNotice(meta)).toContain("Use :50- to continue");
 	});
 
 	it("does not turn an oversized local first line into an editable partial hashline", async () => {
@@ -103,16 +87,17 @@ describe("read truncation metadata", () => {
 			firstLineExceedsLimit: true,
 			lastLinePartial: false,
 			totalBytes: DEFAULT_MAX_BYTES + 1,
-			outputBytes: DEFAULT_MAX_BYTES,
 		});
+		// The budget reserves row-prefix bytes, so the preview stops at or below the shared cap.
+		expect(result.details?.truncation?.outputBytes).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
 		expect(result.details?.meta?.truncation).toMatchObject({ partialLine: true, shownRange: { start: 1, end: 1 } });
 		expect(result.details?.meta?.truncation?.nextOffset).toBeUndefined();
 	});
 
 	it("retains the partial UTF-8 preview and oversized-line warning for streamed artifact reads", async () => {
 		const line = "é".repeat(36_000);
-		await Bun.write(path.join(root, "artifacts", "0.read.log"), `before\n${line}\nafter`);
-		const result = persistedResult(await tool.execute("artifact-line", { path: "artifact://0:raw:2-2" }));
+		await Bun.write(resolveLocalUrlToPath("local://0.log", session.localProtocolOptions!), `before\n${line}\nafter`);
+		const result = persistedResult(await tool.execute("artifact-line", { path: "local://0.log:raw:2-2" }));
 		const preview = line.slice(0, DEFAULT_MAX_BYTES / 2);
 
 		expect(textOutput(result)).toBe(preview);
@@ -130,22 +115,18 @@ describe("read truncation metadata", () => {
 			outputBytes: Buffer.byteLength(preview),
 		});
 		expect(result.details?.meta?.truncation?.nextOffset).toBeUndefined();
+		const rendered = toolText({ name: "read", args: { path: "local://0.log:raw:2-2" }, result, width: 100 });
+		expect(rendered).toContain("First line exceeds");
+		expect(rendered).not.toContain("Showing 0 of");
 	});
 
 	it("preserves the in-memory line cap and rendering of legacy metadata with or without display content", async () => {
-		const lines = Array.from(
-			{ length: DEFAULT_MAX_LINES + 5 },
-			(_, index) => `row-${String(index + 1).padStart(4, "0")}`,
-		);
+		const lines = Array.from({ length: DEFAULT_MAX_LINES + 5 }, (_, i) => `row-${String(i + 1).padStart(4, "0")}`);
 		await writeArchive(path.join(root, "rows.zip"), "zip", [["rows.txt", lines.join("\n")]]);
 		const result = persistedResult(await tool.execute("archive-lines", { path: "rows.zip:rows.txt" }));
 		const displayBody = lines.slice(0, DEFAULT_MAX_LINES).join("\n");
-		expect(textOutput(result)).toBe(
-			lines
-				.slice(0, DEFAULT_MAX_LINES)
-				.map((line, index) => `${index + 1}|${line}`)
-				.join("\n"),
-		);
+		const shown = lines.slice(0, DEFAULT_MAX_LINES);
+		expect(textOutput(result)).toBe(shown.map((line, index) => `${index + 1}|${line}`).join("\n"));
 		expect(result.details?.displayContent?.text).toBe(displayBody);
 		expect(result.details?.truncation).toMatchObject({
 			truncatedBy: "lines",
@@ -172,32 +153,52 @@ describe("read truncation metadata", () => {
 						details: { ...details, truncation: { ...details.truncation, content: displayBody } },
 					}),
 				);
-				const options = { expanded, isPartial: false };
-				const args = { path: "rows.zip:rows.txt" };
-				const current = readToolRenderer.renderResult({ ...result, details }, options, uiTheme, args).render(100);
-				const previous = readToolRenderer.renderResult(legacy, options, uiTheme, args).render(100);
-				expect(current).toEqual(previous);
+				const rows = (card: AgentToolResult<ReadToolDetails>) => {
+					const call = toolCall({ name: "read", args: { path: "rows.zip:rows.txt" }, result: card, expanded });
+					return printRows(() => ToolBlock({ call }), 100);
+				};
+				const current = rows({ ...result, details });
+				expect(current).toEqual(rows(legacy));
 				expect(current.map(line => Bun.stripANSI(line)).join("\n")).toContain("row-0001");
 			}
 		}
 	});
 
-	it("keeps in-memory oversized-first-line metadata even when no complete source line fits", async () => {
+	it("accounts for an in-memory partial first line and preserves the complete raw source", async () => {
 		const line = "x".repeat(DEFAULT_MAX_BYTES + 1);
-		await writeArchive(path.join(root, "wide.zip"), "zip", [["wide.txt", `${line}\nlast`]]);
+		const source = `${line}\nlast`;
+		await writeArchive(path.join(root, "wide.zip"), "zip", [["wide.txt", source]]);
 		const result = persistedResult(await tool.execute("archive-wide", { path: "wide.zip:wide.txt:raw" }));
 
-		expect(textOutput(result)).toBe(line.slice(0, DEFAULT_MAX_BYTES));
-		expect(result.details?.displayContent?.text).toBe(line.slice(0, DEFAULT_MAX_BYTES));
+		const preview = textOutput(result);
+		expect(preview).toBe(line.slice(0, DEFAULT_MAX_BYTES));
+		expect(result.details?.displayContent?.text).toBe(preview);
 		expect(result.details?.truncation).toMatchObject({
 			firstLineExceedsLimit: true,
 			lastLinePartial: false,
 			totalLines: 2,
-			totalBytes: DEFAULT_MAX_BYTES + 6,
-			outputLines: 0,
-			outputBytes: 0,
+			totalBytes: Buffer.byteLength(source),
+			outputLines: preview.split("\n").length,
+			outputBytes: Buffer.byteLength(preview),
 		});
-		expect(result.details?.meta?.truncation).toMatchObject({ partialLine: true, shownRange: { start: 1, end: 1 } });
+		const meta = result.details?.meta?.truncation;
+		expect(meta).toMatchObject({
+			partialLine: true,
+			shownRange: { start: 1, end: 1 },
+			outputLines: preview.split("\n").length,
+			outputBytes: Buffer.byteLength(preview),
+		});
+		expect(meta?.nextOffset).toBeUndefined();
+		const artifactId = meta?.artifactId;
+		if (!artifactId) throw new Error("expected complete in-memory raw source artifact");
+		expect(result.details?.meta?.artifactError).toBeUndefined();
+		expect(await Bun.file(resolveLocalUrlToPath(spillUrl(artifactId), session.localProtocolOptions!)).text()).toBe(
+			source,
+		);
+		const recovered = await tool.execute("archive-wide-recovery", {
+			path: `${spillUrl(artifactId)}:raw:1-${DEFAULT_MAX_LINES}`,
+		});
+		expect(textOutput(recovered)).toBe(source);
 	});
 
 	it.each(["directory", "archive", "sqlite"] as const)(
@@ -205,10 +206,7 @@ describe("read truncation metadata", () => {
 		async kind => {
 			// SQLite bounds each rendered row to 120 columns; 450 names cross the byte cap
 			// without hitting its separate 500-table cap. Other listings keep the full names.
-			const names = Array.from(
-				{ length: 450 },
-				(_, index) => `item-${String(index).padStart(4, "0")}-${"x".repeat(110)}`,
-			);
+			const names = Array.from({ length: 450 }, (_, i) => `item-${String(i).padStart(4, "0")}-${"x".repeat(110)}`);
 			let target: string;
 			if (kind === "directory") {
 				target = path.join(root, "listing");

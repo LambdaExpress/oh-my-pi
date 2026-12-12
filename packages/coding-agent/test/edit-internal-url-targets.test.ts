@@ -1,20 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AstEditTool } from "@oh-my-pi/pi-coding-agent/tools/ast-edit";
+import { registerArtifactsDir } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import { type EditMode, EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import type { ProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
 
+let settingsState: SettingsTestState;
+let tmp: TempDir;
 let tmpDir: string;
 let artifactsDir: string;
-let settingsState: SettingsTestState;
 
 function createSession(): ToolSession {
 	const getArtifactsDir = () => artifactsDir;
@@ -38,14 +40,15 @@ function localFile(url: string): string {
 
 beforeEach(async () => {
 	settingsState = beginSettingsTest();
-	tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-edit-urls-"));
+	tmp = TempDir.createSync("omp-edit-urls-");
+	tmpDir = tmp.path();
 	artifactsDir = path.join(tmpDir, "artifacts");
 	await Settings.init({ inMemory: true, cwd: tmpDir });
 });
 
 afterEach(async () => {
 	restoreSettingsTestState(settingsState);
-	await removeWithRetries(tmpDir);
+	await tmp.remove();
 });
 
 describe("EditTool internal URL targets", () => {
@@ -54,42 +57,36 @@ describe("EditTool internal URL targets", () => {
 		await Bun.write(target, "old\n");
 		const tool = new EditTool(createSession(), "replace");
 		const args = { path: "local:/notes.md", old_string: "old", new_string: "new" };
-
 		expect(tool.approval(args)).toBe("read");
 		const result = await tool.execute("single-slash", args);
-
 		expect(result.isError).not.toBe(true);
 		expect(await Bun.file(target).text()).toBe("new\n");
 		expect(await fs.exists(path.join(tmpDir, "local:"))).toBe(false);
 	});
 
-	it("refuses local:/../ traversal instead of editing the working tree", async () => {
-		const victim = path.join(tmpDir, "victim.txt");
-		await Bun.write(victim, "old\n");
-
-		const result = await new EditTool(createSession(), "replace").execute("traversal", {
+	it("refuses local:/../ traversal instead of editing", async () => {
+		const backing = path.join(tmpDir, "victim.txt");
+		await Bun.write(backing, "one\ntwo\n");
+		const result = await new EditTool(createSession(), "replace").execute("refuse", {
 			path: "local:/../victim.txt",
-			old_string: "old",
+			old_string: "two",
 			new_string: "pwned",
 		});
-
 		expect(result.isError).toBe(true);
-		expect(await Bun.file(victim).text()).toBe("old\n");
+		expect(await Bun.file(backing).text()).toBe("one\ntwo\n");
 	});
 
-	it("refuses a URL target carrying a line selector instead of editing the whole file", async () => {
-		const target = localFile("local://notes.md");
-		await Bun.write(target, "one\ntwo\n");
-
+	it("rejects a URL target carrying a line selector before editing", async () => {
+		const backing = localFile("local://notes.md");
+		await Bun.write(backing, "one\ntwo\n");
 		await expect(
-			new EditTool(createSession(), "replace").execute("selector", {
+			new EditTool(createSession(), "replace").execute("refuse-selector", {
 				path: "local://notes.md:2",
 				old_string: "two",
-				new_string: "TWO",
+				new_string: "pwned",
 			}),
-		).rejects.toBeInstanceOf(ToolError);
-
-		expect(await Bun.file(target).text()).toBe("one\ntwo\n");
+		).rejects.toThrow('edit does not accept the trailing selector ":2"');
+		expect(await Bun.file(backing).text()).toBe("one\ntwo\n");
 	});
 
 	it("refuses URI-shaped targets write refuses instead of editing a working-tree path", async () => {
@@ -192,4 +189,59 @@ describe("EditTool approval of moves out of the local:// sandbox", () => {
 			expect(tool.formatApprovalDetails(args("bunfig.toml")).join("\n")).toContain("bunfig.toml");
 		});
 	}
+});
+
+describe("file edits refuse handler-owned immutable URLs", () => {
+	it("never patches an agent report or process log behind its handler", async () => {
+		const output = path.join(artifactsDir, "Reviewer.md");
+		await Bun.write(output, "verdict: REJECT\n");
+		const unregister = registerArtifactsDir(artifactsDir);
+		try {
+			for (const target of ["agent://Reviewer", "proc://web"]) {
+				let error: unknown;
+				try {
+					const result = await new EditTool(createSession(), "replace").execute("tamper", {
+						path: target,
+						old_string: "REJECT",
+						new_string: "APPROVE",
+					});
+					error = result.isError;
+				} catch (reason) {
+					error = reason;
+				}
+				expect(error).toBeTruthy();
+			}
+			expect(await Bun.file(output).text()).toBe("verdict: REJECT\n");
+		} finally {
+			unregister();
+		}
+	});
+	it("denies readonly targets before AST or replacement mutations", async () => {
+		const session = createSession(),
+			ops = [{ pat: "a($A)", out: "b($A)" }];
+		for (const decision of [
+			new EditTool(session, "replace").approval({ path: "history://Worker", old_string: "a", new_string: "b" }),
+			new EditTool(session, "hashline").approval({ input: "[src/a.ts#AB12]\nMV history://Worker" }),
+			new AstEditTool(session).approval({ ops, paths: ["src/a.ts", "history://Worker"] }),
+		])
+			expect(decision).toMatchObject({ policy: "deny" });
+		expect(new AstEditTool(session).approval({ ops, paths: ["src/a.ts"] })).toBe("write");
+	});
+	it("refuses AST rewrites of agent output and history without changing source", async () => {
+		const output = path.join(artifactsDir, "Reviewer.md");
+		await Bun.write(output, "legacyWrap(x, value)\n");
+		const unregister = registerArtifactsDir(artifactsDir);
+		try {
+			for (const url of ["agent://Reviewer", "history://Worker"])
+				await expect(
+					new AstEditTool(createSession()).execute("ast", {
+						ops: [{ pat: "legacyWrap($A, $B)", out: "modernWrap($A, $B)" }],
+						paths: [url],
+					}),
+				).rejects.toThrow();
+			expect(await Bun.file(output).text()).toBe("legacyWrap(x, value)\n");
+		} finally {
+			unregister();
+		}
+	});
 });

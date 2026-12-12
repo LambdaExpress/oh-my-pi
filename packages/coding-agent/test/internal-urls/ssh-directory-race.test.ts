@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { parseInternalUrl } from "../../src/internal-urls/parse";
 import { SshProtocolHandler } from "../../src/internal-urls/ssh-protocol";
 import * as fileTransfer from "../../src/ssh/file-transfer";
@@ -29,7 +30,7 @@ describe("SSH read directory classification", () => {
 	it("lists a newly created directory on the next read after an earlier missing result", async () => {
 		vi.spyOn(fileTransfer, "statRemotePath").mockResolvedValueOnce("missing").mockResolvedValueOnce("directory");
 		const read = vi.spyOn(fileTransfer, "readRemoteFile").mockRejectedValue(new Error("must not open directory"));
-		vi.spyOn(fileTransfer, "listRemoteDir").mockResolvedValue([{ name: "node.py", isDirectory: false }]);
+		vi.spyOn(fileTransfer, "listRemoteDir").mockResolvedValue([{ name: "node.py", fileType: ShellFsFileType.File }]);
 		const handler = new SshProtocolHandler();
 		await expect(handler.resolve(url, context)).rejects.toThrow(/not found|not yet available/i);
 		const result = await handler.resolve(url, context);
@@ -43,7 +44,7 @@ describe("SSH read directory classification", () => {
 		const read = vi
 			.spyOn(fileTransfer, "readRemoteFile")
 			.mockRejectedValue(new Error("head: error reading path: Is a directory"));
-		vi.spyOn(fileTransfer, "listRemoteDir").mockResolvedValue([{ name: "node.py", isDirectory: false }]);
+		vi.spyOn(fileTransfer, "listRemoteDir").mockResolvedValue([{ name: "node.py", fileType: ShellFsFileType.File }]);
 		const result = await new SshProtocolHandler().resolve(url, context);
 		expect(result.isDirectory).toBe(true);
 		expect(result.content).toBe("node.py");

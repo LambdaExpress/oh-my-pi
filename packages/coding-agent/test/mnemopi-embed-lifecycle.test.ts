@@ -1,235 +1,138 @@
-import { describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import {
-	MnemopiEmbedClient,
-	mnemopiEmbedLaunch,
-	mnemopiEmbedServerName,
-	type MnemopiEmbedWorkerHandle,
-} from "@oh-my-pi/pi-coding-agent/mnemopi/embed-client";
-import {
-	MNEMOPI_EMBED_IDLE_MS_ENV,
-	type MnemopiEmbedCall,
-	type MnemopiEmbedServerRequest,
-	type MnemopiEmbedServerResponse,
-	type MnemopiEmbedWorkerOutbound,
-} from "@oh-my-pi/pi-coding-agent/mnemopi/embed-protocol";
-import {
-	connectSharedWorker,
-	type SharedWorkerLaunch,
-	type SpawnedWorker,
-} from "@oh-my-pi/pi-coding-agent/subprocess/shared-worker";
-import type { RefCountedWorkerHandle } from "@oh-my-pi/pi-coding-agent/subprocess/worker-client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { InferConnection } from "@oh-my-pi/pi-coding-agent/daemon/modules/infer";
+import { GLOBAL_SCOPE } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import { MnemopiEmbedClient } from "@oh-my-pi/pi-coding-agent/mnemopi/embed-client";
+import { waitFor } from "./fixtures/daemon-harness";
+import { EmbeddingDaemonFixture } from "./helpers/t-agent-session-memory";
 
-const REQUEST_TIMEOUT_MS = 100;
 const MODEL = "fast-bge-base-en-v1.5";
-const CACHE_DIR = "/tmp/cache";
-type EmbedReply = MnemopiEmbedWorkerOutbound | MnemopiEmbedServerResponse;
-type ServerConnection = RefCountedWorkerHandle<MnemopiEmbedServerRequest, MnemopiEmbedServerResponse>;
-
-class ControlledEmbedTransport implements MnemopiEmbedWorkerHandle {
-	terminated = 0;
-	#requests: MnemopiEmbedCall[] = [];
-	#requestWaiters: Array<(message: MnemopiEmbedCall) => void> = [];
-	#messageHandler: ((message: EmbedReply) => void) | undefined;
-	#errorHandler: ((error: Error) => void) | undefined;
-
-	constructor(private readonly termination?: Promise<void>) {}
-
-	send(message: MnemopiEmbedCall): void {
-		if (this.terminated > 0) throw new Error("request sent to terminated embedding transport");
-		const waiter = this.#requestWaiters.shift();
-		if (waiter) waiter(message);
-		else this.#requests.push(message);
-	}
-
-	nextRequest(): Promise<MnemopiEmbedCall> {
-		const request = this.#requests.shift();
-		if (request) return Promise.resolve(request);
-		const { promise, resolve } = Promise.withResolvers<MnemopiEmbedCall>();
-		this.#requestWaiters.push(resolve);
-		return promise;
-	}
-
-	onMessage(handler: (message: EmbedReply) => void): () => void {
-		this.#messageHandler = handler;
-		return () => {
-			if (this.#messageHandler === handler) this.#messageHandler = undefined;
-		};
-	}
-
-	onError(handler: (error: Error) => void): () => void {
-		this.#errorHandler = handler;
-		return () => {
-			if (this.#errorHandler === handler) this.#errorHandler = undefined;
-		};
-	}
-
-	captureError(): (error: Error) => void {
-		if (!this.#errorHandler) throw new Error("embedding transport has no error listener");
-		return this.#errorHandler;
-	}
-
-	ref(): void {}
-	unref(): void {}
-
-	complete(request: MnemopiEmbedCall, vectors: number[][]): void {
-		if (!this.#messageHandler) throw new Error("embedding transport has no response listener");
-		if (request.type === "init") this.#messageHandler({ type: "ready", id: request.id });
-		else this.#messageHandler({ type: "vectors", id: request.id, vectors });
-	}
-
-	terminate(): Promise<void> {
-		this.terminated += 1;
-		this.#messageHandler = undefined;
-		this.#errorHandler = undefined;
-		return this.termination ?? Promise.resolve();
-	}
-}
-
-async function ping(connection: ServerConnection, id: string): Promise<string> {
-	const { promise, resolve, reject } = Promise.withResolvers<string>();
-	const unsubscribeMessage = connection.onMessage(message => {
-		if (message.type === "pong" && message.id === id) resolve(message.tag);
-	});
-	const unsubscribeError = connection.onError(reject);
+const PEER = "fast-bge-small-en-v1.5";
+const clients: MnemopiEmbedClient[] = [];
+let fixture: EmbeddingDaemonFixture;
+beforeEach(async () => {
+	fixture = await EmbeddingDaemonFixture.create();
+	fixture.configure(MODEL);
+	fixture.configure(PEER);
+});
+afterEach(async () => {
 	try {
-		connection.send({ type: "ping", id });
-		return await promise;
+		for (const client of clients.splice(0)) await client.terminate();
 	} finally {
-		unsubscribeMessage();
-		unsubscribeError();
+		vi.restoreAllMocks();
+		await fixture.dispose();
 	}
-}
+});
+const client = () => {
+	const created = new MnemopiEmbedClient();
+	clients.push(created);
+	return created;
+};
+const observed = (pending: Promise<number[][]>) =>
+	pending.catch((error: unknown) => (error instanceof Error ? error : new Error(String(error))));
 
-describe("mnemopi shared embedding lifecycle", () => {
-	it("isolates a timed-out model connection from another model's in-flight embedding", async () => {
-		vi.useFakeTimers();
-		const transports = new Map<string, ControlledEmbedTransport>();
-		const client = new MnemopiEmbedClient(model => {
-			const transport = new ControlledEmbedTransport();
-			transports.set(model, transport);
-			return transport;
-		}, REQUEST_TIMEOUT_MS);
+describe("Mnemopi daemon embedding lifecycle", () => {
+	it("isolates a timed-out model connection from a peer model's in-flight embedding", async () => {
+		fixture.configure(MODEL, { holdInit: true });
+		const embeddings = client();
+		const peerText = "hold:peer recall";
+		const peer = observed(embeddings.embed(PEER, fixture.cacheDir, [peerText], undefined));
+		await fixture.waitForRequest(PEER, "embed", peerText);
+		let fire: (() => void) | undefined;
+		const timeout = 60_000;
+		const realSetTimeout = globalThis.setTimeout;
+		const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			fn: (...args: unknown[]) => void,
+			ms?: number,
+			...args: unknown[]
+		) => {
+			if (ms === timeout) fire = () => fn(...args);
+			return realSetTimeout(fn, ms, ...args);
+		}) as typeof setTimeout);
 		try {
-			const stalled = client.embed(MODEL, CACHE_DIR, ["stalled recall"], undefined);
-			const stalledOutcome = stalled.then(
-				vectors => ({ kind: "completed" as const, vectors }),
-				error => ({ kind: "failed" as const, error }),
-			);
-			vi.advanceTimersByTime(REQUEST_TIMEOUT_MS / 2);
-			const peerModel = "fast-bge-small-en-v1.5";
-			const peerEmbedding = client.embed(peerModel, CACHE_DIR, ["peer recall"], undefined);
-			const peerOutcome = peerEmbedding.then(
-				vectors => ({ kind: "completed" as const, vectors }),
-				error => ({ kind: "failed" as const, error }),
-			);
-			const peer = transports.get(peerModel)!;
-			const peerRequest = await peer.nextRequest();
-			vi.advanceTimersByTime(REQUEST_TIMEOUT_MS / 2);
-
-			const outcome = await stalledOutcome;
-			expect(outcome.kind).toBe("failed");
-			if (outcome.kind === "failed") expect(String(outcome.error)).toMatch(/timed out/i);
-			expect(transports.get(MODEL)!.terminated).toBe(1);
-			expect(peer.terminated).toBe(0);
-			peer.complete(peerRequest, [[0.25, 0.75]]);
-			expect(await peerOutcome).toEqual({ kind: "completed", vectors: [[0.25, 0.75]] });
+			const loading = embeddings.load(MODEL, fixture.cacheDir, timeout);
+			await fixture.waitForRequest(MODEL, "init");
+			if (!fire) throw new Error("The model load did not arm its timeout");
+			fire();
+			expect(await loading).toContain(`within ${timeout}ms`);
+			await fixture.release(PEER, peerText);
+			expect(await peer).toEqual([[peerText.length, 1]]);
 		} finally {
-			await client.terminate();
-			vi.useRealTimers();
+			timer.mockRestore();
 		}
-	});
+	}, 60_000);
 
-	it("keeps a replacement usable while an old connection close drains and a queued error arrives", async () => {
-		const oldClose = Promise.withResolvers<void>();
-		const transports: ControlledEmbedTransport[] = [];
-		const client = new MnemopiEmbedClient(() => {
-			const transport = new ControlledEmbedTransport(transports.length === 0 ? oldClose.promise : undefined);
-			transports.push(transport);
-			return transport;
+	it("keeps a replacement usable while an old close drains and its queued close callback arrives", async () => {
+		const embeddings = client();
+		expect(await embeddings.embed(MODEL, fixture.cacheDir, ["first recall"], undefined)).toEqual([[12, 1]]);
+		type Connection = InferConnection<{ id: string }, { type: string; id?: string }>;
+		let old: Connection | undefined;
+		const reached = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		const realClose = InferConnection.prototype.close;
+		const close = vi.spyOn(InferConnection.prototype, "close").mockImplementation(function (this: Connection) {
+			if (!old) {
+				old = this;
+				reached.resolve();
+			}
+			return this === old ? finish.promise : realClose.call(this);
 		});
 		try {
-			const firstEmbedding = client.embed(MODEL, CACHE_DIR, ["first recall"], undefined);
-			const first = transports[0]!;
-			first.complete(await first.nextRequest(), [[1, 0]]);
-			expect(await firstEmbedding).toEqual([[1, 0]]);
-			const lateError = first.captureError();
-
-			const closing = client.terminate();
-			const replacementEmbedding = client.embed(MODEL, CACHE_DIR, ["replacement recall"], undefined);
-			const outcome = replacementEmbedding.then(
-				vectors => ({ kind: "completed" as const, vectors }),
-				error => ({ kind: "failed" as const, error }),
-			);
-			const replacement = transports[1]!;
-			const request = await replacement.nextRequest();
-			// Model an error callback queued before the old listener was unsubscribed.
-			lateError(new Error("worker connection closed"));
-			oldClose.resolve();
+			const closing = embeddings.terminate();
+			await reached.promise;
+			const text = "hold:replacement recall";
+			const replacement = observed(embeddings.embed(MODEL, fixture.cacheDir, [text], undefined));
+			await fixture.waitForRequest(MODEL, "embed", text);
+			fixture.tunnels(MODEL)[0]!.close();
+			await fixture.waitForClose(MODEL, 1);
+			finish.resolve();
 			await closing;
-			expect(first.terminated).toBe(1);
-			expect(replacement.terminated).toBe(0);
-			replacement.complete(request, [[0.75, 0.25]]);
-			expect(await outcome).toEqual({ kind: "completed", vectors: [[0.75, 0.25]] });
+			await realClose.call(old!);
+			await fixture.release(MODEL, text);
+			expect(await replacement).toEqual([[text.length, 1]]);
 		} finally {
-			oldClose.resolve();
-			await client.terminate();
+			finish.resolve();
+			close.mockRestore();
+			if (old) await realClose.call(old);
 		}
-	});
+	}, 60_000);
 
-	it("disconnects clients independently, idles with connections open, and reconnects to a fresh shared server", async () => {
-		const runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-embed-lifetime-"));
-		const spawned: SpawnedWorker[] = [];
-		const connections: ServerConnection[] = [];
-		const base = mnemopiEmbedLaunch(MODEL, { [MNEMOPI_EMBED_IDLE_MS_ENV]: "2000" });
-		const launch: SharedWorkerLaunch = {
-			...base,
-			async spawn(endpoint, logPath) {
-				const worker = await base.spawn(endpoint, logPath);
-				spawned.push(worker);
-				return worker;
-			},
-		};
-		const name = mnemopiEmbedServerName(MODEL, path.join(runtimeDir, "cache"));
-		const connect = async (): Promise<ServerConnection> => {
-			const connection = await connectSharedWorker<MnemopiEmbedServerRequest, MnemopiEmbedServerResponse>(
-				launch,
-				runtimeDir,
-				name,
-			);
-			connections.push(connection);
-			return connection;
-		};
-		try {
-			// Only ping: the real CLI server runs, but no embedding model is loaded.
-			const sessionA = await connect();
-			const sessionB = await connect();
-			const originalServer = spawned[0]!;
-			await sessionA.terminate();
-			expect(await ping(sessionB, "peer-after-disconnect")).toBe(launch.tag);
-			const sessionC = await connect();
-			expect(await ping(sessionC, "reused-server")).toBe(launch.tag);
-			expect(spawned).toHaveLength(1);
-			expect(originalServer.proc.exitCode).toBeNull();
+	it("rejects an in-flight embed when its worker dies and self-initializes a fresh worker on the next embed", async () => {
+		const embeddings = client();
+		const text = "hold:worker crash";
+		const pending = observed(embeddings.embed(MODEL, fixture.cacheDir, [text], undefined));
+		const before = await fixture.waitForRequest(MODEL, "embed", text);
+		if (before.pid === undefined) throw new Error("The fixture worker did not report its process id");
+		process.kill(before.pid, "SIGKILL");
+		const failed = await pending;
+		expect(failed).toBeInstanceOf(Error);
+		if (failed instanceof Error) expect(failed.message).toContain("exited");
 
-			// Idle ownership belongs to the server, not client connection count.
-			originalServer.proc.ref();
-			expect(await originalServer.proc.exited).toBe(0);
-			const sessionD = await connect();
-			expect(await ping(sessionD, "server-after-idle")).toBe(launch.tag);
-			expect(spawned).toHaveLength(2);
-		} finally {
-			await Promise.all(connections.map(connection => connection.terminate()));
-			await Promise.all(
-				spawned.map(async worker => {
-					worker.proc.ref();
-					if (worker.proc.exitCode === null) worker.proc.kill();
-					await worker.proc.exited;
-				}),
-			);
-			await fs.rm(runtimeDir, { recursive: true, force: true });
-		}
-	}, 30_000);
+		expect(await embeddings.embed(MODEL, fixture.cacheDir, ["after crash"], 2)).toEqual([[11, 2]]);
+		const after = await fixture.waitForRequest(MODEL, "embed", "after crash");
+		expect(after.pid).not.toBe(before.pid);
+		expect(after.request).toMatchObject({ model: MODEL, cacheDir: fixture.cacheDir, texts: ["after crash"] });
+	}, 60_000);
+
+	it("closes clients independently, carries model and cache on each embed, idles and reopens lazily", async () => {
+		fixture.configure(MODEL, { idleMs: 200 });
+		const primary = client();
+		const peer = client();
+		const a = "hold:primary recall";
+		const b = "hold:peer recall";
+		const first = observed(primary.embed(MODEL, fixture.cacheDir, [a], undefined));
+		const second = observed(peer.embed(MODEL, fixture.cacheDir, [b], undefined));
+		const request = await fixture.waitForRequest(MODEL, "embed", b);
+		const unit = await fixture.unit(MODEL);
+		expect(request.request).toMatchObject({ model: MODEL, cacheDir: fixture.cacheDir, texts: [b] });
+		expect(unit?.scope).toEqual(GLOBAL_SCOPE);
+
+		await primary.terminate();
+		expect(await first).toBeInstanceOf(Error);
+		expect((await fixture.unit(MODEL))?.id).toBe(unit?.id);
+		await fixture.release(MODEL, b);
+		expect(await second).toEqual([[b.length, 1]]);
+		await waitFor(async () => !(await fixture.unit(MODEL)), "unleased embedding unit to idle-stop");
+		expect(await primary.embed(MODEL, fixture.cacheDir, ["reopened"], 2)).toEqual([[8, 2]]);
+		expect((await fixture.unit(MODEL))?.id).not.toBe(unit?.id);
+	}, 60_000);
 });

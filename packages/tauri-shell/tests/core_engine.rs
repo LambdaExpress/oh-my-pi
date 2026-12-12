@@ -71,7 +71,7 @@ async fn parses_links_and_stops() {
 		flag.store(true, Ordering::Relaxed);
 	})
 	.await
-	.expect("fake-omp should print the ctrl/session links and keep running");
+	.expect("the RPC fixture should advertise desktop links and keep stdin open");
 
 	assert_eq!(core.control_link, "http://127.0.0.1:0/#ws://127.0.0.1:0/r/ctrl-fake.key");
 	assert_eq!(core.session_link, "http://127.0.0.1:0/#ws://127.0.0.1:0/r/room.key");
@@ -84,6 +84,36 @@ async fn parses_links_and_stops() {
 	tokio::time::sleep(Duration::from_millis(100)).await;
 	assert!(!process_alive(pid), "child process {pid} should be gone after stop");
 	assert!(!exit_flag.load(Ordering::Relaxed), "exit callback must not fire on explicit stop");
+}
+
+#[tokio::test]
+async fn consumes_rpc_events_after_ready_and_closes_stdin_for_graceful_shutdown() {
+	let dir = temp_project_dir("rpc-shutdown");
+	let marker = dir.join("shutdown-marker");
+	let marker_arg = format!("--shutdown-marker={}", marker.display());
+	let unexpected = Arc::new(AtomicBool::new(false));
+	let on_exit = Arc::clone(&unexpected);
+	let mut core = CoreEngine::start(
+		&fake_omp(&["--notice-first", "--burst", &marker_arg]),
+		&project_dir(),
+		move |_| on_exit.store(true, Ordering::Relaxed),
+	)
+	.await
+	.expect("desktop links should be read from ready after a preceding RPC notice");
+	tokio::time::sleep(Duration::from_millis(200)).await;
+	assert!(!unexpected.load(Ordering::Relaxed), "the stdout pipe must stay drained after ready");
+	core.stop().await;
+	assert_eq!(std::fs::read_to_string(&marker).expect("RPC should observe stdin EOF"), "stdin closed");
+	std::fs::remove_dir_all(dir).expect("remove the owned test project");
+}
+
+#[tokio::test]
+async fn rejects_ready_without_desktop_link_metadata() {
+	let err = match CoreEngine::start(&fake_omp(&["--no-desktop"]), &project_dir(), |_| {}).await {
+		Ok(_) => panic!("plain RPC ready cannot start the desktop frontend"),
+		Err(error) => error,
+	};
+	assert!(matches!(err, CoreError::UnexpectedOutput { .. }));
 }
 
 async fn assert_explicit_project_cwd(selected: &PathBuf) {
@@ -159,7 +189,7 @@ async fn unexpected_exit_reports() {
 		flag.store(true, Ordering::Relaxed);
 	})
 	.await
-	.expect("fake-omp should start and print links");
+	.expect("the RPC fixture should start and advertise desktop links");
 
 	kill_process(core.child_id());
 

@@ -8,16 +8,17 @@ import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import ms from "ms";
 
 export default function (pi: ExtensionAPI) {
-	const z = pi.zod;
+	const type = pi.arktype;
+	const parameters = type({
+		duration: type.string.describe("Duration string like '2 days', '1h', '5m'"),
+	});
 
 	// Register a tool that uses ms
-	pi.registerTool({
+	pi.registerTool<typeof parameters>({
 		name: "parse_duration",
 		label: "Parse Duration",
 		description: "Parse a human-readable duration string (e.g., '2 days', '1h', '5m') to milliseconds",
-		parameters: z.object({
-			duration: z.string().describe("Duration string like '2 days', '1h', '5m'"),
-		}),
+		parameters,
 		execute: async (_toolCallId, params) => {
 			const result = ms(params.duration as ms.StringValue);
 			if (result === undefined) {

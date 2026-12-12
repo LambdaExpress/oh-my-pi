@@ -2,15 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { hashlineFileHash } from "@oh-my-pi/pi-natives";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { hashlineFileHash } from "@oh-my-pi/pi-natives";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { resultText, toolSession } from "./helpers/Ucodingagen27";
 
 const FILE_CONTENT = "bridge write content\n";
 
@@ -22,31 +22,61 @@ interface SessionOptions {
 function createSession(cwd: string, options: SessionOptions = {}): ToolSession {
 	const getArtifactsDir = () => path.join(cwd, "artifacts");
 	const getSessionId = () => "session-a";
-	return {
-		cwd,
-		hasUI: false,
-		enableLsp: false,
+	return toolSession(cwd, {
 		getSessionFile: () => path.join(cwd, "session.jsonl"),
-		getSessionSpawns: () => "*",
 		getArtifactsDir,
 		getSessionId,
 		localProtocolOptions: { getArtifactsDir, getSessionId },
 		allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
-		settings: Settings.isolated(),
 		getClientBridge: options.bridge ? () => options.bridge : undefined,
 		getPlanModeState: options.planMode ? () => options.planMode : undefined,
-	};
-}
-
-function resultText(result: AgentToolResult): string {
-	const text: string[] = [];
-	for (const block of result.content) {
-		if (block.type === "text") text.push(block.text);
-	}
-	return text.join("\n");
+	});
 }
 
 describe("write tool ACP fs routing", () => {
+	it("writes long Chinese Markdown local plans without truncating content", async () => {
+		const planPath = "local://LONG_PLAN.md";
+		const sentinel = "结尾哨兵：WRITE_LONG_CHINESE_PLAN_SENTINEL_完";
+		const sections = Array.from(
+			{ length: 80 },
+			(_, i) =>
+				`## 阶段 ${i + 1}\n\n- 目标：保持完整的中文 Markdown 内容，不允许预览或桥接逻辑截断。\n- 验收：第 ${i + 1} 段在本地文件中逐字保留。`,
+		);
+		const planContent = [
+			"# 长中文执行计划",
+			"",
+			"这份计划故意超过预览窗口，验证写入路径保存完整内容。",
+			"",
+			...sections,
+			"## 最终核对",
+			"",
+			`- ${sentinel}`,
+			"",
+		].join("\n");
+		const bridge: ClientBridge = {
+			capabilities: { writeTextFile: true },
+			writeTextFile: async () => {
+				throw new Error("local plans must not use the ACP bridge");
+			},
+		};
+		const bridgeSpy = spyOn(bridge, "writeTextFile");
+		const session = createSession(tmpDir, {
+			bridge,
+			planMode: { enabled: true, planFilePath: planPath, workflow: "parallel", reentry: false },
+		});
+
+		await new WriteTool(session).execute("call-long-plan", { path: planPath, content: planContent });
+
+		expect(bridgeSpy).not.toHaveBeenCalled();
+		const resolvedPath = resolveLocalUrlToPath(planPath, {
+			getArtifactsDir: session.getArtifactsDir,
+			getSessionId: session.getSessionId,
+		});
+		const written = await Bun.file(resolvedPath).text();
+		expect(written).toBe(planContent);
+		expect(written.endsWith(`- ${sentinel}\n`)).toBe(true);
+	});
+
 	let tmpDir: string;
 
 	beforeEach(async () => {
@@ -127,106 +157,24 @@ describe("write tool ACP fs routing", () => {
 		expect(resultText(result)).toContain(`Successfully wrote ${FILE_CONTENT.length} bytes to progress.txt`);
 	});
 
-	it("writes local plan artifacts to disk instead of the ACP bridge", async () => {
-		const planPath = "local://PLAN.md";
-		const planContent = "# Plan\n\nhello world\n";
+	it.each([
+		["local://PLAN.md", "local://PLAN.md"],
+		["[local://scratch.md#ABCD]", "local://scratch.md"],
+	])("writes %s locally without using the ACP bridge", async (target, localUrl) => {
 		const bridge: ClientBridge = {
 			capabilities: { writeTextFile: true },
 			writeTextFile: async () => {
-				throw new Error("Internal error");
+				throw new Error("local writes must not use the bridge");
 			},
 		};
-		const bridgeSpy = spyOn(bridge, "writeTextFile");
+		const write = spyOn(bridge, "writeTextFile");
 		const session = createSession(tmpDir, {
 			bridge,
-			planMode: { enabled: true, planFilePath: planPath, workflow: "parallel", reentry: false },
+			planMode: { enabled: true, planFilePath: "local://PLAN.md", workflow: "parallel", reentry: false },
 		});
-
-		await new WriteTool(session).execute("call-plan", { path: planPath, content: planContent });
-
-		expect(bridgeSpy).not.toHaveBeenCalled();
-		expect(
-			await Bun.file(
-				resolveLocalUrlToPath(planPath, {
-					getArtifactsDir: session.getArtifactsDir,
-					getSessionId: session.getSessionId,
-				}),
-			).text(),
-		).toBe(planContent);
-	});
-
-	it("writes long Chinese Markdown local plans without truncating content", async () => {
-		const planPath = "local://LONG_PLAN.md";
-		const sentinel = "结尾哨兵：WRITE_LONG_CHINESE_PLAN_SENTINEL_完";
-		const sections = Array.from(
-			{ length: 80 },
-			(_, i) =>
-				`## 阶段 ${i + 1}\n\n- 目标：保持完整的中文 Markdown 内容，不允许预览或桥接逻辑截断。\n- 验收：第 ${i + 1} 段在本地文件中逐字保留。`,
-		);
-		const planContent = [
-			"# 长中文执行计划",
-			"",
-			"这份计划故意超过预览窗口，验证写入路径保存完整内容。",
-			"",
-			...sections,
-			"## 最终核对",
-			"",
-			`- ${sentinel}`,
-			"",
-		].join("\n");
-		const bridge: ClientBridge = {
-			capabilities: { writeTextFile: true },
-			writeTextFile: async () => {
-				throw new Error("local plans must not use the ACP bridge");
-			},
-		};
-		const bridgeSpy = spyOn(bridge, "writeTextFile");
-		const session = createSession(tmpDir, {
-			bridge,
-			planMode: { enabled: true, planFilePath: planPath, workflow: "parallel", reentry: false },
-		});
-
-		await new WriteTool(session).execute("call-long-plan", { path: planPath, content: planContent });
-
-		expect(bridgeSpy).not.toHaveBeenCalled();
-		const resolvedPath = resolveLocalUrlToPath(planPath, {
-			getArtifactsDir: session.getArtifactsDir,
-			getSessionId: session.getSessionId,
-		});
-		const written = await Bun.file(resolvedPath).text();
-		expect(written).toBe(planContent);
-		expect(written.endsWith(`- ${sentinel}\n`)).toBe(true);
-	});
-
-	it("treats bracketed `[local://...#TAG]` headers as local artifacts, not bridge writes", async () => {
-		const planPath = "local://PLAN.md";
-		const scratchPath = "local://scratch.md";
-		// Active plan file is unrelated to the scratch artifact we are writing.
-		const bracketedScratch = `[${scratchPath}#ABCD]`;
-		const scratchContent = "scratch notes\n";
-		const bridge: ClientBridge = {
-			capabilities: { writeTextFile: true },
-			writeTextFile: async () => undefined,
-		};
-		const bridgeSpy = spyOn(bridge, "writeTextFile");
-		const session = createSession(tmpDir, {
-			bridge,
-			planMode: { enabled: true, planFilePath: planPath, workflow: "parallel", reentry: false },
-		});
-
-		await new WriteTool(session).execute("call-bracketed", { path: bracketedScratch, content: scratchContent });
-
-		// Bracketed local headers must not slip past the bridge router — they are
-		// still session-local artifacts and stay on disk under the local sandbox.
-		expect(bridgeSpy).not.toHaveBeenCalled();
-		expect(
-			await Bun.file(
-				resolveLocalUrlToPath(scratchPath, {
-					getArtifactsDir: session.getArtifactsDir,
-					getSessionId: session.getSessionId,
-				}),
-			).text(),
-		).toBe(scratchContent);
+		await new WriteTool(session).execute("write", { path: target, content: FILE_CONTENT });
+		expect(write).not.toHaveBeenCalled();
+		expect(await Bun.file(resolveLocalUrlToPath(localUrl, session.localProtocolOptions!)).text()).toBe(FILE_CONTENT);
 	});
 
 	it("rejects read-only internal URLs without creating scheme-looking paths on disk", async () => {

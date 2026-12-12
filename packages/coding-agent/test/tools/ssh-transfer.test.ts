@@ -11,8 +11,9 @@ import type { SshFileTransferPlan, SshFileTransferProgress } from "@oh-my-pi/pi-
 import * as fileTransfer from "@oh-my-pi/pi-coding-agent/ssh/file-transfer";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { SshTransferTool } from "@oh-my-pi/pi-coding-agent/tools/ssh-transfer";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { type ChildProcess, ptree } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "../helpers/rejection";
 
 const SOURCE: SourceMeta = {
 	provider: "test",
@@ -37,7 +38,7 @@ const HOST_INFO: connectionManager.SSHHostInfo = {
 function createSession(asyncJobManager?: AsyncJobManager): ToolSession {
 	return {
 		cwd: path.resolve("fixture-cwd"),
-		settings: Settings.isolated({ "async.enabled": true }),
+		settings: Settings.isolated({}),
 		asyncJobManager,
 		getAgentId: () => "Main",
 		getAgentScopeId: () => "scope-1",
@@ -168,8 +169,9 @@ describe("SshTransferTool", () => {
 		expect(ensureHostInfo).not.toHaveBeenCalled();
 	});
 
-	it("uses the last progress snapshot in the defensive abort fallback", () => {
-		const tool = new SshTransferTool(createSession(), [HOST.name], new Map([[HOST.name, HOST]]), "fixture");
+	it("keeps transfer paths in the defensive abort fallback before progress exists", () => {
+		const session = createSession();
+		const tool = new SshTransferTool(session, [HOST.name], new Map([[HOST.name, HOST]]), "fixture");
 		const result = tool.createAbortedResult("transfer-3", {
 			op: "download",
 			host: HOST.name,
@@ -178,7 +180,8 @@ describe("SshTransferTool", () => {
 		});
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 		expect(result.details?.status).toBe("cancelled");
-		expect(text).toContain("Cleanup deadline exceeded after 12 seconds");
+		expect(result.details?.localPath).toBe(path.resolve(session.cwd, "blob.bin"));
+		expect(result.details?.remotePath).toBe("/srv/blob.bin");
 		expect(text).not.toContain("password");
 	});
 });
@@ -291,22 +294,26 @@ describe("SSH transfer local file-backed URLs", () => {
 		expect(await fs.readdir(path.join(directory, "artifacts", "local", "nested"))).toEqual(["download.bin"]);
 	});
 
-	it("rejects readonly, remote and selected download URLs before touching SSH", async () => {
-		const spawn = vi.spyOn(ptree, "spawn");
-		const tool = new SshTransferTool(session, [HOST.name], new Map([[HOST.name, HOST]]), "fixture");
-		for (const localPath of ["artifact://1", "ssh://fixture/srv/blob.bin", "agent://Main", "local://out.bin:1-2"]) {
-			await expect(
+	it.each(["artifact://1", "ssh://fixture/srv/blob.bin", "agent://Main", "local://out.bin:1-2"])(
+		"rejects readonly, remote and selected download URLs before touching SSH: %s",
+		async localPath => {
+			const spawn = vi.spyOn(ptree, "spawn").mockImplementation(() => {
+				throw new Error("Invalid local download URLs must not start an SSH process");
+			});
+			const tool = new SshTransferTool(session, [HOST.name], new Map([[HOST.name, HOST]]), "fixture");
+			const refused = await rejectionOf(
 				tool.execute("invalid-local-download", {
 					op: "download",
 					host: HOST.name,
 					local_path: localPath,
 					remote_path: "/srv/blob.bin",
 				}),
-			).rejects.toBeInstanceOf(ToolError);
-		}
-		expect(spawn).not.toHaveBeenCalled();
-		expect(await fs.readdir(directory)).toEqual([]);
-	});
+			);
+			expect(refused).toBeInstanceOf(ToolError);
+			expect(spawn).not.toHaveBeenCalled();
+			expect(await fs.readdir(directory)).toEqual([]);
+		},
+	);
 
 	it("rejects a local:// symlink escape before any remote I/O", async () => {
 		const outside = path.join(directory, "outside");

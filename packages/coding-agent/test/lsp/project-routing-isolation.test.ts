@@ -1,19 +1,26 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getOrCreateClient, sendRequest, shutdownClientInstance } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import {
+	getOrCreateClient,
+	holdSharedLsp,
+	sendRequest,
+	shutdownClientInstance,
+} from "@oh-my-pi/pi-coding-agent/lsp/client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { waitForDiagnostics } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
 import { muxServerKey } from "@oh-my-pi/pi-coding-agent/lsp/mux/protocol";
 import { findLspProjectRoot, getLspFileCwd } from "@oh-my-pi/pi-coding-agent/lsp/servers";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp/tool";
 import type { LspClient, ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
-import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/utils";
+import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { ptree, TempDir } from "@oh-my-pi/pi-utils";
 import { MessageFramer } from "../../src/jsonrpc/message-framing";
+import * as stdioUpstream from "../../src/mcp/host/stdio-upstream";
 
 interface Message {
 	id?: number | string;
@@ -26,15 +33,24 @@ interface Peer {
 	cwd: string;
 	messages: Message[];
 	send(message: Message): void;
-	next(method: string): Promise<Message>;
+	next(method: string, matches?: (message: Message) => boolean): Promise<Message>;
 }
 
 /** Exercise the real client/framing path while controlling server scheduling. */
-function installPeer(options: { holdInitialize?: boolean; holdDiagnostics?: boolean } = {}): Peer[] {
+function installPeer(
+	options: { holdInitialize?: boolean; holdDiagnostics?: boolean; onSpawn?: (peer: Peer) => void } = {},
+): Peer[] {
 	const peers: Peer[] = [];
+	vi.spyOn(stdioUpstream, "resolveStdioSpawnCommand").mockImplementation(async (command, args) => [command, ...args]);
 	vi.spyOn(ptree, "spawn").mockImplementation(((_command, spawnOptions) => {
 		const messages: Message[] = [];
-		const waiters = new Map<string, Array<(message: Message) => void>>();
+		const waiters = new Map<
+			string,
+			Array<{
+				resolve: (message: Message) => void;
+				matches: (message: Message) => boolean;
+			}>
+		>();
 		const encoder = new TextEncoder();
 		let controller: ReadableStreamDefaultController<Uint8Array>;
 		let exitCode: number | null = null;
@@ -54,17 +70,18 @@ function installPeer(options: { holdInitialize?: boolean; holdDiagnostics?: bool
 			cwd: String(spawnOptions?.cwd),
 			messages,
 			send,
-			next(method) {
-				const existing = messages.find(message => message.method === method);
+			next(method, matches = () => true) {
+				const existing = messages.find(message => message.method === method && matches(message));
 				if (existing) return Promise.resolve(existing);
 				const pending = Promise.withResolvers<Message>();
 				const entries = waiters.get(method) ?? [];
-				entries.push(pending.resolve);
+				entries.push({ resolve: pending.resolve, matches });
 				waiters.set(method, entries);
 				return pending.promise;
 			},
 		};
 		peers.push(peer);
+		options.onSpawn?.(peer);
 		const framer = new MessageFramer(Buffer.alloc(0));
 		return {
 			stdout,
@@ -75,8 +92,13 @@ function installPeer(options: { holdInitialize?: boolean; holdDiagnostics?: bool
 					for (const text of framer.drain(() => {})) {
 						const message = JSON.parse(text) as Message;
 						messages.push(message);
-						for (const resolve of waiters.get(message.method ?? "") ?? []) resolve(message);
-						waiters.delete(message.method ?? "");
+						const entries = waiters.get(message.method ?? "") ?? [];
+						for (let index = entries.length - 1; index >= 0; index--) {
+							if (!entries[index]!.matches(message)) continue;
+							entries[index]!.resolve(message);
+							entries.splice(index, 1);
+						}
+						if (entries.length === 0) waiters.delete(message.method ?? "");
 						if (message.method === "initialize" && !options.holdInitialize) {
 							send({ id: message.id, result: { capabilities: { diagnosticProvider: {} } } });
 						} else if (message.method === "initialized") {
@@ -125,6 +147,7 @@ function installPeer(options: { holdInitialize?: boolean; holdDiagnostics?: bool
 describe("LSP project and request isolation", () => {
 	let directory: TempDir;
 	let clients: LspClient[];
+	let sharedLsp: { release(): void };
 	const server: ServerConfig = {
 		command: "routing-isolation-lsp",
 		fileTypes: [".cs", ".ts"],
@@ -133,11 +156,13 @@ describe("LSP project and request isolation", () => {
 
 	beforeAll(() => initTheme());
 	beforeEach(() => {
+		sharedLsp = holdSharedLsp(false);
 		directory = TempDir.createSync("@omp-lsp-project-isolation-");
 		clients = [];
 	});
 	afterEach(async () => {
 		for (const client of clients) await shutdownClientInstance(client);
+		sharedLsp.release();
 		lspConfig.configCache.delete(directory.path());
 		vi.restoreAllMocks();
 		directory.removeSync();
@@ -182,6 +207,16 @@ describe("LSP project and request isolation", () => {
 		expect(getLspFileCwd(path.join(sessionRoot, "src", "helper.ts"), server, sessionRoot)).toBe(sessionRoot);
 	});
 
+	test("never expands an external file to a checkout that contains home", async () => {
+		const home = path.join(directory.path(), "home");
+		const source = path.join(home, "notes", "helper.ts");
+		await Bun.write(path.join(home, ".git", "HEAD"), "ref: refs/heads/main\n");
+		await Bun.write(source, "export const helper = 1;\n");
+		vi.spyOn(os, "homedir").mockReturnValue(home);
+		expect(getLspFileCwd(source, server, path.join(directory.path(), "session"))).toBe(path.dirname(source));
+		expect(getLspFileCwd(source, server, home)).toBe(home);
+	});
+
 	test("different worktrees carry their own roots through spawn, initialize, and mux identity", async () => {
 		const peers = installPeer();
 		const keys: string[] = [];
@@ -210,10 +245,11 @@ describe("LSP project and request isolation", () => {
 	});
 
 	test("cancelling the first initializer does not cancel another file's initialization", async () => {
-		const peers = installPeer({ holdInitialize: true });
+		const spawned = Promise.withResolvers<Peer>();
+		const peers = installPeer({ holdInitialize: true, onSpawn: spawned.resolve });
 		const controller = new AbortController();
 		const first = getOrCreateClient(server, directory.path(), undefined, controller.signal).catch(error => error);
-		const peer = peers[0]!;
+		const peer = await spawned.promise;
 		const initialize = await peer.next("initialize");
 		const second = getOrCreateClient(server, directory.path(), 1_000);
 		controller.abort(new Error("first file cancelled"));
@@ -229,10 +265,18 @@ describe("LSP project and request isolation", () => {
 	});
 
 	test("a short initialize deadline does not terminate a longer concurrent wait", async () => {
-		const peers = installPeer({ holdInitialize: true });
+		const spawned = Promise.withResolvers<Peer>();
+		const peers = installPeer({ holdInitialize: true, onSpawn: spawned.resolve });
+		const shortDeadline = new AbortController();
+		const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+			ms === 25 ? shortDeadline.signal : originalTimeout(ms),
+		);
 		const first = getOrCreateClient(server, directory.path(), 25).catch(error => error);
-		const initialize = await peers[0]!.next("initialize");
+		const peer = await spawned.promise;
+		const initialize = await peer.next("initialize");
 		const second = getOrCreateClient(server, directory.path(), 1_000);
+		shortDeadline.abort(new DOMException("short initializer deadline", "TimeoutError"));
 		expect((await first).message).toContain("initialize timed out after 25ms");
 		peers[0]!.send({ id: initialize.id, result: { capabilities: {} } });
 		const client = await second;
@@ -252,6 +296,16 @@ describe("LSP project and request isolation", () => {
 			error => error,
 		);
 		const second = waitForDiagnostics(client, secondUri, { timeoutMs: 1_000 });
+		await Promise.all(
+			[firstUri, secondUri].map(uri =>
+				peers[0]!.next("textDocument/diagnostic", message => {
+					const params = message.params;
+					if (!params || typeof params !== "object" || !("textDocument" in params)) return false;
+					const document = params.textDocument;
+					return document !== null && typeof document === "object" && "uri" in document && document.uri === uri;
+				}),
+			),
+		);
 		await sendRequest(client, "fixture/barrier", {});
 		controller.abort(new Error("first diagnostic cancelled"));
 		const requests = peers[0]!.messages.filter(message => message.method === "textDocument/diagnostic");
@@ -276,7 +330,11 @@ describe("LSP project and request isolation", () => {
 		const source = path.join(directory.path(), "helper.ts");
 		await Bun.write(source, "export const helper = 1;\n");
 		const fileServer = { ...server, fileTypes: [".ts"], rootMarkers: ["."] };
-		lspConfig.configCache.set(directory.path(), { servers: { typescript: fileServer } });
+		Object.assign(lspConfig.getConfig(directory.path()), {
+			servers: { typescript: fileServer },
+			nested: undefined,
+			unresolved: undefined,
+		});
 		clients.push(await getOrCreateClient(fileServer, directory.path()));
 		const deadline = new AbortController();
 		const originalTimeout = AbortSignal.timeout.bind(AbortSignal);
@@ -291,6 +349,11 @@ describe("LSP project and request isolation", () => {
 		expect(error.message).toContain("LSP diagnostics timed out after 5s");
 		expect(error.message).toContain("typescript");
 		expect(error.message).toContain(directory.path());
+		await peers[0]!.next("$/cancelRequest");
+		expect(clients[0]!.pendingRequests.size).toBe(0);
+		expect(clients[0]!.status).toBe("ready");
+		expect(await getOrCreateClient(fileServer, directory.path())).toBe(clients[0]);
+		expect(await sendRequest(clients[0]!, "fixture/barrier", {})).toBeNull();
 	});
 
 	test("C# references and diagnostics state their unverified scope and reload restarts that root", async () => {
@@ -301,7 +364,11 @@ describe("LSP project and request isolation", () => {
 		await Bun.write(path.join(root, ".git"), "gitdir: ../main/.git/worktrees/candidate\n");
 		await Bun.write(source, "class Dispatch {}\n");
 		const csharp = { ...server, command: "fixed-cwd-wrapper.cmd" };
-		lspConfig.configCache.set(directory.path(), { servers: { "csharp-ls": csharp } });
+		Object.assign(lspConfig.getConfig(directory.path()), {
+			servers: { "csharp-ls": csharp },
+			nested: undefined,
+			unresolved: undefined,
+		});
 		const oldClient = await getOrCreateClient(csharp, root);
 		clients.push(oldClient);
 		const tool = new LspTool({ cwd: directory.path(), settings: Settings.isolated() } as ToolSession);
@@ -352,7 +419,7 @@ describe("LSP project and request isolation", () => {
 	test("reload * restarts previously requested external roots rather than a spare main-checkout client", async () => {
 		const peers = installPeer();
 		const config = { servers: { "csharp-ls": server } };
-		lspConfig.configCache.set(directory.path(), config);
+		Object.assign(lspConfig.getConfig(directory.path()), config, { nested: undefined, unresolved: undefined });
 		vi.spyOn(lspConfig, "loadConfig").mockReturnValue(config);
 		const tool = new LspTool({ cwd: directory.path(), settings: Settings.isolated() } as ToolSession);
 		const previous: LspClient[] = [];

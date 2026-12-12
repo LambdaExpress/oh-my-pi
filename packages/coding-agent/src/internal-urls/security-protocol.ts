@@ -84,11 +84,16 @@ function formatFinding(finding: SecurityFinding): string {
 		t("- Severity: **{level}**", { level: finding.severity.level }),
 		t("- Confidence: **{level}**", { level: finding.confidence.level }),
 		t("- Disposition: **{status}**", { status: finding.disposition.status }),
+		t("- Validation: **{status}**", { status: finding.validation.status }) +
+			(finding.validation.validatedAt ? ` (${sanitizeText(finding.validation.validatedAt)})` : ""),
 		t("- Fingerprint: `{fingerprint}`", { fingerprint: finding.fingerprint }),
 		"",
 		t("## Summary"),
 		"",
 		sanitizeText(finding.summary),
+		...(finding.validation.summary
+			? ["", "## Validation summary", "", sanitizeText(finding.validation.summary)]
+			: []),
 		"",
 		t("## Locations"),
 		"",
@@ -200,6 +205,7 @@ export class SecurityProtocolHandler implements ProtocolHandler {
 								title: sanitizeText(finding.title),
 							}),
 							t(" (`{ruleId}`)", { ruleId: sanitizeText(finding.ruleId) }),
+							` — **${finding.validation.status}**`,
 						].join(""),
 					);
 					return createSecurityResource({

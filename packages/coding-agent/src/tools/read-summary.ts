@@ -1,15 +1,14 @@
 import * as path from "node:path";
 import { type SummaryResult, summarizeCodeAsync } from "@oh-my-pi/pi-natives";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { isMarkdownPath } from "@oh-my-pi/pi-tui/theme";
-import type { ClientBridge } from "../session/client-bridge";
+import { isMarkdownPath } from "../utils/lang-from-path";
 import type { ToolSession } from "../sdk";
 import { type FileDisplayMode, resolveFileDisplayMode } from "../utils/file-display-mode";
 import { ensureGrammar } from "../utils/grammars";
 import { countTextLines } from "./read-format";
-import { formatReadSummary } from "@oh-my-pi/pi-tui/tools/read";
+import { formatReadSummary } from "./details/read";
 import { throwIfAborted } from "./tool-errors";
-
+import { getToolConversationState } from "./tool-state";
 import {
 	cfgReadSummarizeMinBodyLines,
 	cfgReadSummarizeMinCommentLines,
@@ -18,44 +17,19 @@ import {
 	cfgReadSummarizeUnfoldUntil,
 } from "./settings";
 
-// Per-session memo for tree-sitter summaries. `summarizeCodeAsync` is a pure function
-// of (code, path, fold settings) but costs ~12-18ms for a ~1500-line file, and a
-// repeat summary read of the same unchanged file re-parses from scratch. Key on
-// the content hash of the freshly-read bytes (+ path + fold settings): the file
-// is still read fresh on every call, so a hit only reuses the deterministic
-// parse — there is no staleness window and no stat guard is needed. Bounded LRU,
-// aged out with the session via WeakMap.
-// Unusable results omit the native segments: the full SummaryResult embeds
-// the whole source in kept segments. C# declaration-only results remain
-// usable even without omissions, so bare reads retain all declarations.
+// Content-keyed, bounded per-conversation memo; unusable summaries retain no native source segments.
 const SUMMARY_CACHE_MAX = 48;
 export interface ReadSummaryAttempt {
 	summary: SummaryResult | null;
-	/** Complete, display-ready explanation when a C# declaration view is unavailable. */
+	/** Complete explanation when the C# declaration view cannot be produced. */
 	unavailable?: string;
 }
 const NO_SUMMARY: ReadSummaryAttempt = { summary: null };
-const summaryParseCaches = new WeakMap<object, LRUCache<string, ReadSummaryAttempt>>();
-function getSummaryParseCache(session: object): LRUCache<string, ReadSummaryAttempt> {
-	let cache = summaryParseCaches.get(session);
-	if (!cache) {
-		cache = new LRUCache<string, ReadSummaryAttempt>({ max: SUMMARY_CACHE_MAX });
-		summaryParseCaches.set(session, cache);
-	}
-	return cache;
-}
-const MAX_SUMMARY_BYTES = 2 * 1024 * 1024;
-const MAX_SUMMARY_LINES = 20_000;
-/**
- * Prose files (Markdown flavors and plain text) skip code-block summarization
- * unless `read.summarize.prose` opts them in.
- */
+export const MAX_SUMMARY_BYTES = 2 * 1024 * 1024;
+export const MAX_SUMMARY_LINES = 20_000;
+/** Prose skips summarization unless read.summarize.prose opts it in. */
 export function isProseSummaryPath(filePath: string): boolean {
 	return isMarkdownPath(filePath) || path.extname(filePath).toLowerCase() === ".txt";
-}
-export function getReadTextFileBridge(session: ToolSession): ClientBridge | undefined {
-	const bridge = session.getClientBridge?.();
-	return bridge?.capabilities.readTextFile && bridge.readTextFile ? bridge : undefined;
 }
 
 export function routeReadThroughBridge(
@@ -63,8 +37,9 @@ export function routeReadThroughBridge(
 	absolutePath: string,
 	options?: { line?: number; limit?: number },
 ): Promise<string> | undefined {
-	const bridge = getReadTextFileBridge(session);
-	return bridge ? bridge.readTextFile!({ path: absolutePath, ...options }) : undefined;
+	const bridge = session.getClientBridge?.();
+	if (!bridge?.capabilities.readTextFile || !bridge.readTextFile) return undefined;
+	return bridge.readTextFile({ path: absolutePath, ...options });
 }
 /**
  * Structural summary attempt for `absolutePath`. Unavailable C# declaration
@@ -83,6 +58,8 @@ export async function trySummarize(
 	signal?: AbortSignal,
 	diskText?: string,
 	languagePath?: string,
+	/** Protocol-rendered text is authoritative, not an editor buffer for its incidental backing file. */
+	skipBridge = false,
 ): Promise<ReadSummaryAttempt> {
 	const summaryPath = languagePath ?? absolutePath;
 	const csharp = path.extname(summaryPath).toLowerCase() === ".cs";
@@ -97,7 +74,7 @@ export async function trySummarize(
 
 	try {
 		throwIfAborted(signal);
-		const bridgePromise = routeReadThroughBridge(session, absolutePath);
+		const bridgePromise = skipBridge ? undefined : routeReadThroughBridge(session, absolutePath);
 		const readDisk = async () => diskText ?? (await Bun.file(absolutePath).text());
 		const code = bridgePromise !== undefined ? await bridgePromise.catch(readDisk) : await readDisk();
 		throwIfAborted(signal);
@@ -106,12 +83,16 @@ export async function trySummarize(
 		if (!csharp && lineCount < cfgReadSummarizeMinTotalLines.get(session.settings)) return NO_SUMMARY;
 		if (code.length === 0) return NO_SUMMARY;
 
-		const minBodyLines = cfgReadSummarizeMinBodyLines.get(session.settings);
-		const minCommentLines = cfgReadSummarizeMinCommentLines.get(session.settings);
-		const unfoldUntilLines = cfgReadSummarizeUnfoldUntil.get(session.settings);
-		const unfoldLimitLines = cfgReadSummarizeUnfoldLimit.get(session.settings);
-		const cache = getSummaryParseCache(session);
-		const cacheKey = `${absolutePath}\0${languagePath ?? ""}\0${Bun.hash(code)}\0${minBodyLines},${minCommentLines},${unfoldUntilLines},${unfoldLimitLines}`;
+		const folds = {
+			minBodyLines: cfgReadSummarizeMinBodyLines.get(session.settings),
+			minCommentLines: cfgReadSummarizeMinCommentLines.get(session.settings),
+			unfoldUntilLines: cfgReadSummarizeUnfoldUntil.get(session.settings),
+			unfoldLimitLines: cfgReadSummarizeUnfoldLimit.get(session.settings),
+		};
+		const cache = (getToolConversationState(session).summaryParses ??= new LRUCache<string, ReadSummaryAttempt>({
+			max: SUMMARY_CACHE_MAX,
+		}));
+		const cacheKey = `${absolutePath}\0${summaryPath}\0${Bun.hash(code)}\0${Object.values(folds).join(",")}`;
 		const memoized = cache.get(cacheKey);
 		if (memoized !== undefined) return memoized;
 		if (!(await ensureGrammar(csharp ? { lang: "csharp" } : { path: summaryPath }))) {
@@ -122,10 +103,7 @@ export async function trySummarize(
 			code,
 			path: summaryPath,
 			lang: csharp ? "csharp" : undefined,
-			minBodyLines,
-			minCommentLines,
-			unfoldUntilLines,
-			unfoldLimitLines,
+			...folds,
 		});
 		const attempt = result.parsed
 			? result.elided || csharp
@@ -140,12 +118,8 @@ export async function trySummarize(
 	}
 }
 
-/** Read session display preferences and format a structural summary. */
-export function renderSummary(
-	session: ToolSession,
-	summary: SummaryResult,
-	/** Override for callers that already resolved the mode (e.g. immutable internal resources). */
-	displayModeOverride?: FileDisplayMode,
-) {
-	return formatReadSummary(displayModeOverride ?? resolveFileDisplayMode(session), summary);
+/** Format a structural summary with the actual row-prefix mode used by this source. */
+export function renderSummary(session: ToolSession, summary: SummaryResult, displayModeOverride?: FileDisplayMode) {
+	const displayMode = displayModeOverride ?? resolveFileDisplayMode(session);
+	return { ...formatReadSummary(displayMode, summary), rowPrefixes: displayMode.hashLines || displayMode.lineNumbers };
 }

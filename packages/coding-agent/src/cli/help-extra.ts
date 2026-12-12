@@ -1,7 +1,22 @@
 import "@oh-my-pi/pi-utils/env";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { APP_NAME, CONFIG_DIR_NAME } from "@oh-my-pi/pi-utils/dirs";
+import { CONFIG_DIR_NAME } from "@oh-my-pi/pi-utils/dirs";
 import { t } from "../i18n";
+import { BUILTIN_TOOL_HELP, type BuiltinToolHelp } from "../tools/builtin-names";
+
+function renderBuiltinToolSummary(help: BuiltinToolHelp): string {
+	return help.defaultState === "detected"
+		? t("{summary} (when {condition})", { summary: t(help.summary), condition: t(help.detectedWhen) })
+		: t(help.summary);
+}
+
+/** Lists tools in `BUILTIN_TOOL_HELP` entry order, which ranks them by how often they are used. */
+function renderBuiltinTools(group: "default" | "optional"): string {
+	return Object.entries(BUILTIN_TOOL_HELP)
+		.filter(([, help]) => (help.defaultState === "off") === (group === "optional"))
+		.map(([name, help]) => `  ${name.padEnd(14)}- ${renderBuiltinToolSummary(help)}`)
+		.join("\n");
+}
 
 export function getExtraHelpText(): string {
 	return `${chalk.bold(t("Environment Variables:"))}
@@ -29,11 +44,12 @@ export function getExtraHelpText(): string {
   KILO_API_KEY               - ${t("Kilo Gateway models")}
   MISTRAL_API_KEY            - ${t("Mistral models")}
   ZAI_API_KEY                - ${t("z.ai models (ZhipuAI/GLM)")}
-  UMANS_AI_CODING_PLAN_API_KEY - ${t("Umans AI Coding Plan models")}
+  UMANS_AI_CODING_PLAN_API_KEY - ${t("Umans AI models")}
   ABLITERATION_API_KEY       - ${t("Abliteration uncensored GLM models")}
+  KIRO_API_KEY               - ${t("Kiro agentic IDE models")}
   UMANS_WEBSEARCH_PROVIDER    - ${t("Umans gateway web search backend (native or exa)")}
   MINIMAX_API_KEY            - ${t("MiniMax models")}
-  OPENCODE_API_KEY           - ${t("OpenCode Zen/OpenCode Go models")}
+  OPENCODE_API_KEY           - ${t("OpenCode Console/OpenCode Go models")}
   CURSOR_ACCESS_TOKEN        - ${t("Cursor AI models")}
   CLINE_API_KEY              - ${t("ClinePass subscription models")}
   COMMAND_CODE_API_KEY       - ${t("Command Code Provider API models")}
@@ -45,6 +61,11 @@ export function getExtraHelpText(): string {
   YOLO_AUTO_API_KEY          - ${t("Yolo-Auto flat-rate Qwen models")}
   SINGULARITYAPI_DEV_API_KEY - ${t("SingularityAPI universal gateway (300+ models)")}
   SINGULARITYAPI_TECH_API_KEY - ${t("SingularityAPI reserved DeepSeek lanes")}
+  ARKANECLOUD_API_KEY        - ${t("ArkaneCloud inference models")}
+  SCW_SECRET_KEY             - ${t("Scaleway Generative APIs models")}
+  OTARI_API_KEY              - ${t("Otari AI gateway (workspace models)")}
+  OTARI_BASE_URL             - ${t("Otari API root (EU or self-hosted, e.g. https://host/api/v1)")}
+  VERDA_INFERENCE_API_KEY    - ${t("Verda Inference models")}
 
   ${chalk.dim(t("# Cloud Providers"))}
   AWS_PROFILE                - ${t("AWS Bedrock (or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY)")}
@@ -58,6 +79,8 @@ export function getExtraHelpText(): string {
   PERPLEXITY_COOKIES         - ${t("Perplexity web search (session cookie)")}
   TAVILY_API_KEY             - ${t("Tavily web search")}
   TINYFISH_API_KEY           - ${t("TinyFish web search")}
+  KEENABLE_API_KEY           - ${t("Keenable web search (optional; keyless public fallback)")}
+  SOFYA_API_KEY              - ${t("Sofya web search")}
   FIRECRAWL_API_KEY          - ${t("Firecrawl web search + fetch reader backend")}
   ANTHROPIC_SEARCH_API_KEY   - ${t("Anthropic web search (override; isolates search from main ANTHROPIC_API_KEY)")}
   ANTHROPIC_SEARCH_BASE_URL  - ${t("Anthropic web search base URL (override; pairs with ANTHROPIC_SEARCH_API_KEY)")}
@@ -74,22 +97,14 @@ export function getExtraHelpText(): string {
   PI_NO_PTY                  - ${t("Disable PTY-based interactive bash execution")}
   ${t("For complete environment variable reference, see:")}
   ${chalk.dim("docs/environment-variables.md")}
-${chalk.bold(t("Available Tools (default-enabled unless noted):"))}
-  read          - ${t("Read file contents")}
-  bash          - ${t("Execute bash commands")}
-  edit          - ${t("Edit files with find/replace")}
-  write         - ${t("Write files (creates/overwrites)")}
-  grep          - ${t("Search file contents")}
-  glob          - ${t("Find files by glob pattern")}
-  lsp           - ${t("Language server protocol (code intelligence)")}
-  python        - ${t("Execute Python code (requires: {app} setup python)", { app: APP_NAME })}
-  notebook      - ${t("Edit Jupyter notebooks")}
-  browser       - ${t("Browser automation (Puppeteer)")}
-  computer      - ${t("Native host desktop capture and input (disabled by default)")}
-  task          - ${t("Launch sub-agents for parallel tasks")}
-  todo          - ${t("Manage todo/task lists")}
-  web_search    - ${t("Search the web")}
-  ask           - ${t("Ask user questions (interactive mode only)")}
+${chalk.bold(t("Built-in Tools (names accepted by --tools):"))}
+  ${chalk.dim(t("# Enabled by default"))}
+${renderBuiltinTools("default")}
+
+  ${chalk.dim(t("# Optional (off by default; enable in settings)"))}
+${renderBuiltinTools("optional")}
+
+  ${t("Browser and computer use run inside eval: toggle with the browser.enabled (default on) and computer.enabled (default off) settings.")}
 
 ${chalk.bold(t("Plugin Options:"))}
   --plugin-dir <path>        ${t("Load plugin from directory (repeatable)")}

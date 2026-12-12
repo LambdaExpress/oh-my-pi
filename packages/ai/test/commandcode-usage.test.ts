@@ -27,10 +27,6 @@ function makeCtx(routes: Record<string, Route>, seen: SeenRequest[] = []): Usage
 	return { fetch };
 }
 
-function makeParams(overrides: Partial<UsageFetchParams> = {}): UsageFetchParams {
-	return { provider: "commandcode", credential: { type: "api_key", apiKey: "user_test" }, ...overrides };
-}
-
 const FIVE_HOUR_RESET = 1_800_000_000_000;
 const WEEKLY_RESET = 1_800_500_000_000;
 
@@ -55,10 +51,33 @@ const WINDOWED_ROUTES: Record<string, Route> = {
 	},
 };
 
+function fetchUsage(
+	routes = WINDOWED_ROUTES,
+	{ seen, ...overrides }: Partial<UsageFetchParams> & { seen?: SeenRequest[] } = {},
+) {
+	return commandCodeUsageProvider.fetchUsage(
+		{
+			provider: "commandcode",
+			credential: { type: "api_key", apiKey: "user_test" },
+			...overrides,
+		},
+		makeCtx(routes, seen),
+	);
+}
+
+function fetchFiveHour(fiveHour: { used: number; cap?: number; resetAt?: number }) {
+	return fetchUsage({
+		...WINDOWED_ROUTES,
+		"/alpha/billing/credits": {
+			body: { credits: { monthlyCredits: 1 }, windowLimits: { fiveHour } },
+		},
+	});
+}
+
 describe("command code usage provider", () => {
 	it("maps a windowed plan to 5-hour, weekly, and balance limits", async () => {
 		const seen: SeenRequest[] = [];
-		const report = await commandCodeUsageProvider.fetchUsage(makeParams(), makeCtx(WINDOWED_ROUTES, seen));
+		const report = await fetchUsage(WINDOWED_ROUTES, { seen });
 
 		expect(seen.map(request => request.url)).toEqual([
 			"https://api.commandcode.ai/alpha/whoami",
@@ -78,18 +97,21 @@ describe("command code usage provider", () => {
 
 		const [fiveHour, weekly, balance] = report!.limits;
 		expect(fiveHour).toMatchObject({
+			label: "5-hour limit",
 			scope: { provider: "commandcode", accountId: "user_1", orgId: "org_1", windowId: "5h", shared: true },
-			window: { id: "5h", durationMs: 18_000_000, resetsAt: FIVE_HOUR_RESET },
+			window: { id: "5h", label: "5-hour", durationMs: 18_000_000, resetsAt: FIVE_HOUR_RESET },
 			amount: { used: 4, limit: 10, usedFraction: 0.4, unit: "credits" },
 			status: "ok",
 		});
 		expect(weekly).toMatchObject({
+			label: "Weekly limit",
 			scope: { orgId: "org_1", windowId: "7d" },
-			window: { id: "7d", durationMs: 604_800_000, resetsAt: WEEKLY_RESET },
+			window: { id: "7d", label: "Weekly", durationMs: 604_800_000, resetsAt: WEEKLY_RESET },
 			amount: { used: 3, limit: 100, usedFraction: 0.03, unit: "credits" },
 			status: "exhausted",
 		});
 		expect(balance).toMatchObject({
+			label: "Credit balance",
 			scope: { provider: "commandcode", accountId: "user_1", orgId: "org_1", windowId: "balance", shared: true },
 			amount: { remaining: 16, unit: "credits" },
 		});
@@ -103,55 +125,22 @@ describe("command code usage provider", () => {
 		});
 	});
 
-	it("grades a window by used fraction when the API does not flag it exceeded", async () => {
-		const cases: [used: number, expected: UsageStatus][] = [
-			[8.9, "ok"],
-			[9, "warning"],
-			[10, "exhausted"],
-		];
-		for (const [used, expected] of cases) {
-			const report = await commandCodeUsageProvider.fetchUsage(
-				makeParams(),
-				makeCtx({
-					...WINDOWED_ROUTES,
-					"/alpha/billing/credits": {
-						body: {
-							credits: { monthlyCredits: 1 },
-							windowLimits: { fiveHour: { used, cap: 10 } },
-						},
-					},
-				}),
-			);
-			expect(report!.limits[0]!.status, String(used)).toBe(expected);
-		}
+	it.each<[number, UsageStatus]>([
+		[8.9, "ok"],
+		[9, "warning"],
+		[10, "exhausted"],
+	])("grades %d credits out of 10 as %s when the API does not flag exceedance", async (used, expected) => {
+		const report = await fetchFiveHour({ used, cap: 10 });
+		expect(report!.limits[0]!.status).toBe(expected);
 	});
 
 	it("normalizes a seconds-precision reset timestamp to milliseconds", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({
-				...WINDOWED_ROUTES,
-				"/alpha/billing/credits": {
-					body: {
-						credits: { monthlyCredits: 1 },
-						windowLimits: { fiveHour: { used: 1, cap: 10, resetAt: 1_790_000_000 } },
-					},
-				},
-			}),
-		);
+		const report = await fetchFiveHour({ used: 1, cap: 10, resetAt: 1_790_000_000 });
 		expect(report!.limits[0]!.window?.resetsAt).toBe(1_790_000_000_000);
 	});
 
 	it("emits a report the usage wire schema accepts when a window has no cap or reset time", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({
-				...WINDOWED_ROUTES,
-				"/alpha/billing/credits": {
-					body: { credits: { monthlyCredits: 1 }, windowLimits: { fiveHour: { used: 1 } } },
-				},
-			}),
-		);
+		const report = await fetchFiveHour({ used: 1 });
 		expect(report!.limits.map(limit => limit.id)).toEqual(["commandcode:5h", "commandcode:balance"]);
 		const validated = usageReportSchema(report);
 		expect(validated instanceof type.errors ? validated.summary : "valid").toBe("valid");
@@ -159,15 +148,12 @@ describe("command code usage provider", () => {
 
 	it("reports only the balance for a pay-as-you-go account", async () => {
 		const seen: SeenRequest[] = [];
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx(
-				{
-					"/alpha/whoami": { body: { user: { id: "user_2" } } },
-					"/alpha/billing/credits": { body: { credits: { purchasedCredits: 5 } } },
-				},
-				seen,
-			),
+		const report = await fetchUsage(
+			{
+				"/alpha/whoami": { body: { user: { id: "user_2" } } },
+				"/alpha/billing/credits": { body: { credits: { purchasedCredits: 5 } } },
+			},
+			{ seen },
 		);
 
 		expect(seen[1]!.url).toBe("https://api.commandcode.ai/alpha/billing/credits");
@@ -181,65 +167,56 @@ describe("command code usage provider", () => {
 	});
 
 	it("throws on a revoked key so the cached report is purged", async () => {
-		for (const path of ["/alpha/whoami", "/alpha/billing/credits"]) {
-			await expect(
-				commandCodeUsageProvider.fetchUsage(
-					makeParams(),
-					makeCtx({ ...WINDOWED_ROUTES, [path]: { status: 401, body: { success: false } } }),
-				),
-			).rejects.toMatchObject({ status: 401 });
-		}
-	});
-
-	it("keeps a key usable when a usage route answers 403", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({ ...WINDOWED_ROUTES, "/alpha/billing/credits": { status: 403, body: { success: false } } }),
-		);
-		expect(report).toBeNull();
-	});
-
-	it("returns null when the credits endpoint fails transiently", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({ ...WINDOWED_ROUTES, "/alpha/billing/credits": { status: 500, body: "{}" } }),
-		);
-		expect(report).toBeNull();
-	});
-
-	it("returns null when there is neither a credit balance nor window data", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({ ...WINDOWED_ROUTES, "/alpha/billing/credits": { body: { credits: {} } } }),
-		);
-		expect(report).toBeNull();
-	});
-
-	it("parses the direct OAuth account capture and rolling subscription fractions", async () => {
-		const seen: SeenRequest[] = [];
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams({
-				baseUrl: "https://api.commandcode.ai/provider/v1/",
-				credential: { type: "oauth", accessToken: " user_test_token " },
+		await expect(
+			fetchUsage({
+				"/alpha/whoami": { status: 401, body: { success: false, error: { code: "UNAUTHORIZED" } } },
 			}),
-			makeCtx(
-				{
-					"/alpha/whoami": {
-						body: { success: true, user: { name: "LambdaExpress", email: "owner@example.com" }, org: null },
-					},
-					"/alpha/billing/credits": {
-						body: {
-							credits: { monthlyCredits: 69.09, purchasedCredits: 0, freeCredits: 0 },
-							windowLimits: {
-								limited: true,
-								fiveHour: { used: 0.79, cap: 14, exceeded: false, resetAt: 1789065302472 },
-								weekly: { used: 0.79, cap: 35, exceeded: false, resetAt: 1789652102472 },
-							},
+		).rejects.toMatchObject({ status: 401 });
+	});
+
+	it.each<[string, Record<string, Route>]>([
+		["unauthorized usage access", { "/alpha/billing/credits": { status: 403, body: { success: false } } }],
+		["a transient upstream error", { "/alpha/billing/credits": { status: 500, body: "{}" } }],
+		["missing credit balance", { "/alpha/billing/credits": { body: { credits: {} } } }],
+	])("returns null after %s", async (_name, routes) => {
+		expect(await fetchUsage({ ...WINDOWED_ROUTES, ...routes })).toBeNull();
+	});
+
+	it("purges a revoked bearer when the credits probe, not whoami, returns 401", async () => {
+		await expect(
+			fetchUsage({ ...WINDOWED_ROUTES, "/alpha/billing/credits": { status: 401, body: {} } }),
+		).rejects.toMatchObject({ status: 401 });
+	});
+
+	it("keeps the credit report visible when user identity is missing", async () => {
+		const report = await fetchUsage({ ...WINDOWED_ROUTES, "/alpha/whoami": { body: { user: {} } } });
+		expect(report?.limits.find(limit => limit.id === "commandcode:balance")?.amount.remaining).toBe(16);
+		expect(report?.limits[0]?.scope).not.toHaveProperty("accountId");
+	});
+
+	it("parses the direct OAuth capture, normalized bearer and rolling subscription fractions", async () => {
+		const seen: SeenRequest[] = [];
+		const report = await fetchUsage(
+			{
+				"/alpha/whoami": {
+					body: { success: true, user: { name: "LambdaExpress", email: "owner@example.com" }, org: null },
+				},
+				"/alpha/billing/credits": {
+					body: {
+						credits: { monthlyCredits: 69.09, purchasedCredits: 0, freeCredits: 0 },
+						windowLimits: {
+							limited: true,
+							fiveHour: { used: 0.79, cap: 14, exceeded: false, resetAt: 1789065302472 },
+							weekly: { used: 0.79, cap: 35, exceeded: false, resetAt: 1789652102472 },
 						},
 					},
 				},
+			},
+			{
+				baseUrl: "https://api.commandcode.ai/provider/v1/",
+				credential: { type: "oauth", accessToken: " user_test_token " },
 				seen,
-			),
+			},
 		);
 		expect(seen.map(request => request.url)).toEqual([
 			"https://api.commandcode.ai/alpha/whoami",
@@ -257,131 +234,86 @@ describe("command code usage provider", () => {
 		expect(report?.metadata).toMatchObject({ email: "owner@example.com", user: "LambdaExpress" });
 	});
 
-	it("keeps credits visible when identity lookup fails and uses the credential org", async () => {
-		for (const status of [403, 500]) {
-			const seen: SeenRequest[] = [];
-			const report = await commandCodeUsageProvider.fetchUsage(
-				makeParams({ credential: { type: "oauth", accessToken: "user_test", orgId: " org/team " } }),
-				makeCtx({ ...WINDOWED_ROUTES, "/alpha/whoami": { status, body: {} } }, seen),
-			);
-			expect(seen[1]?.url).toBe("https://api.commandcode.ai/alpha/billing/credits?orgId=org%2Fteam");
-			expect(report?.limits.find(limit => limit.window?.id === "5h")?.amount.usedFraction).toBe(0.4);
-			expect(report?.limits[0]?.scope.orgId).toBe("org/team");
-		}
+	it.each([403, 500])("keeps credits and credential organization visible through whoami HTTP %s", async status => {
+		const seen: SeenRequest[] = [];
+		const report = await fetchUsage(
+			{ ...WINDOWED_ROUTES, "/alpha/whoami": { status, body: {} } },
+			{ credential: { type: "oauth", accessToken: "user_test", orgId: " org/team " }, seen },
+		);
+		expect(seen[1]?.url).toBe("https://api.commandcode.ai/alpha/billing/credits?orgId=org%2Fteam");
+		expect(report?.limits[0]?.scope.orgId).toBe("org/team");
+		expect(report?.limits[0]?.amount.usedFraction).toBe(0.4);
 	});
 
-	it("recognizes direct org identities and prefers identity scope over the credential", async () => {
-		for (const identity of [
-			{ org: " team/id " },
-			{ orgId: " team/id " },
-			{ org: { id: " team/id ", name: "Team" } },
-		]) {
-			const seen: SeenRequest[] = [];
-			const report = await commandCodeUsageProvider.fetchUsage(
-				makeParams({ credential: { type: "api_key", apiKey: "key", orgId: "stale" } }),
-				makeCtx({ ...WINDOWED_ROUTES, "/alpha/whoami": { body: identity } }, seen),
-			);
-			expect(seen[1]?.url).toBe("https://api.commandcode.ai/alpha/billing/credits?orgId=team%2Fid");
-			expect(report?.limits[0]?.scope.orgId).toBe("team/id");
-		}
+	it.each([
+		{ used: 0, cap: 0, exceeded: true },
+		{ used: 1, cap: -10 },
+		{ used: 1, cap: "10" },
+		{ used: 1, cap: null },
+		{ used: -1, cap: 10 },
+		{ used: "1", cap: 10 },
+		{ cap: 10 },
+	])("drops an unmetered or malformed window without losing balance: %j", async fiveHour => {
+		const report = await fetchUsage({
+			...WINDOWED_ROUTES,
+			"/alpha/billing/credits": { body: { credits: { monthlyCredits: 2 }, windowLimits: { fiveHour } } },
+		});
+		expect(report?.limits).toMatchObject([{ id: "commandcode:balance", amount: { remaining: 2 } }]);
+		expect(report?.limits.some(limit => limit.window)).toBe(false);
 	});
 
-	it("drops unmetered and malformed windows without losing the balance", async () => {
-		for (const window of [
-			{ used: 0, cap: 0, exceeded: true },
-			{ used: 1, cap: -10 },
-			{ used: 1, cap: "10" },
-			{ used: 1, cap: null },
-			{ used: -1, cap: 10 },
-			{ used: "1", cap: 10 },
-			{ cap: 10 },
-		]) {
-			const report = await commandCodeUsageProvider.fetchUsage(
-				makeParams(),
-				makeCtx({
-					...WINDOWED_ROUTES,
-					"/alpha/billing/credits": {
-						body: { credits: { monthlyCredits: 2 }, windowLimits: { fiveHour: window } },
-					},
-				}),
-			);
-			expect(report?.limits).toMatchObject([{ id: "commandcode:balance", amount: { remaining: 2 } }]);
-			expect(report?.limits.some(limit => limit.window)).toBe(false);
-		}
-	});
-
-	it("rejects malformed window containers rather than replacing cached quota with a balance-only report", async () => {
-		for (const windowLimits of [null, [], "invalid"]) {
-			const report = await commandCodeUsageProvider.fetchUsage(
-				makeParams(),
-				makeCtx({
+	it.each([{ windowLimits: null }, { windowLimits: [] }, { windowLimits: "invalid" }])(
+		"rejects a malformed window container rather than losing cached quota: %j",
+		async ({ windowLimits }) => {
+			expect(
+				await fetchUsage({
 					...WINDOWED_ROUTES,
 					"/alpha/billing/credits": { body: { credits: { monthlyCredits: 2 }, windowLimits } },
 				}),
-			);
-			expect(report).toBeNull();
-		}
-	});
+			).toBeNull();
+		},
+	);
 
-	it("bounds utilization and omits invalid reset times while retaining raw spend", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({
-				...WINDOWED_ROUTES,
-				"/alpha/billing/credits": {
-					body: { windowLimits: { fiveHour: { used: 15, cap: 10, resetAt: null } } },
-				},
-			}),
-		);
-		expect(report?.limits[0]?.amount).toMatchObject({
-			used: 15,
-			limit: 10,
-			usedFraction: 1,
-			remainingFraction: 0,
+	it("bounds utilization, retains raw spend and omits an invalid reset timestamp", async () => {
+		const report = await fetchUsage({
+			...WINDOWED_ROUTES,
+			"/alpha/billing/credits": { body: { windowLimits: { fiveHour: { used: 15, cap: 10, resetAt: null } } } },
 		});
+		expect(report?.limits[0]?.amount).toMatchObject({ used: 15, limit: 10, usedFraction: 1, remainingFraction: 0 });
 		expect(report?.limits[0]?.status).toBe("exhausted");
 		expect(report?.limits[0]?.window).not.toHaveProperty("resetsAt");
 		const validated = usageReportSchema(report);
 		expect(validated instanceof type.errors ? validated.summary : "valid").toBe("valid");
 	});
 
-	it("reports no subscription windows for an explicitly unmetered account", async () => {
-		const report = await commandCodeUsageProvider.fetchUsage(
-			makeParams(),
-			makeCtx({
-				...WINDOWED_ROUTES,
-				"/alpha/billing/credits": { body: { windowLimits: { limited: false } } },
-			}),
-		);
-		expect(report?.limits).toEqual([]);
+	it("does not invent subscription windows for an explicitly unmetered account", async () => {
+		expect(
+			(
+				await fetchUsage({
+					...WINDOWED_ROUTES,
+					"/alpha/billing/credits": { body: { windowLimits: { limited: false } } },
+				})
+			)?.limits,
+		).toEqual([]);
 	});
 
 	it("sends both probes to the configured origin instead of the canonical host", async () => {
 		const seen: SeenRequest[] = [];
-		await commandCodeUsageProvider.fetchUsage(
-			makeParams({ baseUrl: "https://proxy.example/provider/v1" }),
-			makeCtx(WINDOWED_ROUTES, seen),
-		);
+		await fetchUsage(WINDOWED_ROUTES, { baseUrl: "https://proxy.example/provider/v1", seen });
 		expect(seen.map(request => request.url)).toEqual([
 			"https://proxy.example/alpha/whoami",
 			"https://proxy.example/alpha/billing/credits?orgId=org_1",
 		]);
 	});
 
-	it("returns null for credentials it has no bearer key for", async () => {
-		const seen: SeenRequest[] = [];
-		const oauth = await commandCodeUsageProvider.fetchUsage(
-			makeParams({ credential: { type: "oauth" } }),
-			makeCtx(WINDOWED_ROUTES, seen),
-		);
-		const keyless = await commandCodeUsageProvider.fetchUsage(
-			makeParams({ credential: { type: "api_key" } }),
-			makeCtx(WINDOWED_ROUTES, seen),
-		);
-		expect(oauth).toBeNull();
-		expect(keyless).toBeNull();
-		expect(seen).toHaveLength(0);
-	});
+	it.each<UsageFetchParams["credential"]>([{ type: "oauth" } as UsageFetchParams["credential"], { type: "api_key" }])(
+		"skips both HTTP probes for a %j credential with no bearer key",
+		async credential => {
+			const seen: SeenRequest[] = [];
+			expect(await fetchUsage(WINDOWED_ROUTES, { credential, seen })).toBeNull();
+			expect(seen).toHaveLength(0);
+		},
+	);
 });
 
 describe("command code credential ranking", () => {

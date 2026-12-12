@@ -1,167 +1,103 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
-import { LoginDialogComponent } from "@oh-my-pi/pi-tui/overlays/login-dialog";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import type { TUI } from "@oh-my-pi/pi-tui";
-import { setLocale } from "../../../src/i18n";
+import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { attachTerminal, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { mountLayer } from "../../helpers/layer-terminal";
+import { LoginDialog, LoginDialogState } from "../../../src/ui/overlays/panels/login-dialog";
+import { useEventControllerEnv } from "../../helpers/t-coding-agen-1";
 
-interface RenderableBlock {
-	render(width: number): string[];
-}
-
-function renderPresented(blocks: unknown[]): string {
-	return blocks
-		.flatMap(block => {
-			const maybeRenderable = block as Partial<RenderableBlock>;
-			return maybeRenderable.render ? maybeRenderable.render(120) : [String(block)];
-		})
-		.join("\n");
-}
-
-beforeAll(async () => {
-	setLocale("en");
-	await initTheme();
-});
-
-afterAll(() => {
-	setLocale(null);
-});
-
-describe("SelectorController login", () => {
-	it("awaits a provider-scoped online refresh, then presents OAuth success", async () => {
-		const loginSaved = Promise.withResolvers<void>();
-		const presentedBlocks: unknown[] = [];
-		const authStorage = {
-			oauth: {
-				login: vi.fn(async () => {
-					loginSaved.resolve();
-				}),
-			},
-		} as unknown as AuthStorage;
-		const refresh = vi.fn(() => new Promise<void>(() => {}));
-		const refreshProvider = vi.fn(async () => {});
-		const ctx = {
-			oauthManualInput: {
-				waitForInput: vi.fn(),
-				clear: vi.fn(),
-			},
-			session: {
-				modelRegistry: {
-					authStorage,
-					refresh,
-					refreshProvider,
-				},
-			},
-			// The login flow swaps the editor slot for the cancellable dialog
-			// and restores it when the flow settles.
-			editorContainer: { clear: vi.fn(), addChild: vi.fn(), children: [] },
-			editor: {},
-			ui: { setFocus: vi.fn(), requestRender: vi.fn() },
-			showStatus: vi.fn(),
-			showError: vi.fn(),
-			present: vi.fn((block: unknown) => {
-				presentedBlocks.push(block);
-			}),
-			openInBrowser: vi.fn(),
-		} as unknown as InteractiveModeContext;
-		const controller = new SelectorController(ctx);
-
-		void controller.showOAuthSelector("login", "xai-oauth");
-		await loginSaved.promise;
-		// Let the awaited refreshProvider settle before the success block is presented.
-		await Promise.resolve();
-		await Promise.resolve();
-
-		expect(renderPresented(presentedBlocks)).toContain("Successfully logged in to xai-oauth");
-		// Post-login refresh is scoped to the just-authenticated provider with the
-		// `online` strategy (#5780) — not the all-provider default refresh.
-		expect(refreshProvider).toHaveBeenCalledTimes(1);
-		expect(refreshProvider).toHaveBeenCalledWith("xai-oauth", "online");
-		expect(refresh).not.toHaveBeenCalled();
-		expect(ctx.showError).not.toHaveBeenCalled();
+useEventControllerEnv();
+afterEach(() => vi.restoreAllMocks());
+describe("controller login views", () => {
+	it("awaits the authenticated provider refresh before presenting OAuth success", async () => {
+		const authStorage = createInMemoryAuthStorage();
+		const entered = Promise.withResolvers<void>();
+		const refreshed = Promise.withResolvers<void>();
+		vi.spyOn(authStorage.oauth, "login").mockImplementation(async () => {
+			entered.resolve();
+			return undefined;
+		});
+		const refresh = vi.fn((_provider: string) => refreshed.promise);
+		const ctx = createInteractiveModeContext({
+			session: { modelRegistry: { authStorage }, refreshAfterLogin: refresh },
+		});
+		const term = attachTerminal(ctx);
+		try {
+			const flow = new SelectorController(ctx).showOAuthSelector("login", "xai-oauth");
+			await entered.promise;
+			for (let i = 0; i < 10; i++) await Promise.resolve();
+			expect(refresh).toHaveBeenCalledWith("xai-oauth");
+			expect(renderTranscript(ctx).join("\n")).not.toContain("Successfully logged in");
+			refreshed.resolve();
+			await flow;
+			expect(renderTranscript(ctx).join("\n")).toContain("Successfully logged in");
+			expect(ctx.showError).not.toHaveBeenCalled();
+			expect(ctx.shell.focused()).toBe(ctx.composer.field);
+		} finally {
+			term.dispose();
+			ctx.shell.transcript.clear();
+			authStorage.close();
+		}
 	});
 
-	it("Esc during a pending login aborts the flow and restores the editor", async () => {
-		const login = vi.fn(
-			(_provider: string, ctrl: { signal?: AbortSignal }) =>
-				new Promise<void>((_resolve, reject) => {
-					ctrl.signal?.addEventListener("abort", () => reject(new Error("aborted")));
-				}),
+	it("cancels a pending login through the focused sheet without losing the draft", async () => {
+		const authStorage = createInMemoryAuthStorage();
+		const entered = Promise.withResolvers<void>();
+		const login = Promise.withResolvers<undefined>();
+		let signal: AbortSignal | undefined;
+		vi.spyOn(authStorage.oauth, "login").mockImplementation((_provider, callbacks) => {
+			signal = callbacks.signal;
+			callbacks.signal?.addEventListener("abort", () => login.reject(new Error("aborted")), { once: true });
+			entered.resolve();
+			return login.promise;
+		});
+		const ctx = createInteractiveModeContext({ session: { modelRegistry: { authStorage } } });
+		const term = attachTerminal(ctx);
+		ctx.composer.setText("kept draft");
+		try {
+			const flow = new SelectorController(ctx).showOAuthSelector("login", "xai-oauth");
+			await entered.promise;
+			term.press("escape");
+			await flow;
+			expect(signal?.aborted).toBe(true);
+			expect(ctx.showError).not.toHaveBeenCalled();
+			expect(ctx.showStatus).toHaveBeenCalledWith("Login cancelled");
+			expect(ctx.shell.focused()).toBe(ctx.composer.field);
+			expect(ctx.composer.text()).toBe("kept draft");
+			expect(renderTranscript(ctx).join("\n")).not.toContain("Successfully logged in");
+		} finally {
+			term.dispose();
+			ctx.shell.transcript.clear();
+			authStorage.close();
+		}
+	});
+
+	it("submits exact secret prompt values without displaying or recalling retained answers", async () => {
+		const state = new LoginDialogState(
+			"openrouter",
+			() => {},
+			() => {},
 		);
-		const authStorage = { oauth: { login } } as unknown as AuthStorage;
-		const editorSlot: unknown[] = [];
-		const editor = {};
-		const presentedBlocks: unknown[] = [];
-		const ctx = {
-			oauthManualInput: { waitForInput: vi.fn(), clear: vi.fn() },
-			session: { modelRegistry: { authStorage, refreshProvider: vi.fn(async () => {}) } },
-			editorContainer: {
-				clear: vi.fn(() => editorSlot.splice(0)),
-				addChild: vi.fn((child: unknown) => editorSlot.push(child)),
-				children: editorSlot,
-			},
-			editor,
-			ui: { setFocus: vi.fn(), requestRender: vi.fn() },
-			showStatus: vi.fn(),
-			showError: vi.fn(),
-			present: vi.fn((block: unknown) => {
-				presentedBlocks.push(block);
-			}),
-			openInBrowser: vi.fn(),
-		} as unknown as InteractiveModeContext;
-		const controller = new SelectorController(ctx);
-
-		const loginDone = controller.showOAuthSelector("login", "xai-oauth");
-		const dialog = editorSlot[0] as { handleInput(data: string): void };
-		expect(dialog).toBeDefined();
-		expect(dialog).not.toBe(editor);
-
-		dialog.handleInput("\x1b"); // Esc cancels the pairing wait
-		await loginDone;
-
-		// The abort is user-driven: no error surfaced, the cancellation is
-		// announced, and the editor owns the slot again.
-		expect(ctx.showError).not.toHaveBeenCalled();
-		expect(ctx.showStatus).toHaveBeenCalledWith("Login cancelled");
-		expect(editorSlot).toEqual([editor]);
-		expect(renderPresented(presentedBlocks)).not.toContain("Successfully logged in");
-	});
-	it("submits exact prompt values while hiding secret input and retained answers", async () => {
-		const tui = { requestRender: vi.fn() } as unknown as TUI;
-		const dialog = new LoginDialogComponent(tui, "openrouter", vi.fn(), vi.fn());
-		const ordinary = dialog.showPrompt({ message: "Paste your OpenRouter API key" });
-
-		dialog.pasteText("OMP_PASTE_TEST_123");
-		dialog.handleInput("\n");
-		await expect(ordinary).resolves.toBe("OMP_PASTE_TEST_123");
-
-		for (const nextPrompt of [
-			() => dialog.showPrompt({ message: "Account label" }),
-			() => dialog.showManualInput("Authorization code"),
-		]) {
-			const secretValue = crypto.randomUUID();
-			const secret = dialog.showPrompt({ message: "Consumer key", secret: true });
-			dialog.pasteText(secretValue);
-			const masked = dialog.render(120).join("\n");
-			expect(masked).not.toContain(secretValue);
-			dialog.handleInput("\x15"); // Retain the secret in the undo and kill histories.
-			dialog.handleInput("\x19");
-			dialog.handleInput("\n");
-			await expect(secret).resolves.toBe(secretValue);
-
-			const next = nextPrompt();
-			dialog.handleInput("\x1f");
-			dialog.handleInput("\x1f");
-			dialog.handleInput("\x19");
-			expect(dialog.render(120).join("\n")).not.toContain(secretValue);
-			dialog.pasteText("visible label");
-			const rendered = dialog.render(120).join("\n");
-			expect(rendered).not.toContain(secretValue);
-			expect(rendered).toContain("visible label");
-			dialog.handleInput("\n");
-			await expect(next).resolves.toBe("visible label");
+		const view = mountLayer(() => LoginDialog({ state }), { focusKind: "col" });
+		try {
+			const ordinary = state.showPrompt({ message: "Account label" });
+			state.paste("visible label");
+			state.submit();
+			await expect(ordinary).resolves.toBe("visible label");
+			const secret = state.showPrompt({ message: "Consumer key", secret: true });
+			state.paste("SECRET_PROMPT_VALUE");
+			expect(view.text()).not.toContain("SECRET_PROMPT_VALUE");
+			state.submit();
+			await expect(secret).resolves.toBe("SECRET_PROMPT_VALUE");
+			const next = state.showPrompt({ message: "New label" });
+			view.press("ctrl+z", "ctrl+y");
+			expect(view.text()).not.toContain("SECRET_PROMPT_VALUE");
+			state.paste("next label");
+			state.submit();
+			await expect(next).resolves.toBe("next label");
+		} finally {
+			state.cancel();
+			view.dispose();
 		}
 	});
 });

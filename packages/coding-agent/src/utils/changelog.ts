@@ -57,6 +57,12 @@ export interface RenderedChangelog {
 	truncated: boolean;
 }
 
+/** One `###` category of release notes: its top-level list items as Markdown, newest release first. */
+export interface ChangelogGroup {
+	name: string;
+	items: string[];
+}
+
 /** Automatic startup changelog decision, including whether the marker should advance. */
 export interface StartupChangelogSelection {
 	markdown: string | undefined;
@@ -65,8 +71,8 @@ export interface StartupChangelogSelection {
 	selectedEntries: number;
 	totalUnseenEntries: number;
 	latestVersion: string | undefined;
-	changeCount: number;
-	categoryCounts: Record<string, number>;
+	/** The selected releases' notes by category, in release-notes order (see {@link groupChangelogEntries}). */
+	groups: ChangelogGroup[];
 }
 
 const CHANGELOG_CATEGORY_ORDER = [
@@ -87,24 +93,29 @@ function emptyStartupSelection(persistCurrentVersion: boolean): StartupChangelog
 		selectedEntries: 0,
 		totalUnseenEntries: 0,
 		latestVersion: undefined,
-		changeCount: 0,
-		categoryCounts: {},
+		groups: [],
 	};
 }
 
 /** Bucket for release bullets written above any `###` category heading, so the breakdown never loses them. */
 const UNCATEGORIZED_CHANGELOG_CATEGORY = "Other";
 
-function summarizeChangelogEntries(entries: readonly ChangelogEntry[]): {
-	changeCount: number;
-	categoryCounts: Record<string, number>;
-} {
-	const categoryCounts: Record<string, number> = {};
-	let changeCount = 0;
+/** Sort rank of a category: its place in {@link CHANGELOG_CATEGORY_ORDER}, unknown ones after every known one. */
+function categoryRank(category: string): number {
+	const rank = (CHANGELOG_CATEGORY_ORDER as readonly string[]).indexOf(category);
+	return rank < 0 ? CHANGELOG_CATEGORY_ORDER.length : rank;
+}
 
+/**
+ * The notes of `entries` (newest first) by category: the top-level list items the renderer shows under each `###`
+ * heading, bullets above any heading under `Other`. Known categories come in {@link CHANGELOG_CATEGORY_ORDER}, the
+ * rest after them by name.
+ */
+export function groupChangelogEntries(entries: readonly ChangelogEntry[]): ChangelogGroup[] {
+	const groups = new Map<string, string[]>();
 	for (const entry of entries) {
 		let category = UNCATEGORIZED_CHANGELOG_CATEGORY;
-		// Count what the renderer shows: top-level list items per `###` section, straight
+		// Group what the renderer shows: top-level list items per `###` section, straight
 		// from the shared lexer. There is no parallel list grammar left here to drift.
 		for (const token of Lexer.lex(entry.content)) {
 			if (token.type === "heading" && token.depth === 3) {
@@ -116,13 +127,15 @@ function summarizeChangelogEntries(entries: readonly ChangelogEntry[]): {
 			for (const item of token.items) {
 				// A bare marker renders an empty item; it announces no change.
 				if (!item.task && item.text.trim() === "") continue;
-				categoryCounts[category] = (categoryCounts[category] ?? 0) + 1;
-				changeCount++;
+				let items = groups.get(category);
+				if (!items) groups.set(category, (items = []));
+				items.push(item.raw.trim());
 			}
 		}
 	}
-
-	return { changeCount, categoryCounts };
+	return [...groups]
+		.sort(([a], [b]) => categoryRank(a) - categoryRank(b) || (a < b ? -1 : a > b ? 1 : 0))
+		.map(([name, items]) => ({ name, items }));
 }
 
 function categoryLabel(category: string, count: number): string {
@@ -140,7 +153,7 @@ export function formatStartupChangelogSummary(selection: StartupChangelogSelecti
 	}
 
 	const releaseCount = selection.selectedEntries;
-	const changeCount = selection.changeCount;
+	const changeCount = selection.groups.reduce((count, group) => count + group.items.length, 0);
 	const changeSuffix = changeCount === 1 ? "" : "s";
 	const firstLine =
 		releaseCount === 1
@@ -156,17 +169,11 @@ export function formatStartupChangelogSummary(selection: StartupChangelogSelecti
 					releases: releaseCount,
 				});
 
-	const orderedCategories = [
-		...CHANGELOG_CATEGORY_ORDER.filter(category => selection.categoryCounts[category]),
-		...Object.keys(selection.categoryCounts)
-			.filter(category => !(CHANGELOG_CATEGORY_ORDER as readonly string[]).includes(category))
-			.sort(),
-	];
-	const breakdown = orderedCategories
-		.map(category =>
+	const breakdown = selection.groups
+		.map(group =>
 			t("{count} {category}", {
-				count: selection.categoryCounts[category],
-				category: categoryLabel(category, selection.categoryCounts[category]),
+				count: group.items.length,
+				category: categoryLabel(group.name, group.items.length),
 			}),
 		)
 		.join(" · ");
@@ -375,14 +382,13 @@ export function getNewEntries(entries: ChangelogEntry[], lastVersion: string): C
 }
 
 /**
- * Render changelog entries oldest-first by default and optionally cap the Markdown source size.
+ * Render changelog entries in the given (newest-first) order, matching CHANGELOG.md, and optionally cap the Markdown source size.
  */
 export function renderChangelogEntries(
-	entries: ChangelogEntry[],
-	options: { maxBytes?: number; truncationHint?: string; oldestFirst?: boolean } = {},
+	entries: readonly ChangelogEntry[],
+	options: { maxBytes?: number; truncationHint?: string } = {},
 ): RenderedChangelog {
-	const orderedEntries = options.oldestFirst === false ? entries : [...entries].reverse();
-	const markdown = orderedEntries.map(entry => entry.content).join("\n\n");
+	const markdown = entries.map(entry => entry.content).join("\n\n");
 	if (options.maxBytes === undefined || Buffer.byteLength(markdown) <= options.maxBytes) {
 		return { markdown, truncated: false };
 	}
@@ -413,9 +419,7 @@ function selectStartupChangelogEntries(
 	const rendered = renderChangelogEntries(newEntries, {
 		maxBytes: STARTUP_CHANGELOG_MAX_BYTES,
 		truncationHint: STARTUP_CHANGELOG_FULL_HINT,
-		oldestFirst: false,
 	});
-	const summary = summarizeChangelogEntries(newEntries);
 	const latestEntry = newEntries[0];
 	return {
 		markdown: rendered.markdown,
@@ -424,7 +428,7 @@ function selectStartupChangelogEntries(
 		selectedEntries: newEntries.length,
 		totalUnseenEntries,
 		latestVersion: latestEntry ? `${latestEntry.major}.${latestEntry.minor}.${latestEntry.patch}` : undefined,
-		...summary,
+		groups: groupChangelogEntries(newEntries),
 	};
 }
 
@@ -452,16 +456,19 @@ export function selectStartupChangelog(
 /**
  * Resolve and persist the automatic startup changelog decision.
  *
+ * `lastVersion` is the marker as this launch read it ({@link readLastChangelogVersion});
+ * `agentDir` locates the marker this call advances.
  * Hidden mode advances the marker only for an upgrade, so downgrades do not
  * erase knowledge of a newer version the user has already seen.
  */
 export async function resolveStartupChangelogForDisplay(options: {
 	mode: SettingValueOf<typeof cfgStartupChangelogMode>;
 	currentVersion: string;
+	lastVersion: string | undefined;
 	changelogPath?: string;
 	agentDir?: string;
 }): Promise<StartupChangelogSelection | undefined> {
-	const lastVersion = await readLastChangelogVersion(options.agentDir);
+	const { lastVersion } = options;
 	const parsedLastVersion = parseChangelogVersion(lastVersion);
 	if (!parsedLastVersion) {
 		await writeLastChangelogVersion(options.currentVersion, options.agentDir);

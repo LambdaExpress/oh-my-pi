@@ -5,9 +5,9 @@ import * as path from "node:path";
 import { clearCache, readFile } from "@oh-my-pi/pi-coding-agent/capability/fs";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { getMCPConfigPath, getProjectDir, removeWithRetries, setProjectDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext, createMcpManagerStub } from "./helpers/interactive-mode-context";
+import { initTheme } from "../src/ui/theme/service";
 
 const originalProjectDir = getProjectDir();
 
@@ -49,7 +49,7 @@ function createController(discoveredCommands: string[]) {
 	});
 	const controller = new MCPCommandController(
 		createInteractiveModeContext({
-			session: { refreshMCPTools, setMCPPromptCommands },
+			session: { refreshMCPTools, setMCPPromptCommands, getEvalPreludes: () => [] },
 			mcpManager,
 		}),
 	);

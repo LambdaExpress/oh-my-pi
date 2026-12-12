@@ -1,19 +1,24 @@
 import { describe, expect, test } from "bun:test";
 import { RelayBridge, type RelaySocket } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/bridge";
-import type { RelayToExtMessage } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
+import {
+	DOWNLOADS_PROTOCOL_VERSION,
+	type RelayDownloadItem,
+	type RelayToExtMessage,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 
 interface CdpMessage {
 	id?: number;
 	method?: string;
 	sessionId?: string;
+	params?: Record<string, unknown>;
 	result?: Record<string, unknown>;
-	error?: { message: string };
+	error?: { code: number; message: string };
 }
 
 type Rpc = Extract<RelayToExtMessage, { t: "rpc" }>;
 
 /** Actual bridge with only its two transport boundaries replaced; commands and events traverse normal dispatch. */
-function relayFixture() {
+function relayFixture(downloadsProtocol = DOWNLOADS_PROTOCOL_VERSION) {
 	const bridge = new RelayBridge();
 	const commands: Rpc[] = [];
 	const messages: CdpMessage[] = [];
@@ -23,7 +28,11 @@ function relayFixture() {
 			const message = JSON.parse(text) as RelayToExtMessage;
 			if (message.t !== "rpc") return;
 			commands.push(message);
-			if (message.op === "send" && message.method === "Browser.setDownloadBehavior") return;
+			if (
+				message.op === "allowDownloads" ||
+				(message.op === "send" && message.method === "Browser.setDownloadBehavior")
+			)
+				return;
 			queueMicrotask(() =>
 				bridge.extMessage(extension, JSON.stringify({ t: "rpcResult", id: message.id, ok: true, result: {} })),
 			);
@@ -49,6 +58,7 @@ function relayFixture() {
 			userAgent: "fixture",
 			browserVersion: "Chrome/155.0.0.0",
 			discardedTabsProtocol: 1,
+			downloadsProtocol,
 			tabs: [1, 2].map(tabId => ({
 				tabId,
 				url: `https://example.test/${tabId}`,
@@ -75,14 +85,11 @@ function relayFixture() {
 			bridge.cdpMessage(connection, JSON.stringify({ id, method, params, sessionId }));
 			return await result.promise;
 		},
-		reply(id: number, error?: string) {
-			bridge.extMessage(
-				extension,
-				JSON.stringify({ t: "rpcResult", id, ok: error === undefined, result: {}, error }),
-			);
+		reply(id: number, outcome: { result: unknown } | { error: string }) {
+			bridge.extMessage(extension, JSON.stringify({ t: "rpcResult", id, ok: !("error" in outcome), ...outcome }));
 		},
-		event(tabId: number, method: string, params: Record<string, unknown>) {
-			bridge.extMessage(extension, JSON.stringify({ t: "cdpEvent", tabId, method, params }));
+		download(download: RelayDownloadItem, tabId?: number) {
+			bridge.extMessage(extension, JSON.stringify({ t: "download", tabId, download }));
 		},
 		close() {
 			bridge.cdpClosed(connection);
@@ -92,7 +99,7 @@ function relayFixture() {
 }
 
 describe("relay native download capability", () => {
-	test("forwards Browser.setDownloadBehavior for a claimed tab and waits for the real browser reply", async () => {
+	test("arms native chrome.downloads for a claimed tab and waits for Chrome's actual setting", async () => {
 		const fixture = relayFixture();
 		try {
 			const targetId = fixture.bridge.listTargets()[0]!.id;
@@ -101,50 +108,60 @@ describe("relay native download capability", () => {
 			if (typeof sessionId !== "string") throw new Error("Relay did not attach the page session");
 			await fixture.command("OMP.claimTarget", {}, sessionId);
 			let replied = false;
-			const behavior = fixture.command("Browser.setDownloadBehavior", { behavior: "default", eventsEnabled: true });
+			const behavior = fixture.command("OMP.armDownloads", { targetId, armed: true, wait: true, frames: [] });
 			void behavior.then(() => {
 				replied = true;
 			});
-			const forwarded = fixture.commands.find(
-				message => message.op === "send" && message.method === "Browser.setDownloadBehavior",
-			);
-			if (!forwarded || forwarded.op !== "send") throw new Error("Browser command was not forwarded");
-			expect(forwarded.tabId).toBe(1);
-			expect(forwarded.params).toEqual({ behavior: "default", eventsEnabled: true });
+			const forwarded = fixture.commands.find(message => message.op === "allowDownloads");
+			if (!forwarded || forwarded.op !== "allowDownloads") throw new Error("Download setting was not requested");
+			expect(forwarded.url).toBe("https://example.test/1");
 			expect(replied).toBe(false);
-			fixture.reply(forwarded.id);
-			expect((await behavior).error).toBeUndefined();
-			fixture.event(1, "Browser.downloadWillBegin", {
-				guid: "native",
-				frameId: "frame",
+			const setting = { origin: "https://example.test", setting: "allow", changed: false };
+			fixture.reply(forwarded.id, { result: setting });
+			expect(await behavior).toMatchObject({ result: { setting } });
+			const native: RelayDownloadItem = {
+				id: 1,
 				url: "blob:https://example.test/native",
+				finalUrl: "blob:https://example.test/native",
+				referrer: "https://example.test/1",
+				filename: "",
 				suggestedFilename: "native.toml",
-			});
-			fixture.event(1, "Browser.downloadProgress", {
-				guid: "native",
-				state: "completed",
-				receivedBytes: 15,
-				filePath: "/fixture/native.toml",
-			});
+				mime: "application/toml",
+				totalBytes: 15,
+				fileSize: -1,
+				bytesReceived: 0,
+				state: "in_progress",
+				danger: "safe",
+				startTime: "2026-12-03T10:00:00.000Z",
+			};
+			const completed: RelayDownloadItem = {
+				...native,
+				state: "complete",
+				bytesReceived: 15,
+				fileSize: 15,
+				filename: "/fixture/native.toml",
+			};
+			fixture.download(native, 1);
+			// Chrome's later item changes carry no tab id; attribution from its creation stays authoritative.
+			fixture.download(completed);
 			const events = fixture.messages.filter(
-				message => message.method?.startsWith("Browser.download") && message.sessionId === undefined,
+				message => message.method === "OMP.download" && message.sessionId === undefined,
 			);
-			expect(events.map(message => message.method)).toEqual([
-				"Browser.downloadWillBegin",
-				"Browser.downloadProgress",
+			expect(events.map(message => message.params)).toEqual([
+				{ targetId, download: native },
+				{ targetId, download: completed },
 			]);
-			fixture.event(2, "Browser.downloadWillBegin", { guid: "unrelated", frameId: "other-frame" });
+			fixture.download({ ...native, id: 2, referrer: "https://example.test/2" }, 2);
 			expect(
-				fixture.messages.filter(
-					message => message.method?.startsWith("Browser.download") && message.sessionId === undefined,
-				),
+				fixture.messages.filter(message => message.method === "OMP.download" && message.sessionId === undefined),
 			).toHaveLength(2);
+			expect(fixture.commands.filter(message => message.op === "allowDownloads")).toHaveLength(1);
 		} finally {
 			fixture.close();
 		}
 	});
 
-	test("returns the debugger capability failure instead of acknowledging unsupported downloads", async () => {
+	test("preserves the real debugger failure for a page-session native CDP command", async () => {
 		const fixture = relayFixture();
 		try {
 			const attached = await fixture.command("Target.attachToTarget", {
@@ -162,22 +179,48 @@ describe("relay native download capability", () => {
 				message => message.op === "send" && message.method === "Browser.setDownloadBehavior",
 			);
 			if (!forwarded) throw new Error("Browser command was not forwarded");
-			fixture.reply(forwarded.id, "Not allowed by chrome.debugger");
-			expect((await behavior).error?.message).toContain("Download tracking is not supported");
+			fixture.reply(forwarded.id, { error: "Not allowed by chrome.debugger" });
+			expect(await behavior).toMatchObject({ error: { message: "Not allowed by chrome.debugger" } });
 		} finally {
 			fixture.close();
 		}
 	});
 
-	test("does not select unrelated user tabs to arm browser-wide tracking", async () => {
+	test("rejects browser-wide CDP tracking without selecting unrelated user tabs", async () => {
 		const fixture = relayFixture();
 		try {
 			const result = await fixture.command("Browser.setDownloadBehavior", {
 				behavior: "default",
 				eventsEnabled: true,
 			});
-			expect(result.error?.message).toContain("requires one adopted relay tab");
-			expect(fixture.commands).toEqual([]);
+			expect(result).toMatchObject({
+				error: { code: -32601, message: expect.stringContaining("OMP.armDownloads") },
+			});
+			const unnamed = await fixture.command("OMP.armDownloads", { armed: true, wait: true, frames: [] });
+			expect(unnamed.error?.message).toContain("names no tab the relay knows");
+			expect(fixture.commands.filter(message => message.op !== "send")).toEqual([]);
+			expect(
+				fixture.commands.filter(
+					message => message.op === "send" && message.method === "Browser.setDownloadBehavior",
+				),
+			).toEqual([]);
+		} finally {
+			fixture.close();
+		}
+	});
+
+	test("rejects a native wait when the extension never advertised chrome.downloads tracking", async () => {
+		const fixture = relayFixture(DOWNLOADS_PROTOCOL_VERSION - 1);
+		try {
+			const targetId = fixture.bridge.listTargets()[0]!.id;
+			const attached = await fixture.command("Target.attachToTarget", { targetId, flatten: true });
+			const sessionId = attached.result?.sessionId;
+			if (typeof sessionId !== "string") throw new Error("Relay did not attach the page session");
+			await fixture.command("OMP.claimTarget", {}, sessionId);
+			const result = await fixture.command("OMP.armDownloads", { targetId, armed: true, wait: true, frames: [] });
+			expect(result.error?.message).toContain("predates download tracking");
+			expect(result.result).toBeUndefined();
+			expect(fixture.commands.filter(message => message.op === "allowDownloads")).toEqual([]);
 		} finally {
 			fixture.close();
 		}

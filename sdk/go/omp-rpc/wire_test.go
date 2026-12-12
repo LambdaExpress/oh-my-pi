@@ -51,6 +51,30 @@ func TestSessionEventsRouteThroughNestedUnions(t *testing.T) {
 	}
 }
 
+func TestInjectedSourcesRouteAndRoundTrip(t *testing.T) {
+	line := `{"type":"context_injected","items":[{"kind":"skill","label":"reviewer","count":2,"preview":"Check cancellation ownership."}]}`
+	event, ok := decodeFrame(t, line).(ContextInjectedEvent)
+	if !ok || len(event.Items) != 1 || event.Items[0].Label != "reviewer" || event.Items[0].Count == nil || *event.Items[0].Count != 2 {
+		t.Fatalf("injected source: %#v", event)
+	}
+	encoded, err := json.Marshal(event)
+	if err != nil || !strings.Contains(string(encoded), `"type":"context_injected"`) || !strings.Contains(string(encoded), `"count":2`) {
+		t.Fatalf("re-encode: %s %v", encoded, err)
+	}
+}
+
+func TestHtmlFormKeepsTheExactConsumerPayload(t *testing.T) {
+	line := `{"type":"extension_ui_request","id":"form-1","method":"form","html":"<form><input name=\"target\" value=\"生产\" required></form>"}`
+	request, ok := decodeFrame(t, line).(ExtensionUiRequest)
+	if !ok {
+		t.Fatalf("form request: %#v", request)
+	}
+	form, ok := request.Value.(FormUiRequest)
+	if !ok || form.HTML != `<form><input name="target" value="生产" required></form>` {
+		t.Fatalf("HTML form: %#v", request.Value)
+	}
+}
+
 func TestExtensionUiRequestRoutesByMethod(t *testing.T) {
 	value := decodeFrame(t, `{"type":"extension_ui_request","id":"ui-1","method":"confirm","title":"Delete?","message":"Really"}`)
 	request, ok := value.(ExtensionUiRequest)

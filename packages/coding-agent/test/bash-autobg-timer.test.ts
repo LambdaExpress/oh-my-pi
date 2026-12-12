@@ -1,109 +1,116 @@
-/**
- * Regression test for #7235: Bash auto-background must release the threshold
- * timer once the command finishes first, instead of leaving a live `Bun.sleep`
- * timer that keeps the event loop alive until the threshold expires (delaying
- * SDK/headless shutdown). Timer keep-alive is only observable in a child
- * process, so this spawns the real BashTool auto-background path against a 30s
- * threshold and asserts the process exits promptly rather than after 30s.
- */
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { AsyncJobManager } from "../src/async/job-manager";
+import { Settings } from "../src/config/settings";
+import { releaseShellSessions } from "../src/exec/bash-executor";
+import { BashTool } from "../src/tools/bash";
+import * as path from "node:path";
+import { runBun } from "./helpers/Ucodingagen30";
 
-const PROBE_PATH = path.join(import.meta.dir, "fixtures", "bash-autobg-exit-probe.ts");
-const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
-// Fixed: probe exits ~0.5s. Buggy: held ~30s by the retained threshold timer.
-const PROMPT_EXIT_MS = 15_000;
+const probe = path.join(import.meta.dir, "fixtures", "bash-autobg-exit-probe.ts");
 
-describe("bash auto-background threshold timer (#7235)", () => {
-	it("does not keep the event loop alive after a fast command completes", async () => {
-		const start = performance.now();
-		const proc = Bun.spawn([process.execPath, PROBE_PATH], {
-			cwd: REPO_ROOT,
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "pipe",
+it("publishes the children of a promoted command before reporting its exit", async () => {
+	const dir = TempDir.createSync("omp-timed-job-");
+	const manager = new AsyncJobManager({});
+	try {
+		const tool = new BashTool({
+			cwd: dir.path(),
+			getSessionFile: () => null,
+			getSessionId: () => dir.path(),
+			getSessionSpawns: () => "*",
+			hasUI: false,
+			settings: Settings.isolated(),
+			asyncJobManager: manager,
 		});
-		// Integration test of real event-loop keep-alive across a process boundary:
-		// the child's wall-clock exit time IS the contract, so fake timers cannot
-		// apply (they cannot control another process's clock). This real-timer
-		// watchdog only bounds a wedged child — a retained threshold timer would
-		// otherwise hold it for the full 30s.
-		const watchdog = setTimeout(() => {
-			try {
-				proc.kill("SIGKILL");
-			} catch {}
-		}, 28_000);
-		try {
-			const [exitCode, stdout, stderr] = await Promise.all([
-				proc.exited,
-				new Response(proc.stdout).text(),
-				new Response(proc.stderr).text(),
-			]);
-			const elapsedMs = performance.now() - start;
-
-			expect(stderr).toBe("");
-			expect(exitCode).toBe(0);
-			expect(JSON.parse(stdout.trim())).toEqual({ done: true, output: "hi" });
-			expect(elapsedMs).toBeLessThan(PROMPT_EXIT_MS);
-		} finally {
-			clearTimeout(watchdog);
-		}
-	}, 30_000);
+		const result = await tool.execute("promoted", {
+			command: "until test -e release; do sleep 0.02; done; sleep 20 & echo started",
+			timeout: 1.5,
+		});
+		const id = result.details?.async?.jobId;
+		if (!id) throw new Error("expected timer promotion");
+		const parent = manager.getJob(id);
+		if (!parent) throw new Error("missing command job");
+		await Bun.write(dir.join("release"), "");
+		await parent.promise;
+		const child = manager.getAllJobs().find(job => job.origin === "shellChild");
+		if (!child) throw new Error("missing promoted child");
+		expect(parent.status).toBe("completed");
+		expect(parent.resultText).toContain(`proc://${child.id}`);
+		expect(child.id).not.toBe(id);
+		expect(child.holdsRun).toBe(false); // Even a finite shell child does not hold a headless final answer.
+	} finally {
+		manager.cancelAll();
+		await manager.dispose();
+		releaseShellSessions(dir.path());
+		await dir.remove();
+	}
 });
 
-describe("Bash 显式前台执行", () => {
+it("does not keep the event loop alive after a fast bash command completes (#7235)", async () => {
+	const start = performance.now();
+	const { exitCode, stdout, stderr } = await runBun([probe], path.resolve(import.meta.dir, "../../.."));
+	expect(exitCode, stderr).toBe(0);
+	expect(JSON.parse(stdout)).toEqual({ done: true, output: "hi" });
+	// A leaked auto-background timer keeps the process alive for the entire foreground window.
+	expect(performance.now() - start).toBeLessThan(15_000);
+}, 32_000);
+
+describe("Bash foreground execution", () => {
 	it.each([
 		{ exitCode: 0, timeout: 600 },
 		{ exitCode: 7, timeout: 300 },
-	])("async=false 在自动后台阈值之后返回最终结果（退出码 $exitCode）", async ({ exitCode, timeout }) => {
-		const thresholdMs = 10;
-		const deliveries: string[] = [];
-		const manager = new AsyncJobManager({
-			onJobComplete: (_jobId, text) => {
+	])(
+		"returns the final result when timed promotion is disabled (exit code $exitCode)",
+		async ({ exitCode, timeout }) => {
+			const deliveries: string[] = [];
+			const notifications: string[] = [];
+			const manager = new AsyncJobManager({});
+			manager.registerDeliverySink("Main", (_jobId, text) => {
 				deliveries.push(text);
-			},
-		});
-		const session = {
-			cwd: process.cwd(),
-			hasUI: false,
-			skills: [],
-			getSessionFile: () => null,
-			getSessionId: () => "foreground-autobg-regression",
-			asyncJobManager: manager,
-			settings: Settings.isolated({
-				"bash.autoBackground.enabled": true,
-				"bash.autoBackground.thresholdMs": thresholdMs,
-				"bashInterceptor.enabled": false,
-			}),
-			getClientBridge: () => undefined,
-		} as unknown as ToolSession;
-
-		try {
-			const result = await new BashTool(session).execute("foreground-call", {
-				command: `printf 'start\\n'; sleep 0.05; printf 'done\\n'; exit ${exitCode}`,
-				timeout,
-				pty: false,
-				async: false,
 			});
-			const text = result.content.find(block => block.type === "text")?.text ?? "";
+			const session: ToolSession = {
+				cwd: process.cwd(),
+				hasUI: false,
+				timedPromotion: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+				getSessionId: () => "foreground-autobg-regression",
+				getAgentId: () => "Main",
+				asyncJobManager: manager,
+				settings: Settings.isolated({
+					"bashInterceptor.enabled": false,
+					"launch.enabled": false,
+				}),
+				openAsyncNotify: () => batch => {
+					notifications.push(batch.lines.join("\n"));
+				},
+			};
 
-			expect(text).toContain("start\ndone");
-			expect(result.isError).toBe(exitCode === 0 ? undefined : true);
-			// Successful commands omit exit-code details; failures retain the final status.
-			expect(result.details?.exitCode).toBe(exitCode === 0 ? undefined : exitCode);
-			expect(result.details?.timeoutSeconds).toBe(timeout);
-			expect(result.details?.wallTimeMs).toBeGreaterThanOrEqual(thresholdMs);
-			expect(result.details?.async).toBeUndefined();
-			await manager.waitForAll();
-			await manager.drainDeliveries({ timeoutMs: 1 });
-			expect(manager.getAllJobs()).toEqual([]);
-			expect(deliveries).toEqual([]);
-		} finally {
-			await manager.dispose();
-		}
-	});
+			try {
+				const result = await new BashTool(session).execute("foreground-call", {
+					command: `printf 'start\\n'; sleep 0.05; printf 'done\\n'; exit ${exitCode}`,
+					timeout,
+					pty: false,
+					notify: "done",
+				});
+				const text = result.content.find(block => block.type === "text")?.text ?? "";
+
+				expect(text).toContain("start\ndone");
+				expect(result.isError).toBe(exitCode === 0 ? undefined : true);
+				// Successful commands omit exit-code details; failures retain the final status.
+				expect(result.details?.exitCode).toBe(exitCode === 0 ? undefined : exitCode);
+				expect(result.details?.timeoutSeconds).toBe(timeout);
+				expect(result.details?.async).toBeUndefined();
+				await manager.waitForAll();
+				await manager.drainDeliveries({ timeoutMs: 1 });
+				expect(manager.getAllJobs()).toEqual([]);
+				expect(deliveries).toEqual([]);
+				expect(notifications).toEqual([]);
+			} finally {
+				await manager.dispose();
+				releaseShellSessions("foreground-autobg-regression");
+			}
+		},
+	);
 });

@@ -41,7 +41,8 @@ console.log();
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 
 export default function (pi: ExtensionAPI) {
-	const z = pi.zod;
+	const type = pi.arktype;
+	const parameters = type({ input: type.string });
 
 	pi.on("agent_start", async () => {
 		console.log("[Extension] Agent starting");
@@ -58,14 +59,12 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// Register a custom tool
-	pi.registerTool({
+	pi.registerTool<typeof parameters>({
 		name: "my_tool",
 		label: "My Tool",
 		description: "Does something useful",
-		parameters: z.object({
-			input: z.string(),
-		}),
-		execute: async (_toolCallId, params, _onUpdate, _ctx, _signal) => ({
+		parameters,
+		execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => ({
 			content: [{ type: "text", text: \`Processed: \${params.input}\` }],
 			details: {},
 		}),

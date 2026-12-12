@@ -457,7 +457,7 @@ export async function run(opts: RunOptions): Promise<void> {
 			if (opts.metadataHelp) {
 				await opts.metadataHelp(config);
 			} else {
-				renderRootHelp(config);
+				renderRootHelp(config, tr);
 			}
 		}
 		return;

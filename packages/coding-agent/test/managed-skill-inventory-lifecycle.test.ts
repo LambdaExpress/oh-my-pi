@@ -7,28 +7,36 @@ import {
 	getManagedSkillsDir,
 	writeManagedSkill,
 } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
-import { SkillDescriptionCatalog } from "@oh-my-pi/pi-coding-agent/extensibility/skill-descriptions";
+import { renderSkillDescriptions } from "@oh-my-pi/pi-coding-agent/extensibility/skill-descriptions";
 import {
 	loadSkills,
-	resetActiveSkillsForTests,
+	getActiveSkills,
+	loadSkillPrompt,
+	loadSkillPromptBody,
+	renderSkillPromptMessage,
 	setActiveSkills,
 	type Skill,
 } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { __saveDirsForTests, getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 
 // All files and managed mutations are confined to a throwaway profile.
 describe("managed skill inventory lifecycle (#37)", () => {
 	let home: string;
 	let cwd: string;
-	let originalAgentDir: string;
+	let restoreDirs: () => void;
 	let restoreHome: () => void;
 	let restoreStat: (() => void) | undefined;
+	let previousSkills: readonly Skill[];
+	const kits: LeanSessionKit[] = [];
 	const handler = new SkillProtocolHandler();
 
 	beforeEach(async () => {
-		originalAgentDir = getAgentDir();
+		restoreDirs = __saveDirsForTests();
+		previousSkills = getActiveSkills();
 		home = await fs.mkdtemp(path.join(os.tmpdir(), "omp-skill-inventory-lifecycle-"));
 		cwd = path.join(home, "work");
 		await fs.mkdir(cwd);
@@ -40,10 +48,14 @@ describe("managed skill inventory lifecycle (#37)", () => {
 	afterEach(async () => {
 		restoreStat?.();
 		restoreStat = undefined;
-		resetActiveSkillsForTests();
-		setAgentDir(originalAgentDir);
-		restoreHome();
-		await fs.rm(home, { recursive: true, force: true });
+		try {
+			for (const kit of kits.splice(0)) await kit[Symbol.asyncDispose]();
+		} finally {
+			setActiveSkills(previousSkills);
+			restoreHome();
+			restoreDirs();
+			await fs.rm(home, { recursive: true, force: true });
+		}
 	});
 
 	async function discover(): Promise<Skill[]> {
@@ -53,6 +65,7 @@ describe("managed skill inventory lifecycle (#37)", () => {
 	async function create(): Promise<string> {
 		const { path: file } = await writeManagedSkill({
 			action: "create",
+			origin: { generator: "manage_skill" },
 			name: "inventory-lifecycle",
 			description: "Use for the original workflow.",
 			body: "Original instructions.",
@@ -66,21 +79,25 @@ describe("managed skill inventory lifecycle (#37)", () => {
 		let skills = await discover();
 		expect(skills).toHaveLength(1);
 		expect(skills[0].description).toBe("Use for the original workflow.");
-		setActiveSkills(skills);
-		expect((await handler.resolve(parseInternalUrl("skill://inventory-lifecycle"))).content).toContain(
+		const loaded = await loadSkillPrompt(skills[0]!);
+		expect(loaded.body).toBe("Original instructions.");
+		expect(renderSkillPromptMessage(loaded.skill, { args: "" }, loaded.body).message).toContain(
+			"Original instructions.",
+		);
+		expect((await handler.resolve(parseInternalUrl("skill://inventory-lifecycle"), { skills })).content).toContain(
 			"Original instructions.",
 		);
 
 		await writeManagedSkill({
 			action: "update",
+			origin: { generator: "manage_skill" },
 			name: "inventory-lifecycle",
 			description: "Use for the updated workflow.",
 			body: "Updated instructions.",
 		});
 		skills = await discover();
 		expect(skills[0].description).toBe("Use for the updated workflow.");
-		setActiveSkills(skills);
-		expect((await handler.resolve(parseInternalUrl("skill://inventory-lifecycle"))).content).toContain(
+		expect((await handler.resolve(parseInternalUrl("skill://inventory-lifecycle"), { skills })).content).toContain(
 			"Updated instructions.",
 		);
 
@@ -102,21 +119,30 @@ describe("managed skill inventory lifecycle (#37)", () => {
 	it("retracts deleted instruction files from fresh catalogs, frozen hints, and URI completion", async () => {
 		const file = await create();
 		const skills = await discover();
-		setActiveSkills(skills);
-		const catalog = new SkillDescriptionCatalog();
-		expect(catalog.render(skills)).toHaveLength(1);
-		expect(catalog.snapshot(skills)).toHaveLength(1);
+		const kit = new LeanSessionKit("managed-skill-session-");
+		kits.push(kit);
+		const { session } = await kit.create({
+			cwd,
+			agentDir: getAgentDir(),
+			skills,
+			toolNames: ["read"],
+			settings: Settings.isolated({ "memory.backend": "off", "compaction.enabled": false }),
+		});
+		const frozen = session.renderedSkills;
+		expect(renderSkillDescriptions(skills)).toHaveLength(1);
+		expect(frozen.map(skill => skill.filePath)).toContain(file);
 		// Delete just SKILL.md: the skill directory and the old session snapshot remain.
 		await fs.unlink(file);
 		expect(await discover()).toEqual([]);
-		expect(catalog.render(skills)).toEqual([]);
-		expect(catalog.snapshot(skills)).toEqual([]);
-		expect(new SkillDescriptionCatalog().render(skills)).toEqual([]);
-		expect(await handler.complete()).toEqual([]);
-		await expect(handler.resolve(parseInternalUrl("skill://inventory-lifecycle"))).rejects.toThrow(
+		expect(renderSkillDescriptions(skills)).toEqual([]);
+		expect(renderSkillDescriptions(frozen)).toEqual([]);
+		expect(session.renderedSkills).toEqual([]);
+		await expect(loadSkillPromptBody(skills[0]!)).rejects.toThrow();
+		expect(await handler.complete(undefined, { skills })).toEqual([]);
+		await expect(handler.resolve(parseInternalUrl("skill://inventory-lifecycle"), { skills })).rejects.toThrow(
 			/Skill resource unavailable:[\s\S]*Refresh skills/,
 		);
-		expect(await handler.locate(parseInternalUrl("skill://inventory-lifecycle"))).toBeNull();
+		expect(await handler.locate(parseInternalUrl("skill://inventory-lifecycle"), { skills })).toBeNull();
 		expect(await Bun.file(path.join(getManagedSkillsDir(), "inventory-lifecycle", "SKILL.md")).exists()).toBe(false);
 	});
 

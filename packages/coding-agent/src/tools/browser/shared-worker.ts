@@ -1,9 +1,16 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
-import { $env, isEnoent } from "@oh-my-pi/pi-utils";
+import { isEnoent, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { probeCdpStatus } from "./attach";
-import { discardOwnedProfileSessions, seedOwnedProfilePreferences } from "./launch";
+import {
+	browserConnection,
+	connectPuppeteer,
+	discardOwnedProfileSessions,
+	loadPuppeteer,
+	seedOwnedProfilePreferences,
+} from "./launch";
+import { untilAbortedOrReleased } from "./op-timeouts";
 import { SHARED_BROWSER_WORKER_CONFIG_ENV, type SharedBrowserWorkerConfig } from "./shared-worker-protocol";
 
 const STARTUP_TIMEOUT_MS = 25_000;
@@ -11,6 +18,8 @@ const STARTUP_POLL_MS = 100;
 const HEALTH_POLL_MS = 500;
 const HEALTH_FAILURE_LIMIT = 6;
 const PROBE_TIMEOUT_MS = 500;
+const PROBE_CAP_MS = PROBE_TIMEOUT_MS + 1_500;
+const PROBE_STALLED = new Error("Shared Chromium CDP probe did not settle");
 const DEVTOOLS_ACTIVE_PORT_FILE = "DevToolsActivePort";
 
 function canonicalPath(value: string, cwd: string): string {
@@ -72,20 +81,66 @@ async function readDevToolsEndpoint(userDataDir: string): Promise<string | undef
 	return `ws://127.0.0.1:${port}${browserPath}`;
 }
 
-async function endpointIsAlive(endpoint: string): Promise<boolean> {
+async function endpointIsAlive(endpoint: string, signal?: AbortSignal): Promise<boolean> {
 	const url = new URL(endpoint);
-	const status = await probeCdpStatus(`http://${url.host}/json/version`, { timeoutMs: PROBE_TIMEOUT_MS });
-	return status !== null && status >= 200 && status < 300;
+	try {
+		const status = await withTimeout(
+			untilAborted(signal, () =>
+				probeCdpStatus(`http://${url.host}/json/version`, { timeoutMs: PROBE_TIMEOUT_MS, signal }),
+			),
+			PROBE_CAP_MS,
+			PROBE_STALLED,
+		);
+		return status !== null && status >= 200 && status < 300;
+	} catch (error) {
+		if (error === PROBE_STALLED) return false;
+		throw error;
+	}
 }
 
-async function waitForDevToolsEndpoint(userDataDir: string): Promise<string> {
+async function waitForDevToolsEndpoint(userDataDir: string, signal?: AbortSignal): Promise<string> {
 	const deadline = Date.now() + STARTUP_TIMEOUT_MS;
 	while (Date.now() < deadline) {
-		const endpoint = await readDevToolsEndpoint(userDataDir);
-		if (endpoint && (await endpointIsAlive(endpoint))) return endpoint;
-		await Bun.sleep(STARTUP_POLL_MS);
+		const endpoint = await untilAborted(signal, () => readDevToolsEndpoint(userDataDir));
+		if (endpoint && (await endpointIsAlive(endpoint, signal))) return endpoint;
+		await untilAborted(signal, () => Bun.sleep(STARTUP_POLL_MS));
 	}
 	throw new Error(`Chromium did not publish a reachable DevTools endpoint within ${STARTUP_TIMEOUT_MS}ms`);
+}
+
+/** The PID is Chromium's own report, checked against the exact executable and root profile before publishing it. */
+async function browserPid(endpoint: string, config: SharedBrowserWorkerConfig, signal: AbortSignal): Promise<number> {
+	const puppeteer = await untilAborted(signal, () => loadPuppeteer());
+	const browser = await untilAbortedOrReleased(
+		signal,
+		connectPuppeteer(puppeteer, {
+			browserWSEndpoint: endpoint,
+			defaultViewport: null,
+			protocolTimeout: PROBE_CAP_MS,
+			targetFilter: () => false,
+		}),
+		async late => await late.disconnect(),
+	);
+	try {
+		const { processInfo } = await untilAborted(signal, () =>
+			browserConnection(browser).send("SystemInfo.getProcessInfo"),
+		);
+		const pid = processInfo.find(entry => entry.type === "browser")?.id;
+		if (!Number.isSafeInteger(pid) || pid === undefined || pid <= 0)
+			throw new Error("Chromium did not report its actual browser PID");
+		const owner = Process.fromPid(pid);
+		if (
+			!owner ||
+			owner.status() !== ProcessStatus.Running ||
+			!Process.fromPath(config.executablePath).some(candidate => candidate.pid === pid) ||
+			!browserArgsUseProfile(owner.args(), config.userDataDir, config.cwd)
+		) {
+			throw new Error("Chromium's reported PID did not own the expected executable and root profile");
+		}
+		return pid;
+	} finally {
+		await browser.disconnect();
+	}
 }
 
 async function relay(stream: ReadableStream<Uint8Array>, write: (chunk: Uint8Array) => boolean): Promise<void> {
@@ -111,8 +166,8 @@ async function waitForStdinClose(): Promise<void> {
 }
 
 function loadConfig(): SharedBrowserWorkerConfig {
-	const raw = $env[SHARED_BROWSER_WORKER_CONFIG_ENV];
-	delete $env[SHARED_BROWSER_WORKER_CONFIG_ENV];
+	const raw = process.env[SHARED_BROWSER_WORKER_CONFIG_ENV];
+	delete process.env[SHARED_BROWSER_WORKER_CONFIG_ENV];
 	if (!raw) throw new Error(`${SHARED_BROWSER_WORKER_CONFIG_ENV} is required`);
 	const parsed = JSON.parse(raw) as Partial<SharedBrowserWorkerConfig>;
 	if (
@@ -129,12 +184,19 @@ function loadConfig(): SharedBrowserWorkerConfig {
 }
 
 /**
- * Keep broker ownership attached to Chromium on Windows, where launching the
- * GUI executable can report a clean process exit while the real browser keeps
- * running. The CDP endpoint is the source of truth for readiness and liveness.
+ * The global daemon's Windows process unit: a GUI launcher can exit cleanly while Chromium keeps running.
+ * CDP is the real lifetime, and stdin EOF releases the exact owned profile before the daemon escalates its stop.
  */
 export async function runSharedBrowserWorker(): Promise<void> {
 	const config = loadConfig();
+	const stop = new AbortController();
+	let ownerClosed = false;
+	const shutdown = waitForStdinClose().then(() => {
+		ownerClosed = true;
+		stop.abort();
+		return true;
+	});
+	void shutdown.catch(error => stop.abort(error));
 	await fs.mkdir(config.userDataDir, { recursive: true });
 	await terminateProfileBrowsers(config);
 	await removeStaleDevToolsPort(config.userDataDir);
@@ -143,6 +205,10 @@ export async function runSharedBrowserWorker(): Promise<void> {
 	await seedOwnedProfilePreferences(config.userDataDir);
 	await discardOwnedProfileSessions(config.userDataDir);
 
+	if (stop.signal.aborted) {
+		if (ownerClosed) return;
+		throw stop.signal.reason;
+	}
 	const browser = Bun.spawn([config.executablePath, ...config.args], {
 		cwd: config.cwd,
 		env: Bun.env,
@@ -155,17 +221,25 @@ export async function runSharedBrowserWorker(): Promise<void> {
 	void relay(browser.stderr, chunk => process.stderr.write(chunk)).catch(() => {});
 
 	try {
-		const endpoint = await waitForDevToolsEndpoint(config.userDataDir);
-		process.stdout.write(`DevTools listening on ${endpoint}\n`);
+		const endpoint = await waitForDevToolsEndpoint(config.userDataDir, stop.signal);
+		const confirmationSignal = AbortSignal.any([stop.signal, AbortSignal.timeout(PROBE_CAP_MS)]);
+		const pid = await withTimeout(
+			browserPid(endpoint, config, confirmationSignal),
+			PROBE_CAP_MS,
+			"Chromium PID confirmation timed out",
+		);
+		// Chrome's forwarded startup log cannot satisfy the daemon's readiness expression.
+		process.stdout.write(`OMP Chromium ready: pid=${pid} ${endpoint}\n`);
 
-		const shutdown = waitForStdinClose().then(() => true);
 		let failures = 0;
 		while (failures < HEALTH_FAILURE_LIMIT) {
 			const stopRequested = await Promise.race([shutdown, Bun.sleep(HEALTH_POLL_MS).then(() => false)]);
 			if (stopRequested) return;
-			failures = (await endpointIsAlive(endpoint)) ? 0 : failures + 1;
+			failures = (await endpointIsAlive(endpoint, stop.signal)) ? 0 : failures + 1;
 		}
 		throw new Error("Shared Chromium DevTools endpoint became unreachable");
+	} catch (error) {
+		if (!ownerClosed) throw error;
 	} finally {
 		await terminateProfileBrowsers(config);
 	}

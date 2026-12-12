@@ -7,8 +7,8 @@ A built-in provider is described in two halves:
   variables, catalog-discovery policy, seed models, and provider compat rules.
   Runtime discovery factories live in
   `src/provider-models/descriptors.ts`'s `MODEL_MANAGER_FACTORIES` table.
-  `KnownProvider`, `PROVIDER_DESCRIPTORS`, and `DEFAULT_MODEL_PER_PROVIDER`
-  derive from the compiled catalog entries and that factory table.
+  `PROVIDER_DESCRIPTORS` and `DEFAULT_MODEL_PER_PROVIDER` derive from the
+  compiled catalog entries and that factory table.
 - **Auth half** (`packages/catalog` + `packages/ai`): an
   `auth "<id>"` entry in `packages/catalog/src/compat/rules/auth/<id>.kdl`.
   `packages/ai/src/registry/build.ts` interprets the compiled policy into a
@@ -43,6 +43,9 @@ factory only if the provider supports model listing.
    `env hook="…"` computed resolver.
 3. **If login is visible, add its ID to `auth/_order.kdl`.**
    The compiler requires every visible loginable provider in `login-order`.
+   Another region, plan or sign-in method of a vendor already listed joins
+   that vendor's `login-group` there, and declares `logo "<id>"` in its auth
+   node when its own ID has no logo.
    There is no hand-maintained `ALL` array or per-provider definition file in
    `packages/ai/src/registry/`.
 4. **If models are discoverable, add a factory to `MODEL_MANAGER_FACTORIES`**
@@ -54,8 +57,8 @@ factory only if the provider supports model listing.
    constructed by the coding-agent runtime instead.
 5. **Regenerate compiled rules and the bundled catalog.** From the repo root,
    run `bun run gen:compat`, then `bun run gen:models` with the discovery
-   credentials needed by the provider. `gen:compat` writes `rules.json`,
-   `auth-ids.ts`, and `provider-ids.ts` under `packages/catalog/src/compat/`.
+   credentials needed by the provider. `gen:compat` writes
+   `packages/catalog/src/compat/rules.json`.
    For a provider-only catalog update, use `bun run gen:models --provider <id>`
    to regenerate that provider while preserving every other provider's committed
    snapshot. Cross-provider reference data remains available to the generator.
@@ -97,40 +100,44 @@ authorization-code flow, and `github-copilot.kdl` for a custom flow.
 **Catalog KDL** (compiled by
 `packages/catalog/scripts/compat-compiler/compile-providers.ts`):
 
-| Node | Effect |
-| ---- | ------ |
-| `default-model "id"` | Required for a catalog entry. Supplies `DEFAULT_MODEL_PER_PROVIDER`. |
-| `env "VAR" …` | Ordered runtime API-key environment fallbacks, unless overridden by auth policy. |
-| `allow-unauthenticated #true` | Allows runtime discovery-manager creation without credentials. Does not by itself make hosted inference keyless. |
-| `dynamic-models-authoritative #true` | Successful discovery replaces bundled provider models rather than retaining fallback-only IDs. |
-| `skip-cross-provider-reference-fills #true` | Prevents generation from borrowing reasoning, modalities, and limits from same-ID rows on other providers. |
-| `keep-bundled-names #true` | Runtime discovery and its cache keep a bundled row's display name instead of the live one, so a model's name does not change once discovery lands. For hosts whose live names are slug-like (`openai-codex`). |
-| `discovery label="…"` | Enables catalog generation for an entry with a discovery factory. Optional `oauth-provider`, `allow-unauthenticated`, and child `env` select generation credentials/policy. |
-| `seed api="…" base-url="…"` | Defines reviewed model rows; individual rows may override API and base URL. Each row needs `name`, `reasoning`, `input`, `cost`, and `limits`. |
-| Seed `bundle` / `precedence` | `bundle="always"` is the default; `"fallback"` omits seeds after authoritative discovery, and `"empty"` emits them only if the provider has no rows. Default `precedence="upstream"` lets upstream rows win; `"seed"` pins the seed row. |
-| `kind-apis { … }` | Maps non-chat catalog kinds to their runner APIs. |
-| Compat/thinking/catalog directives | Deployment policy, optionally scoped to classes, revisions, families, or model IDs. See `src/compat/axes.ts` and existing provider rules. |
+| Node                                        | Effect                                                                                                                                                                                                                                   |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `default-model "id"`                        | Required for a catalog entry. Supplies `DEFAULT_MODEL_PER_PROVIDER`.                                                                                                                                                                     |
+| `env "VAR" …`                               | Ordered runtime API-key environment fallbacks, unless overridden by auth policy.                                                                                                                                                         |
+| `allow-unauthenticated #true`               | Allows runtime discovery-manager creation without credentials. Does not by itself make hosted inference keyless.                                                                                                                         |
+| `dynamic-models-authoritative #true`        | Successful discovery replaces bundled provider models rather than retaining fallback-only IDs.                                                                                                                                           |
+| `skip-cross-provider-reference-fills #true` | Prevents generation from borrowing reasoning, modalities, and limits from same-ID rows on other providers.                                                                                                                               |
+| `keep-bundled-names #true`                  | Runtime discovery and its cache keep a bundled row's display name instead of the live one, so a model's name does not change once discovery lands. For hosts whose live names are slug-like (`openai-codex`).                            |
+| `discovery label="…"`                       | Enables catalog generation for an entry with a discovery factory. Optional `oauth-provider`, `allow-unauthenticated`, and child `env` select generation credentials/policy.                                                              |
+| `seed api="…" base-url="…"`                 | Defines reviewed model rows; individual rows may override API and base URL. Each row needs `name`, `reasoning`, `input`, `cost`, and `limits`.                                                                                           |
+| Seed `bundle` / `precedence`                | `bundle="always"` is the default; `"fallback"` omits seeds after authoritative discovery, and `"empty"` emits them only if the provider has no rows. Default `precedence="upstream"` lets upstream rows win; `"seed"` pins the seed row. |
+| `kind-apis { … }`                           | Maps non-chat catalog kinds to their runner APIs.                                                                                                                                                                                        |
+| Compat/thinking/catalog directives          | Deployment policy, optionally scoped to classes, revisions, families, or model IDs. See `src/compat/axes.ts` and existing provider rules.                                                                                                |
 
 **Auth KDL** (compiled by
 `packages/catalog/scripts/compat-compiler/compile-auth.ts`):
 
-| Node | Effect |
-| ---- | ------ |
-| `name "…"` | Required display name. |
-| `env "VAR" …` / `env hook="…"` | Overrides catalog environment fallbacks with an ordered list or computed resolver. |
-| `login "api-key" { … }` | Paste-a-key login with optional validation. |
-| `login "oauth-code" { … }` | Declarative authorization-code flow. Requires an explicit `refresh` policy. |
-| `login "device-code" { … }` | Declarative device-code flow. Requires an explicit `refresh` policy. |
-| `login "custom" hook="…"` | Lazy whole-flow hook when the declarative grammar is insufficient. |
-| `refresh { … }` / `refresh hook="…"` / `refresh "none"` | Token refresh policy, custom refresher, or explicit no-refresh policy. |
-| `available #false` | Marks the login entry unavailable. |
-| `show-in-login-list #false` | Hides a login flow from the interactive list. |
-| `store-as "id"` | Stores credentials under another provider ID. |
-| `callback-port N`, `paste-code #true` | Coding-agent/broker callback metadata; OAuth-code flows derive these from their callback policy unless overridden. |
-| `oauth-token-env "VAR" …` | Dedicated OAuth environment tokens; borrowed API-key aliases do not make this provider automatically available. |
-| `org-scoped-identity #true` | Distinguishes stored accounts by organization as well as identity. |
-| `api-key-format "structured"` | Declares a transport-specific credential encoding rather than a plain bearer. |
-| `allows-missing-api-key #true`, `native-auth-api "api" …` | Marks transport-owned authentication paths. |
+| Node                                                      | Effect                                                                                                             |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `name "…"`                                                | Required display name.                                                                                             |
+| `env "VAR" …` / `env hook="…"`                            | Overrides catalog environment fallbacks with an ordered list or computed resolver.                                 |
+| `login "api-key" { … }`                                   | Paste-a-key login with optional validation.                                                                        |
+| `login "oauth-code" { … }`                                | Declarative authorization-code flow. Requires an explicit `refresh` policy.                                        |
+| `login "device-code" { … }`                               | Declarative device-code flow. Requires an explicit `refresh` policy.                                               |
+| `login "custom" hook="…"`                                 | Lazy whole-flow hook when the declarative grammar is insufficient.                                                 |
+| `refresh { … }` / `refresh hook="…"` / `refresh "none"`   | Token refresh policy, custom refresher, or explicit no-refresh policy.                                             |
+| `available #false`                                        | Marks the login entry unavailable.                                                                                 |
+| `show-in-login-list #false`                               | Hides a login flow from the interactive list.                                                                      |
+| `store-as "id"`                                           | Stores credentials under another provider ID.                                                                      |
+| `logo "id"`                                               | Shows another provider's brand logo (a regional or alternate deployment of its product).                           |
+| `callback-port N`, `paste-code #true`                     | Coding-agent/broker callback metadata; OAuth-code flows derive these from their callback policy unless overridden. |
+| `device-bound #true`                                      | Logins depend on a key only this machine holds; they stay in the local `agent.db` and never reach the auth broker. |
+| `sign-out hook="…" label="…"`                             | Revokes the grant upstream. The optional label separates local sign-out and disconnect in the account picker.     |
+| `manage-url "https://…" label="…"`                       | Host page where the user manages the app's access, with an optional public link label.                             |
+| `oauth-token-env "VAR" …`                                 | Dedicated OAuth environment tokens; borrowed API-key aliases do not make this provider automatically available.    |
+| `org-scoped-identity #true`                               | Distinguishes stored accounts by organization as well as identity.                                                 |
+| `api-key-format "structured"`                             | Declares a transport-specific credential encoding rather than a plain bearer.                                      |
+| `allows-missing-api-key #true`, `native-auth-api "api" …` | Marks transport-owned authentication paths.                                                                        |
 
 The compiled types in `packages/catalog/src/compat/types.ts` and the compiler
 are the complete grammar reference. The materialized runtime interface is
@@ -143,6 +150,21 @@ format for built-ins.
   to transports. `resolveModelPolicy` in `packages/catalog/src/compat/resolve.ts`
   applies API defaults, endpoint detection, the KDL cascade, then sparse model
   overrides/fixups; thinking metadata resolves afterward.
+- Declare both input modalities and wire guards for a reviewed visual model.
+  `input-modalities "text" "image"` supplies capability metadata;
+  `strip-image-input #false` overrides a family's text-only protection. Keep
+  the protection for unreviewed deployments instead of disabling it globally.
+- Use `long-context-input-threshold N` for a reviewed standard-window boundary
+  when the serving catalog omits a long-context price tier. It materializes as
+  `Model.longContextInputThreshold`, changes context policy rather than prices,
+  and yields to `cost.longContext.inputThreshold` when the price tier exists.
+- Review native compaction as an actual endpoint contract. Built-in support
+  includes supported Bedrock routes; a custom OpenAI-shaped route needs a
+  compatible effective compaction API, explicit enablement, and a supplied
+  HTTP(S) endpoint/base URL. Anthropic/custom-stream declarations retain their
+  native model and effective-route checks. Do not infer an official endpoint
+  or another provider's support from a cloned id. See
+  [Provider-native compaction](./provider-endpoint-constraints.md#provider-native-compaction).
 - Prefer the shared engines in `packages/ai/src/registry/engine/` for API-key,
   OAuth-code, device-code, and refresh flows. Register computed or custom pieces
   in the appropriate domain table under `registry/hooks/`.
@@ -152,8 +174,8 @@ format for built-ins.
   `ProviderTransport` and an entry in `registry.ts`'s `TRANSPORTS` table. Hooks
   include `prepareModel`, `prepareRequest`, `mapSimpleOptions`, and
   `prepareModelDiscovery`.
-- Extensions register an `OAuthProviderInterface` through
-  `registerOAuthProvider`, not a built-in KDL policy or transport definition.
+- Extensions register an `OAuthProviderInterface` from `@oh-my-pi/pi-ai/registry/oauth/types` through
+  `registerOAuthProvider` from `@oh-my-pi/pi-ai/registry/oauth`, not a built-in KDL policy or transport definition.
   Built-in and extension logins use the same `AuthStorage.oauth.login`
   dispatcher; extension model/API registration is handled separately.
 - Exercise login against its actual credential-protected surface, model

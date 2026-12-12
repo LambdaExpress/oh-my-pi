@@ -1,10 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { parseTailCount } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
-import { splitInternalUrlSel } from "@oh-my-pi/pi-tui/tools/read";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import type { InternalUrlSchemeSpec } from "@oh-my-pi/pi-tui/tools/url-scheme-host";
+import { splitInternalUrlSel } from "@oh-my-pi/pi-coding-agent/tools/details/read";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import type { InternalUrlSelectorSpec } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 
-function sshSpec(scheme: string): InternalUrlSchemeSpec | undefined {
+function sshSpec(scheme: string): InternalUrlSelectorSpec | undefined {
 	return scheme === "ssh" ? { selectors: "lines", portAuthority: true } : undefined;
 }
 

@@ -1,16 +1,19 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import { agentLoop, type AgentMessage, type AgentTool, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import {
+	agentLoop,
+	type AgentMessage,
+	type AgentTool,
+	type AgentToolContext,
+	type AgentToolResult,
+} from "@oh-my-pi/pi-agent-core";
 import type { Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { jsBackend, pythonBackend } from "@oh-my-pi/pi-coding-agent/eval";
 import type { ExecutorBackendResult } from "@oh-my-pi/pi-coding-agent/eval/backend";
-import {
-	cfgEvalAutoBackgroundEnabled,
-	cfgEvalAutoBackgroundThresholdMs,
-} from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import {
@@ -20,21 +23,27 @@ import {
 } from "@oh-my-pi/pi-coding-agent/eval/py/tool-bridge";
 import * as connectionManager from "@oh-my-pi/pi-coding-agent/ssh/connection-manager";
 import * as sshExecutor from "@oh-my-pi/pi-coding-agent/ssh/ssh-executor";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { SshTool } from "@oh-my-pi/pi-coding-agent/tools/ssh";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import { resolveXdevTool, type XdevState } from "@oh-my-pi/pi-coding-agent/tools/xdev";
-import type { EvalToolDetails } from "@oh-my-pi/pi-tui/tools/eval";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
+import { earlierCalls, OBSERVED_BY } from "@oh-my-pi/pi-coding-agent/tools/earlier-calls";
+import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import type { EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 
 const cellReleases: Array<() => void> = [];
 const executions: Promise<unknown>[] = [];
 const kernelOwners = new Set<string>();
 const jobManagers: AsyncJobManager[] = [];
 const controllers: AbortController[] = [];
+const contextCleanups: Array<() => Promise<void>> = [];
 let usesPythonBridge = false;
 let originalPiPy: string | undefined;
 let originalPiJs: string | undefined;
@@ -58,6 +67,7 @@ afterEach(async () => {
 		usesPythonBridge = false;
 		await disposePyToolBridge();
 	}
+	for (const cleanup of contextCleanups.splice(0)) await cleanup();
 	vi.restoreAllMocks();
 	if (originalPiPy === undefined) delete Bun.env.PI_PY;
 	else Bun.env.PI_PY = originalPiPy;
@@ -102,18 +112,35 @@ function makeSession(cwd = process.cwd(), identity = crypto.randomUUID()): ToolS
 		cwd,
 		hasUI: false,
 		enableLsp: false,
+		timedPromotion: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		getEvalSessionId: () => identity,
 		getEvalKernelOwnerId: () => identity,
 		settings: Settings.isolated({
-			"async.enabled": true,
 			"eval.py": true,
 			"eval.js": true,
-			"eval.autoBackground.enabled": false,
-			"tools.speculativeExecution.enabled": false,
-			"images.autoResize": false,
 		}),
+	};
+}
+
+async function createToolContext(session: ToolSession, controller: AbortController): Promise<AgentToolContext> {
+	const directory = TempDir.createSync("eval-tool-context-");
+	const auth = await AuthStorage.create(":memory:");
+	const sessionManager = SessionManager.inMemory(session.cwd);
+	contextCleanups.push(async () => {
+		await sessionManager.close();
+		auth.close();
+		await directory.remove();
+	});
+	return {
+		sessionManager,
+		modelRegistry: new ModelRegistry(auth, directory.join("models.yml"), { settings: session.settings }),
+		model: undefined,
+		isIdle: () => false,
+		hasQueuedMessages: () => false,
+		abort: () => controller.abort(),
+		settings: session.settings,
 	};
 }
 
@@ -149,26 +176,30 @@ function nextTurn(): Promise<void> {
 }
 
 function mount(session: ToolSession, tools: Tool[]): void {
-	const xdev: XdevState = {
+	const commands: ToolCommandState = {
 		tools: new Map(tools.map(tool => [tool.name, tool])),
 		mountedNames: new Set(tools.map(tool => tool.name)),
 		builtInNames: new Set(tools.map(tool => tool.name)),
 		isActive: () => false,
-		resolve: name => resolveXdevTool(xdev, name),
+		resolve: name => resolveToolCommand(commands, name),
 	};
-	session.xdev = xdev;
+	session.toolCommands = commands;
+	session.isToolActive = name => name === "bash";
+	session.timedPromotion = false;
+	cellReleases.push(() => releaseShellSessions(session.cwd));
 }
 
 describe("EvalTool concurrency", () => {
-	it("runs finite Python Eval alongside read and write xd://ssh without releasing the Eval gate", async () => {
-		using directory = TempDir.createSync("eval-concurrency-");
+	it("runs finite Python Eval alongside an HTTP read and mounted SSH without releasing the Eval gate", async () => {
+		const directory = TempDir.createSync("eval-concurrency-");
+		contextCleanups.push(() => directory.remove());
 		const session = makeSession(directory.path());
 		const entered = Promise.withResolvers<void>();
 		const release = createCellGate();
 		const cellEnded = Promise.withResolvers<AgentToolResult>();
 		const independentFinished = Promise.withResolvers<void>();
 		const completed = new Set<string>();
-		vi.spyOn(pythonBackend, "isAvailable").mockResolvedValue(true);
+		vi.spyOn(pythonBackend, "checkAvailability").mockResolvedValue({ ok: true });
 		vi.spyOn(pythonBackend, "execute").mockImplementation(async () => {
 			entered.resolve();
 			await release.promise;
@@ -189,7 +220,12 @@ describe("EvalTool concurrency", () => {
 			"SSH timestamp query",
 		);
 		mount(session, [ssh]);
-		const tools: Tool[] = [new EvalTool(session), new ReadTool(session), new WriteTool(session)];
+		const tools: Tool[] = [new EvalTool(session), new ReadTool(session), new BashTool(session)];
+		const reference = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: () => new Response("independent reference", { headers: { "content-type": "text/plain" } }),
+		});
 		const mock = createMockModel({
 			responses: [
 				{
@@ -200,18 +236,19 @@ describe("EvalTool concurrency", () => {
 							name: "eval",
 							arguments: { language: "py", code: "finite cell", timeout: 20 },
 						},
-						{ type: "toolCall", id: "docs", name: "read", arguments: { path: "xd://ssh" } },
+						{
+							type: "toolCall",
+							id: "docs",
+							name: "read",
+							arguments: { path: `http://127.0.0.1:${reference.port}/reference` },
+						},
 						{
 							type: "toolCall",
 							id: "query",
-							name: "write",
+							name: "bash",
 							arguments: {
-								path: "xd://ssh",
-								content: JSON.stringify({
-									host: "probe",
-									command: "(Get-Date).ToUniversalTime().ToString('o')",
-									timeout: 20,
-								}),
+								command: `ssh --host probe --command "(Get-Date).ToUniversalTime().ToString('o')" --timeout 20`,
+								timeout: 0,
 							},
 						},
 					],
@@ -219,10 +256,11 @@ describe("EvalTool concurrency", () => {
 				{ content: ["done"] },
 			],
 		});
+		const context = await createToolContext(session, createController());
 		const loop = agentLoop(
 			[{ role: "user", content: "run independent queries", timestamp: 0 }],
 			{ systemPrompt: [""], messages: [], tools },
-			{ model: mock.model, convertToLlm: identityConverter },
+			{ model: mock.model, convertToLlm: identityConverter, getToolContext: toolCall => ({ ...context, toolCall }) },
 			undefined,
 			mock.stream,
 		);
@@ -242,7 +280,11 @@ describe("EvalTool concurrency", () => {
 			expect(completed.has("cell")).toBe(false);
 		} finally {
 			release.resolve();
-			await drain;
+			try {
+				await drain;
+			} finally {
+				reference.stop(true);
+			}
 		}
 		const results = (await loop.result()).filter(
 			(message): message is ToolResultMessage => message.role === "toolResult",
@@ -252,11 +294,13 @@ describe("EvalTool concurrency", () => {
 			["docs", false],
 			["query", false],
 		]);
-		expect(results[2].details).toMatchObject({ xdev: { tool: "ssh", mode: "execute" } });
+		expect(text(results[1])).toContain("independent reference");
+		expect(results[2].details).toMatchObject({ toolCommands: [{ tool: "ssh", mode: "execute" }] });
 	});
 
-	it("preserves file-write and hook-revised device mutation barriers around shared Eval cells", async () => {
-		using directory = TempDir.createSync("eval-write-barriers-");
+	it("preserves file-write and hook-revised tool mutation barriers around shared Eval cells", async () => {
+		const directory = TempDir.createSync("eval-write-barriers-");
+		contextCleanups.push(() => directory.remove());
 		const session = makeSession(directory.path());
 		const firstStarted = Promise.withResolvers<void>();
 		const releaseFirst = createCellGate();
@@ -264,8 +308,12 @@ describe("EvalTool concurrency", () => {
 		const secondStarted = Promise.withResolvers<void>();
 		const releaseSecond = createCellGate();
 		const secondEnded = Promise.withResolvers<AgentToolResult>();
+		const deviceStarted = Promise.withResolvers<void>();
+		const releaseDevice = createCellGate();
+		const deviceEnded = Promise.withResolvers<AgentToolResult>();
 		const order: string[] = [];
 		let retained = 0;
+		session.recordFileChange = () => order.push("file:write");
 		vi.spyOn(jsBackend, "execute").mockImplementation(async code => {
 			order.push(`${code}:start`);
 			if (code === "first") {
@@ -286,9 +334,17 @@ describe("EvalTool concurrency", () => {
 			label: "Conditional",
 			description: "Mutates only when the operation requests it",
 			parameters: schema,
-			concurrency: args => (args.operation === "mutate" ? "exclusive" : "shared"),
-			async execute(_toolCallId, args) {
+			approval: args => (isRecord(args) && args.operation === "mutate" ? "write" : "read"),
+			async execute(_toolCallId, args, signal, _onUpdate, context) {
+				const earlier = earlierCalls(
+					context,
+					signal,
+					args.operation === "mutate" ? OBSERVED_BY.write : OBSERVED_BY.read,
+				);
+				if (earlier) await earlier;
 				order.push("device");
+				deviceStarted.resolve();
+				await releaseDevice.promise;
 				if (args.operation === "mutate") retained += 1;
 				return { content: [{ type: "text", text: String(retained) }] };
 			},
@@ -298,7 +354,10 @@ describe("EvalTool concurrency", () => {
 			label: "Observe",
 			description: "Reads the final retained value",
 			parameters: type({}),
-			async execute() {
+			approval: "read",
+			async execute(_toolCallId, _args, signal, _onUpdate, context) {
+				const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
+				if (earlier) await earlier;
 				order.push("observe");
 				return { content: [{ type: "text", text: String(retained) }] };
 			},
@@ -319,8 +378,8 @@ describe("EvalTool concurrency", () => {
 						{
 							type: "toolCall",
 							id: "device",
-							name: "write",
-							arguments: { path: "xd://conditional", content: JSON.stringify({ operation: "peek" }) },
+							name: "conditional",
+							arguments: { operation: "peek" },
 						},
 						{ type: "toolCall", id: "observe", name: "observe", arguments: {} },
 					],
@@ -328,20 +387,20 @@ describe("EvalTool concurrency", () => {
 				{ content: ["done"] },
 			],
 		});
+		const context = await createToolContext(session, createController());
 		const loop = agentLoop(
 			[{ role: "user", content: "run ordered mutations", timestamp: 0 }],
 			{
 				systemPrompt: [""],
 				messages: [],
-				tools: [new EvalTool(session), new WriteTool(session), observe],
+				tools: [new EvalTool(session), new WriteTool(session), mutate, observe],
 			},
 			{
 				model: mock.model,
 				convertToLlm: identityConverter,
+				getToolContext: toolCall => ({ ...context, toolCall }),
 				beforeToolCall: async ({ toolCall, args }) =>
-					toolCall.id === "device"
-						? { args: { ...args, content: JSON.stringify({ operation: "mutate" }) } }
-						: undefined,
+					toolCall.id === "device" ? { args: { ...args, operation: "mutate" } } : undefined,
 			},
 			undefined,
 			mock.stream,
@@ -349,12 +408,13 @@ describe("EvalTool concurrency", () => {
 		const drain = ownExecution(
 			(async () => {
 				for await (const event of loop) {
-					if (event.type === "tool_execution_start" && event.toolCallId === "file") order.push("file:start");
 					if (event.type === "tool_execution_end" && event.toolCallId === "file") order.push("file:end");
 					if (event.type === "tool_execution_end" && event.toolCallId === "first")
 						firstEnded.resolve(event.result);
 					if (event.type === "tool_execution_end" && event.toolCallId === "second")
 						secondEnded.resolve(event.result);
+					if (event.type === "tool_execution_end" && event.toolCallId === "device")
+						deviceEnded.resolve(event.result);
 				}
 			})(),
 		);
@@ -362,15 +422,20 @@ describe("EvalTool concurrency", () => {
 			await waitForEntry(firstStarted.promise, firstEnded.promise);
 			releaseFirst.resolve();
 			await waitForEntry(secondStarted.promise, secondEnded.promise);
+			releaseSecond.resolve();
+			await waitForEntry(deviceStarted.promise, deviceEnded.promise);
+			await nextTurn();
+			expect(order).not.toContain("observe");
 		} finally {
 			releaseFirst.resolve();
 			releaseSecond.resolve();
+			releaseDevice.resolve();
 			await drain;
 		}
 		expect(order).toEqual([
 			"first:start",
 			"first:end",
-			"file:start",
+			"file:write",
 			"file:end",
 			"second:start",
 			"second:end",
@@ -384,83 +449,9 @@ describe("EvalTool concurrency", () => {
 		expect(await Bun.file(`${directory.path()}/note.txt`).text()).toBe("materialized");
 	});
 
-	it.each([
-		{ kind: "unknown", path: "xd://missing", content: "{}" },
-		{ kind: "malformed", path: "xd://shared", content: "{" },
-		{ kind: "recursive", path: "xd://write", content: '{"path":"note.txt","content":"nested write"}' },
-		{ kind: "exclusive", path: "xd://exclusive", content: "{}" },
-	])("keeps $kind device writes behind the active cell", async target => {
-		using directory = TempDir.createSync("eval-device-barrier-");
-		const session = makeSession(directory.path());
-		const entered = Promise.withResolvers<void>();
-		const release = createCellGate();
-		let retained = 0;
-		let observed = 0;
-		vi.spyOn(jsBackend, "execute").mockImplementation(async () => {
-			entered.resolve();
-			await release.promise;
-			retained = 42;
-			return backendResult(String(retained));
-		});
-		const device: AgentTool = {
-			name: "shared",
-			label: "Shared",
-			description: "A finite shared device",
-			parameters: type({}),
-			async execute() {
-				return { content: [] };
-			},
-		};
-		const exclusive: AgentTool = { ...device, name: "exclusive", concurrency: "exclusive" };
-		const write = new WriteTool(session);
-		mount(session, [device, exclusive, write]);
-		const observe: AgentTool = {
-			name: "observe",
-			label: "Observe",
-			description: "Reads state at its dispatch boundary",
-			parameters: type({}),
-			async execute() {
-				observed = retained;
-				return { content: [{ type: "text", text: String(observed) }] };
-			},
-		};
-		const mock = createMockModel({
-			responses: [
-				{
-					content: [
-						{ type: "toolCall", id: "cell", name: "eval", arguments: { language: "js", code: "hold" } },
-						{
-							type: "toolCall",
-							id: "device",
-							name: "write",
-							arguments: { path: target.path, content: target.content },
-						},
-						{ type: "toolCall", id: "observe", name: "observe", arguments: {} },
-					],
-				},
-				{ content: ["done"] },
-			],
-		});
-		const completion = ownExecution(
-			agentLoop(
-				[{ role: "user", content: "respect device barriers", timestamp: 0 }],
-				{ systemPrompt: [""], messages: [], tools: [new EvalTool(session), write, observe] },
-				{ model: mock.model, convertToLlm: identityConverter },
-				undefined,
-				mock.stream,
-			).result(),
-		);
-		try {
-			await waitForEntry(entered.promise, completion);
-		} finally {
-			release.resolve();
-			await completion;
-		}
-		expect(observed).toBe(42);
-	});
-
 	it("serializes retained JavaScript state and resets across EvalTool instances sharing one kernel", async () => {
-		using directory = TempDir.createSync("eval-state-queue-");
+		const directory = TempDir.createSync("eval-state-queue-");
+		contextCleanups.push(() => directory.remove());
 		const session = makeSession(directory.path());
 		const entered = Promise.withResolvers<void>();
 		const release = createCellGate();
@@ -521,7 +512,8 @@ describe("EvalTool concurrency", () => {
 	}, 30_000);
 
 	it("rejects same-kernel JavaScript bridge cells and resets without corrupting retained state", async () => {
-		using directory = TempDir.createSync("eval-reentry-");
+		const directory = TempDir.createSync("eval-reentry-");
+		contextCleanups.push(() => directory.remove());
 		const session = makeSession(directory.path());
 		const controller = createController();
 		const tool = new EvalTool(session);
@@ -569,14 +561,14 @@ describe("EvalTool concurrency", () => {
 						"try { await tool.nested_cell({}); reentryErrors.push(false); }",
 						"catch (error) { reentryErrors.push(error.name === 'ToolError'); }",
 						"retainedCounter += 1;",
-						"display({ reentryErrors, retainedCounter });",
+						"print(JSON.stringify({ reentryErrors, retainedCounter }));",
 					].join("\n"),
 				},
 				controller.signal,
 			),
 		);
 		expect(result.isError === true).toBe(false);
-		expect(result.details?.jsonOutputs).toEqual([{ reentryErrors: [true, true, true], retainedCounter: 41 }]);
+		expect(JSON.parse(text(result))).toEqual({ reentryErrors: [true, true, true], retainedCounter: 41 });
 		const next = await ownExecution(
 			tool.execute(
 				"reentry-next",
@@ -602,7 +594,7 @@ describe("EvalTool concurrency", () => {
 		const javascriptCalls: string[] = [];
 		let retained = 40;
 		let independentRetained = 70;
-		vi.spyOn(pythonBackend, "isAvailable").mockResolvedValue(true);
+		vi.spyOn(pythonBackend, "checkAvailability").mockResolvedValue({ ok: true });
 		vi.spyOn(jsBackend, "execute").mockImplementation(async code => {
 			javascriptCalls.push(code);
 			independentRetained += 1;
@@ -664,7 +656,7 @@ describe("EvalTool concurrency", () => {
 		const entered = Promise.withResolvers<void>();
 		const release = createCellGate();
 		const completed: string[] = [];
-		vi.spyOn(pythonBackend, "isAvailable").mockResolvedValue(true);
+		vi.spyOn(pythonBackend, "checkAvailability").mockResolvedValue({ ok: true });
 		const execute = async (code: string) => {
 			if (code === "hold") {
 				entered.resolve();
@@ -701,7 +693,7 @@ describe("EvalTool concurrency", () => {
 		const release = createCellGate();
 		const calls: string[] = [];
 		let retained = 0;
-		vi.spyOn(pythonBackend, "isAvailable").mockResolvedValue(true);
+		vi.spyOn(pythonBackend, "checkAvailability").mockResolvedValue({ ok: true });
 		vi.spyOn(pythonBackend, "execute").mockImplementation(async (code, options) => {
 			calls.push(code);
 			if (options.reset) retained = 0;
@@ -757,7 +749,10 @@ describe("EvalTool concurrency", () => {
 		} finally {
 			release.resolve();
 		}
-		await expect(failed).rejects.toThrow("cell failed");
+		const failure = await failed;
+		expect(failure.isError, text(failure)).toBe(true);
+		expect(failure.details).toMatchObject({ isError: true, cells: [{ status: "error" }] });
+		expect(text(failure)).toContain("cell failed");
 		const result = await next;
 		expect(result.isError === true).toBe(false);
 		expect(result.details?.cells?.[0]?.status).toBe("complete");
@@ -766,8 +761,7 @@ describe("EvalTool concurrency", () => {
 
 	it("keeps a backgrounded cell's kernel lease until the backend actually settles", async () => {
 		const session = makeSession();
-		cfgEvalAutoBackgroundEnabled.override(session.settings, true);
-		cfgEvalAutoBackgroundThresholdMs.override(session.settings, 0);
+		session.timedPromotion = true;
 		const controller = createController();
 		const manager = new AsyncJobManager({});
 		jobManagers.push(manager);
@@ -799,10 +793,20 @@ describe("EvalTool concurrency", () => {
 		const tool = new EvalTool(session);
 		session.getToolForEvalBridge = name => (name === "eval" ? (tool as unknown as AgentTool) : undefined);
 		session.getEvalBridgeToolNames = () => ["eval"];
+		const context = await createToolContext(session, controller);
 		let next: Promise<AgentToolResult<EvalToolDetails | undefined>> | undefined;
 		try {
 			const background = await ownExecution(
-				tool.execute("background", { language: "js", code: "hold" }, controller.signal),
+				tool.execute("background", { language: "js", code: "hold", timeout: 0 }, controller.signal, undefined, {
+					...context,
+					toolCall: {
+						batchId: "background-cell",
+						index: 0,
+						total: 1,
+						toolCalls: [{ id: "background", name: "eval" }],
+						steeringSignal: AbortSignal.abort("irc"),
+					},
+				}),
 			);
 			expect(background.isError === true, text(background)).toBe(false);
 			expect(background.details?.async?.state, JSON.stringify(background)).toBe("running");
@@ -813,7 +817,7 @@ describe("EvalTool concurrency", () => {
 			await waitForEntry(entered.promise, job.promise);
 			startCallback.resolve();
 			expect(await Promise.race([callbackError.promise, job.promise])).toBeInstanceOf(ToolError);
-			cfgEvalAutoBackgroundEnabled.override(session.settings, false);
+			session.timedPromotion = false;
 			next = ownExecution(tool.execute("next", { language: "js", code: "increment" }, controller.signal));
 			await nextTurn();
 			expect(calls).toEqual(["hold"]);

@@ -1,6 +1,6 @@
 /**
  * Host of the control room — a session-management channel that runs
- * alongside the per-session collab rooms. `omp --mode core` prints the
+ * alongside the per-session collab rooms. Desktop RPC startup advertises the
  * control link; the web UI opens it to list, create, resume, and drop
  * sessions. The room reuses the collab relay and wire (`COLLAB_PROTO`) but
  * carries only the `ControlGuestFrame`/`ControlHostFrame` variants and never
@@ -15,6 +15,7 @@ import {
 	COLLAB_PROTO,
 	type CollabFrame,
 	type ControlGuestFrame,
+	type ControlHostFrame,
 	formatCollabWebLink,
 	generateRoomId,
 	parseCollabLink,
@@ -43,8 +44,7 @@ export class ControlHost {
 	#sessionsInterval: Timer | null = null;
 	#onSessionEventUnsubscribe?: () => void;
 	#stopped = false;
-	/** Set before an intentional socket close that is not a full stop (protocol-mismatch rejection). */
-	#closing = false;
+	#stopPromise: Promise<void> | undefined;
 
 	constructor(registry: SessionRegistry) {
 		this.#registry = registry;
@@ -79,11 +79,15 @@ export class ControlHost {
 			}
 		};
 		socket.onFrame = (frame, fromPeer) => this.#handleFrame(frame, fromPeer);
+		socket.onRoomRecreated = () => {
+			this.#peers.clear();
+			this.#helloDone.clear();
+		};
 		socket.onControl = msg => {
 			if (msg.t === "peer-left") this.#handlePeerLeft(msg.peer);
 		};
 		socket.onClose = (reason, willReconnect) => {
-			if (this.#stopped || this.#closing) return;
+			if (this.#stopped) return;
 			if (!opened) {
 				firstOpen.reject(new Error(reason));
 				return;
@@ -94,6 +98,8 @@ export class ControlHost {
 			if (willReconnect) {
 				logger.info("control host relay connection lost, reconnecting", { reason });
 			} else {
+				this.#peers.clear();
+				this.#helloDone.clear();
 				logger.warn("control host room closed", { reason });
 			}
 		};
@@ -119,29 +125,39 @@ export class ControlHost {
 	}
 
 	/** Broadcast ctrl-bye, close the room, and detach all taps. Idempotent. */
-	async stop(reason: string): Promise<void> {
+	stop(reason: string): Promise<void> {
+		this.#stopPromise ??= this.#runStop(reason);
+		return this.#stopPromise;
+	}
+
+	async #runStop(reason: string): Promise<void> {
 		if (this.#stopped) return;
 		this.#stopped = true;
-		for (const peerId of this.#helloDone) {
-			this.#socket?.send({ t: "ctrl-bye", reason }, peerId);
+		const socket = this.#socket;
+		try {
+			for (const peerId of this.#helloDone) socket?.send({ t: "ctrl-bye", reason }, peerId);
+			await socket?.flush();
+		} finally {
+			const closed = socket?.closeAndWait();
+			this.#socket = null;
+			if (this.#sessionsDebounce) {
+				clearTimeout(this.#sessionsDebounce);
+				this.#sessionsDebounce = null;
+			}
+			if (this.#sessionsInterval) {
+				clearInterval(this.#sessionsInterval);
+				this.#sessionsInterval = null;
+			}
+			this.#onSessionEventUnsubscribe?.();
+			this.#onSessionEventUnsubscribe = undefined;
+			this.#peers.clear();
+			this.#helloDone.clear();
+			await closed;
 		}
-		this.#socket?.close();
-		this.#socket = null;
-		if (this.#sessionsDebounce) {
-			clearTimeout(this.#sessionsDebounce);
-			this.#sessionsDebounce = null;
-		}
-		if (this.#sessionsInterval) {
-			clearInterval(this.#sessionsInterval);
-			this.#sessionsInterval = null;
-		}
-		this.#onSessionEventUnsubscribe?.();
-		this.#onSessionEventUnsubscribe = undefined;
-		this.#peers.clear();
-		this.#helloDone.clear();
 	}
 
 	#handleFrame(frame: CollabFrame, fromPeer: number): void {
+		if (!this.#socket?.isServing(fromPeer)) return;
 		// A peer must complete ctrl-hello before its frames are processed;
 		// anything else from an un-helped peer is ignored outright.
 		if (!this.#helloDone.has(fromPeer) && frame.t !== "ctrl-hello") return;
@@ -174,8 +190,6 @@ export class ControlHost {
 				},
 				fromPeer,
 			);
-			this.#closing = true;
-			this.#socket?.close();
 			return;
 		}
 		const cleanName = name.trim().slice(0, 64) || `guest-${fromPeer}`;
@@ -191,9 +205,13 @@ export class ControlHost {
 		if (!peer || !socket) return;
 		try {
 			const sessions = await this.#registry.list();
-			socket.send({ t: "ctrl-sessions", sessions: this.#visibleSessions(sessions, peer.canWrite) }, fromPeer);
+			this.#sendToPeer(
+				{ t: "ctrl-sessions", sessions: this.#visibleSessions(sessions, peer.canWrite) },
+				fromPeer,
+				peer,
+			);
 		} catch (err) {
-			socket.send({ t: "ctrl-error", message: String(err) }, fromPeer);
+			this.#sendToPeer({ t: "ctrl-error", message: String(err) }, fromPeer, peer);
 		}
 	}
 
@@ -206,18 +224,24 @@ export class ControlHost {
 		try {
 			if (frame.t === "ctrl-create") {
 				const { id, link } = await this.#registry.createSession();
-				this.#socket?.send({ t: "ctrl-session", op: "created", id, link }, fromPeer);
+				this.#sendToPeer({ t: "ctrl-session", op: "created", id, link }, fromPeer, peer);
 			} else if (frame.t === "ctrl-resume") {
 				const { id, link } = await this.#registry.resumeSession(frame.id);
-				this.#socket?.send({ t: "ctrl-session", op: "resumed", id, link }, fromPeer);
+				this.#sendToPeer({ t: "ctrl-session", op: "resumed", id, link }, fromPeer, peer);
 			} else {
 				// Drop has no link to hand back; the next ctrl-sessions
 				// broadcast reflects the removal.
 				await this.#registry.dropSession(frame.id);
 			}
 		} catch (err) {
-			this.#socket?.send({ t: "ctrl-error", message: String(err) }, fromPeer);
+			this.#sendToPeer({ t: "ctrl-error", message: String(err) }, fromPeer, peer);
 		}
+	}
+
+	/** An awaited operation must never reply to a new guest that inherited the old room's peer id. */
+	#sendToPeer(frame: ControlHostFrame, peerId: number, peer: { name: string; canWrite: boolean }): void {
+		if (this.#stopped || !this.#helloDone.has(peerId) || this.#peers.get(peerId) !== peer) return;
+		this.#socket?.send(frame, peerId);
 	}
 
 	#handlePeerLeft(peer: number): void {

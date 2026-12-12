@@ -2,36 +2,30 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getModelDbPath, setAgentDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
-import { runSearchCommand } from "../../../src/cli/web-search-cli";
-import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../../helpers/settings-test-state";
+import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { runSearchCommand } from "../../../src/cli/web-search-cli";
+
+let settingsState: SettingsTestState;
 
 let tempAgentDir: TempDir | undefined;
-let modelDbPath: string | undefined;
 let originalExitCode: typeof process.exitCode;
-let settingsState: SettingsTestState | undefined;
 
 function makeFetchMock(): typeof fetch {
+	const html = (body: string) => new Response(body, { status: 200, headers: { "Content-Type": "text/html" } });
 	return Object.assign(
 		async (input: string | Request | URL): Promise<Response> => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (url === "https://www.startpage.com/") {
-				return new Response("<html><body></body></html>", {
-					status: 200,
-					headers: { "Content-Type": "text/html" },
-				});
-			}
+			if (url === "https://www.startpage.com/") return html("<html><body></body></html>");
 			if (url.startsWith("https://www.startpage.com/sp/search")) {
-				return new Response(
+				return html(
 					'<div class="result"><a class="result-link" href="https://startpage.example"><h2>Startpage result</h2></a><p class="description">startpage</p></div>',
-					{ status: 200, headers: { "Content-Type": "text/html" } },
 				);
 			}
 			if (url === "https://html.duckduckgo.com/html/") {
-				return new Response(
+				return html(
 					'<div class="result"><a class="result__a" href="https://duckduckgo.example">DuckDuckGo result</a><a class="result__snippet">duckduckgo</a></div>',
-					{ status: 200, headers: { "Content-Type": "text/html" } },
 				);
 			}
 			return new Response(`unexpected URL: ${url}`, { status: 500 });
@@ -41,26 +35,22 @@ function makeFetchMock(): typeof fetch {
 }
 
 beforeEach(async () => {
-	settingsState = beginSettingsTest();
 	originalExitCode = process.exitCode;
 	process.exitCode = undefined;
-	tempAgentDir = TempDir.createSync("@omp-search-cli-");
+	settingsState = beginSettingsTest();
+	tempAgentDir = TempDir.createSync("omp-search-cli-");
 	setAgentDir(tempAgentDir.path());
-	setProjectDir(tempAgentDir.path());
-	modelDbPath = getModelDbPath();
 	const settings = await Settings.init({ inMemory: true, cwd: tempAgentDir.path() });
 	settings.setModelRole("web", "web/startpage");
 	cfgRetryFallbackChains.set(settings, { web: [] });
 });
 
 afterEach(async () => {
-	if (modelDbPath) {
-		closeModelCache(modelDbPath);
-		modelDbPath = undefined;
-	}
+	vi.restoreAllMocks();
 	restoreSettingsTestState(settingsState);
-	settingsState = undefined;
 	process.exitCode = originalExitCode;
+	// runSearchCommand opens <agentDir>/models.db; Windows cannot delete an open database.
+	closeModelCache();
 	if (tempAgentDir) {
 		await tempAgentDir.remove();
 		tempAgentDir = undefined;
@@ -68,39 +58,30 @@ afterEach(async () => {
 });
 
 describe("runSearchCommand model role settings", () => {
-	it("honors modelRoles.web for the implicit request", async () => {
-		vi.spyOn(globalThis, "fetch").mockImplementation(makeFetchMock());
-		let stdout = "";
-		vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
-			stdout += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
-			return true;
-		});
-
-		await runSearchCommand({ query: "role selection smoke test", limit: 1, expanded: false });
-
-		const plain = stripVTControlCharacters(stdout);
-		expect(plain).toContain("startpage.example");
-		expect(plain).not.toContain("duckduckgo.example");
-	});
-
-	it("treats --model as a one-shot override of modelRoles.web", async () => {
-		vi.spyOn(globalThis, "fetch").mockImplementation(makeFetchMock());
-		let stdout = "";
-		vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
-			stdout += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
-			return true;
-		});
-
-		await runSearchCommand({
-			query: "explicit model override",
+	it.each([
+		{
+			name: "honors modelRoles.web for the implicit request",
+			model: undefined,
+			shown: "startpage.example",
+			hidden: "duckduckgo.example",
+		},
+		{
+			name: "treats --model as a one-shot override of modelRoles.web",
 			model: "web/duckduckgo",
-			limit: 1,
-			expanded: false,
+			shown: "duckduckgo.example",
+			hidden: "startpage.example",
+		},
+	])("$name", async ({ model, shown, hidden }) => {
+		vi.spyOn(globalThis, "fetch").mockImplementation(makeFetchMock());
+		let stdout = "";
+		vi.spyOn(process.stdout, "write").mockImplementation(chunk => {
+			stdout += typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk);
+			return true;
 		});
-
+		await runSearchCommand({ query: "role selection", model, limit: 1, expanded: false });
 		const plain = stripVTControlCharacters(stdout);
-		expect(plain).toContain("duckduckgo.example");
-		expect(plain).not.toContain("startpage.example");
+		expect(plain).toContain(shown);
+		expect(plain).not.toContain(hidden);
 		expect(Settings.instance.getModelRole("web")).toBe("web/startpage");
 	});
 });

@@ -3,8 +3,19 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
+/** Spawns `cmd` and collects its exit code and output. */
+async function spawnCollect(cmd: string[], options: { env?: Record<string, string>; cwd?: string } = {}) {
+	const proc = Bun.spawn(cmd, { ...options, stdout: "pipe", stderr: "pipe" });
+	const [exitCode, stdout, stderr] = await Promise.all([
+		proc.exited,
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+	]);
+	return { exitCode, stdout, stderr };
+}
+
 it("imports the CLI entry graph without loading dotenv before profile bootstrap", async () => {
-	using tempDir = TempDir.createSync("@omp-js-process-import-");
+	using tempDir = TempDir.createSync("omp-js-process-import-");
 	await Bun.write(path.join(tempDir.path(), ".env"), "OMP_PROCESS_ENTRY_ENV_PROBE=loaded-too-early\n");
 	const env = Object.fromEntries(
 		Object.entries(process.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
@@ -13,64 +24,40 @@ it("imports the CLI entry graph without loading dotenv before profile bootstrap"
 	env.HOME = tempDir.path();
 	env.USERPROFILE = tempDir.path();
 	const fixture = path.resolve(import.meta.dir, "../fixtures/js-process-entry-import.ts");
-	const proc = Bun.spawn([process.execPath, fixture], {
-		env,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [exitCode, stdout, stderr] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
-	expect(exitCode, stderr).toBe(0);
-	expect(stdout).toBe("");
-	expect(stderr).toBe("");
+	expect(await spawnCollect([process.execPath, fixture], { env })).toEqual({ exitCode: 0, stdout: "", stderr: "" });
 });
 
-it("applies read preview preferences after cold tool and mode settings imports", async () => {
+it("keeps read preview settings scoped after cold tool and mode settings imports", async () => {
 	using tempDir = TempDir.createSync("@omp-settings-import-");
 	const probe = tempDir.join("probe.ts");
 	const settingsUrl = new URL("../../src/config/settings.ts", import.meta.url).href;
-	const registryUrl = new URL("../../src/config/registry.ts", import.meta.url).href;
 	const modeSettingsUrl = new URL("../../src/modes/settings.ts", import.meta.url).href;
-	const displayPreferencesUrl = new URL("../../../tui/src/chat/display-preferences.ts", import.meta.url).href;
 	for (const entry of [new URL("../../src/tools/settings.ts", import.meta.url).href, modeSettingsUrl]) {
 		await Bun.write(
 			probe,
 			`
 import ${JSON.stringify(entry)};
 import { Settings } from ${JSON.stringify(settingsUrl)};
-import { bindEffects } from ${JSON.stringify(registryUrl)};
 import {
 	cfgReadToolResultPreview,
 	cfgDisplayFoldToolRows,
 	cfgDisplayShowTokenUsage,
 } from ${JSON.stringify(modeSettingsUrl)};
-import { chatTranscriptDisplayPreferences } from ${JSON.stringify(displayPreferencesUrl)};
 
 const scoped = Settings.isolated({
 	"read.toolResultPreview": true,
-	"display.hideToolActivity": false,
 	"display.foldToolRows": true,
-	"terminal.showImages": false,
-	"display.cacheMissMarker": true,
 	"display.showTokenUsage": false,
-	"display.showTurnTime": true,
 });
-const release = bindEffects(scoped);
-try {
-	const snapshots = [{ ...chatTranscriptDisplayPreferences }];
-	cfgReadToolResultPreview.override(scoped, false);
-	snapshots.push({ ...chatTranscriptDisplayPreferences });
-	cfgReadToolResultPreview.override(scoped, true);
-	cfgDisplayFoldToolRows.override(scoped, false);
-	cfgDisplayShowTokenUsage.override(scoped, true);
-	snapshots.push({ ...chatTranscriptDisplayPreferences });
-	process.stdout.write(JSON.stringify(snapshots));
-} finally {
-	release();
-}
+const independent = Settings.isolated({ "read.toolResultPreview": false });
+const snapshots = [{ readToolResultPreview: cfgReadToolResultPreview.get(scoped), foldToolRows: cfgDisplayFoldToolRows.get(scoped), showTokenUsage: cfgDisplayShowTokenUsage.get(scoped) }];
+cfgReadToolResultPreview.override(scoped, false);
+snapshots.push({ readToolResultPreview: cfgReadToolResultPreview.get(scoped), foldToolRows: cfgDisplayFoldToolRows.get(scoped), showTokenUsage: cfgDisplayShowTokenUsage.get(scoped) });
+cfgReadToolResultPreview.override(scoped, true);
+cfgDisplayFoldToolRows.override(scoped, false);
+cfgDisplayShowTokenUsage.override(scoped, true);
+snapshots.push({ readToolResultPreview: cfgReadToolResultPreview.get(scoped), foldToolRows: cfgDisplayFoldToolRows.get(scoped), showTokenUsage: cfgDisplayShowTokenUsage.get(scoped) });
+process.stdout.write(JSON.stringify({ snapshots, independent: cfgReadToolResultPreview.get(independent) }));
 `,
 		);
 		const proc = Bun.spawn([process.execPath, probe], {
@@ -85,19 +72,18 @@ try {
 		]);
 		expect(exitCode, `${entry}: ${stderr}`).toBe(0);
 		const initial = {
-			hideToolActivity: false,
 			readToolResultPreview: true,
-			showImages: false,
-			cacheMissMarker: true,
 			foldToolRows: true,
 			showTokenUsage: false,
-			showTurnTime: true,
 		};
-		expect(JSON.parse(stdout)).toEqual([
-			initial,
-			{ ...initial, readToolResultPreview: false },
-			{ ...initial, foldToolRows: false, showTokenUsage: true },
-		]);
+		expect(JSON.parse(stdout)).toEqual({
+			snapshots: [
+				initial,
+				{ ...initial, readToolResultPreview: false },
+				{ ...initial, foldToolRows: false, showTokenUsage: true },
+			],
+			independent: false,
+		});
 	}
 }, 30_000);
 
@@ -106,10 +92,7 @@ async function pingComputerWorker(
 	id: string,
 	argv: string[] = ["__omp_worker_computer"],
 ): Promise<unknown> {
-	const worker = new Worker(entry, {
-		type: "module",
-		argv,
-	});
+	const worker = new Worker(entry, { type: "module", argv });
 	const response = Promise.withResolvers<unknown>();
 	worker.addEventListener("message", event => {
 		if (event.data?.type === "pong" && event.data.id === id) response.resolve(event.data);
@@ -170,15 +153,7 @@ process.on("exit", () => {
 
 it("dispatches the computer worker through the CLI host selector in a child process", async () => {
 	const fixture = path.resolve(import.meta.dir, "../fixtures/computer-worker-cli-selector.ts");
-	const proc = Bun.spawn([process.execPath, fixture], {
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [exitCode, stdout, stderr] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
+	const { exitCode, stdout, stderr } = await spawnCollect([process.execPath, fixture]);
 	expect(exitCode, stderr).toBe(0);
 	expect(stdout).toBe('{"type":"pong","id":"computer-cli-selector"}\n');
 });
@@ -190,7 +165,7 @@ it("loads the computer worker module directly outside a declared CLI host", asyn
 });
 
 it("dispatches the computer worker from a single npm-style host bundle", async () => {
-	using outDir = TempDir.createSync("@omp-computer-worker-bundle-");
+	using outDir = TempDir.createSync("omp-computer-worker-bundle-");
 	const packageDir = path.resolve(import.meta.dir, "../..");
 	const nodeModulesDir = path.resolve(packageDir, "../../node_modules");
 	fs.symlinkSync(nodeModulesDir, outDir.join("node_modules"), process.platform === "win32" ? "junction" : "dir");
@@ -210,34 +185,16 @@ it("dispatches the computer worker from a single npm-style host bundle", async (
 });
 
 it("keeps non-computer selectors isolated in a compiled single-entry worker host", async () => {
-	using tempDir = TempDir.createSync("@omp-compiled-worker-selector-");
+	using tempDir = TempDir.createSync("omp-compiled-worker-selector-");
 	const packageDir = path.resolve(import.meta.dir, "../..");
 	const outfile = path.join(tempDir.path(), process.platform === "win32" ? "worker-host.exe" : "worker-host");
-	const build = Bun.spawn(
-		[
-			process.execPath,
-			"build",
-			"--compile",
-			"--target=bun",
-			`--outfile=${outfile}`,
-			path.join(packageDir, "test/fixtures/compiled-worker-selector-host.ts"),
-		],
-		{ cwd: packageDir, stdout: "pipe", stderr: "pipe" },
+	const fixture = path.join(packageDir, "test/fixtures/compiled-worker-selector-host.ts");
+	const build = await spawnCollect(
+		[process.execPath, "build", "--compile", "--target=bun", `--outfile=${outfile}`, fixture],
+		{ cwd: packageDir },
 	);
-	const [buildExitCode, buildStderr] = await Promise.all([build.exited, new Response(build.stderr).text()]);
-	expect(buildExitCode, buildStderr).toBe(0);
-	const proc = Bun.spawn([outfile], {
-		cwd: packageDir,
-		stdout: "pipe",
-		stderr: "pipe",
-	});
-	const [exitCode, stdout, stderr] = await Promise.all([
-		proc.exited,
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-	]);
+	expect(build.exitCode, build.stderr).toBe(0);
+	const { exitCode, stdout, stderr } = await spawnCollect([outfile], { cwd: packageDir });
 	expect(exitCode, stderr).toBe(0);
 	expect(stdout).toBe('{"ok":true,"kind":"pong"}\n');
-	// Compiles a standalone binary with `bun build --compile` before running it, so
-	// this needs the same headroom as the other compile-backed tests.
 }, 60_000);

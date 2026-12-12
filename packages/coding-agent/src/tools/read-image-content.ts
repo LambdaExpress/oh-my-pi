@@ -1,12 +1,13 @@
 import type { completeSimple, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import type { ImageMetadata } from "@oh-my-pi/pi-utils";
+import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { formatBytes, type ImageMetadata } from "@oh-my-pi/pi-utils";
 import {
-	convertImageToPng,
 	ImageInputTooLargeError,
 	InvalidImageDataError,
 	MAX_IMAGE_INPUT_BYTES,
 	webpExclusionForModel,
-} from "@oh-my-pi/pi-tui/chat/image-loading";
+} from "../utils/image-input";
+import { convertImageToPng } from "../utils/png-conversion";
 import type { ToolSession } from "../sdk";
 import type { LoadedImageInput } from "../utils/image-loading";
 import {
@@ -15,9 +16,9 @@ import {
 	type ResolvedImageQuestionModel,
 	resolveImageQuestionModel,
 } from "../utils/image-question";
-import { formatBytes } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 import { throwIfAborted } from "./tool-errors";
+import { cfgImagesQuestionRouting } from "./settings";
 
 export interface ReadImageContentOptions {
 	/** Session that supplies the active model and delegated image-question model. */
@@ -57,8 +58,12 @@ function imageMetadataText(options: ReadImageContentOptions): string {
 			: imageMetadata?.hasAlpha === false
 				? "- Alpha: no"
 				: "- Alpha: unknown",
-		"",
-		`To analyze the image, read \`${questionPath}?q=<question>\` — the question is answered by a vision model and returned as text.`,
+		...(cfgImagesQuestionRouting.get(options.session.settings) === "active"
+			? []
+			: [
+					"",
+					`To analyze the image, read \`${questionPath}?q=<question>\` — the question is answered by a vision model and returned as text.`,
+				]),
 	].join("\n");
 }
 
@@ -78,7 +83,7 @@ export async function buildReadImageContent(options: ReadImageContentOptions): P
 	const { session, mimeType, fileSize, question, sourcePath, load, completeImageRequest, signal } = options;
 	throwIfAborted(signal);
 	const activeModel = session.getActiveModel?.();
-	const activeModelSupportsImages = activeModel?.input.includes("image") ?? true;
+	const activeModelSupportsImages = activeModel ? sendsImageInputOnWire(activeModel) : true;
 	if (!question && !activeModelSupportsImages) {
 		return { content: [{ type: "text", text: imageMetadataText(options) }], sourcePath };
 	}

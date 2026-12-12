@@ -1,11 +1,19 @@
 import { createInterface } from "node:readline";
+import * as fs from "node:fs/promises";
 
 const mode = process.env.SILENT_MCP_MODE ?? "read";
+const journal = process.env.SILENT_MCP_JOURNAL;
 const input = createInterface({ input: process.stdin });
 
 for await (const line of input) {
 	const request = JSON.parse(line);
 	if (request.id === undefined) continue;
+	if (journal) {
+		await fs.appendFile(
+			journal,
+			`${JSON.stringify({ method: request.method, uri: request.params?.uri, pid: process.pid })}\n`,
+		);
+	}
 	const received = () =>
 		process.stdout.write(
 			`${JSON.stringify({

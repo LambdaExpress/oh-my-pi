@@ -6,6 +6,7 @@ import type { ActiveTool, ConnectionPhase } from "../../lib/client";
 import { fmtTokens } from "../../lib/format";
 import type { ToolRenderHost } from "../../tool-render";
 import { Markdown, StreamingMarkdown } from "./Markdown";
+import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCard } from "./ToolCard";
 import "./transcript.css";
 
@@ -15,6 +16,8 @@ export interface TranscriptProps {
 	streamDone: boolean;
 	activeTools: ReadonlyMap<string, ActiveTool>;
 	working: boolean;
+	/** Whole run pending, including pauses while the host awaits outside work. */
+	runActive?: boolean;
 	compact?: boolean; // dense variant for the agent drawer
 	/** Sub-session drill-down capabilities forwarded to tool renderers. */
 	host?: ToolRenderHost;
@@ -58,30 +61,6 @@ function Row({
 		<div className={`tr-row tr-row--${kind}`} title={title}>
 			<span className="tr-speaker">{speaker}</span>
 			<div className="tr-body">{children}</div>
-		</div>
-	);
-}
-
-function ThinkingBlock({ text, redacted }: { text: string; redacted?: boolean }): ReactNode {
-	const [open, setOpen] = useState(false);
-	const contentId = useId();
-	return (
-		<div className="tr-think">
-			<button
-				type="button"
-				className="tr-think-head"
-				aria-expanded={open}
-				aria-controls={contentId}
-				onClick={() => setOpen(v => !v)}
-			>
-				<ChevronRight aria-hidden size={12} className={`tr-chev${open ? " tr-chev--open" : ""}`} />
-				thinking{redacted ? " · redacted" : ""}
-			</button>
-			{open && (
-				<div id={contentId} className="tr-think-body">
-					{redacted ? "(redacted by provider)" : text}
-				</div>
-			)}
 		</div>
 	);
 }
@@ -453,7 +432,7 @@ const WINDOW = 100;
 const EARLIER_TRIGGER_PX = 200;
 
 export function Transcript(props: TranscriptProps): ReactNode {
-	const { entries, stream, streamDone, activeTools, working, compact, host, phase } = props;
+	const { entries, stream, streamDone, activeTools, working, runActive = working, compact, host, phase } = props;
 
 	// null follows the tail. A number pins the first mounted entry while the
 	// reader is scrolled away from the bottom, so appended entries never
@@ -473,7 +452,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 		}
 		return map;
 	}, [visible]);
-	const parts = useMemo(() => transcriptParts(visible, working), [visible, working]);
+	const parts = useMemo(() => transcriptParts(visible, runActive), [visible, runActive]);
 
 	const rootRef = useRef<HTMLDivElement | null>(null);
 	const lockRef = useRef(true);

@@ -9,32 +9,45 @@
  * A remote path resolves to a UTF-8 text file (≤ 1 MiB) or, when it is a
  * directory, a one-level listing. Binary/non-UTF-8 or oversized files are
  * rejected with an explicit error. This handler exposes no `sourcePath`;
- * directory listings carry `isDirectory`; filesystem walkers obtain immediate
- * children through `readDir` and search real file contents, never listing text.
+ * structured directory entries let the URL filesystem traverse remote
+ * contents without ever searching the rendered listing text.
  *
  * Host resolution flows through the shared registry so command and ssh:// tools
  * observe the same session and persistent aliases.
  */
+import { type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
 import { $which } from "@oh-my-pi/pi-utils";
 import type { SSHConnectionTarget } from "../ssh/connection-manager";
+import { cfgSshMultiplexing } from "../ssh/settings";
 import {
 	deleteRemoteFile,
 	listRemoteDir,
 	moveRemoteFile,
-	type RemoteDirEntry,
+	peekRemoteHomeDirectory,
+	RemoteEditPathError,
 	type RemoteFileReadResult,
 	type RemotePathKind,
 	readRemoteFile,
+	readRemoteFileForEdit,
+	RemoteFileChangedError,
+	remoteHomeDirectory,
+	sshTargetKey,
 	statRemotePath,
+	updateRemoteFileIfUnchanged,
 	writeRemoteFile,
 } from "../ssh/file-transfer";
 import { loadEffectiveSshHosts, type SSHHost } from "../ssh/host-registry";
 import sshDoc from "../prompts/internal-urls/ssh.md" with { type: "text" };
+import sshReferenceDoc from "../prompts/internal-urls/ssh-reference.md" with { type: "text" };
+import { decodeUtf8Text } from "../tools/read-format";
 import { contentTypeForPath, formatDirectoryListing } from "./filesystem-resource";
+import { posixCksum, RemoteEditConflictError, RemoteEditMissingError } from "./remote-edit";
 import type {
 	InternalResource,
 	InternalUrl,
 	ProtocolHandler,
+	RemoteEditHooks,
+	RemoteEditLocation,
 	ResolveContext,
 	SchemeSpec,
 	UrlCompletion,
@@ -44,19 +57,9 @@ import type {
 /** Largest remote text file `ssh://` will materialize (mirrors the local:// cap). */
 const SSH_TEXT_MAX_BYTES = 1024 * 1024;
 
-/** URL validation is not a failed remote transfer, regardless of its diagnostic text. */
+/** URL syntax failures must not become failed-transfer or missing-path probes. */
 function invalidSshUrl(message: string): Error & { code: "EINVAL" } {
 	return Object.assign(new Error(message), { code: "EINVAL" as const });
-}
-
-/** Decode the whole buffer as UTF-8 text, or null if it holds a NUL or invalid byte. */
-function decodeUtf8Text(bytes: Uint8Array): string | null {
-	if (bytes.indexOf(0) !== -1) return null;
-	try {
-		return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-	} catch {
-		return null;
-	}
 }
 
 /**
@@ -65,7 +68,7 @@ function decodeUtf8Text(bytes: Uint8Array): string | null {
  * authority (host/user/port) stays on the WHATWG fields, which preserve case for
  * the non-special `ssh` scheme.
  */
-function remotePathFromUrl(url: InternalUrl): string {
+function parseRemotePath(url: InternalUrl): { homeRelative: boolean; decoded: string } {
 	// `?`/`#` are URL delimiters, so parseInternalUrl strips them from the path
 	// (`ssh://h/tmp/a?draft` → `/tmp/a`). Reject the unsupported suffix instead of
 	// silently operating on the truncated path; a literal `?`/`#` in a filename
@@ -81,6 +84,9 @@ function remotePathFromUrl(url: InternalUrl): string {
 		);
 	}
 	const raw = url.rawPathname ?? url.pathname;
+	// Only a literal URI /~ or /~/ opts into HOME resolution. Decoding first
+	// would accidentally expand an absolute literal /%7E/ path too.
+	const homeRelative = raw === "/~" || raw.startsWith("/~/");
 	let decoded: string;
 	try {
 		decoded = decodeURIComponent(raw);
@@ -92,33 +98,98 @@ function remotePathFromUrl(url: InternalUrl): string {
 			"ssh:// requires an absolute path, e.g. ssh://host/etc/hosts or ssh://host/ for the root directory",
 		);
 	}
-	return decoded;
+	if (!homeRelative && raw.startsWith("/~") && !decoded.startsWith("/~/")) {
+		throw invalidSshUrl("ssh://: named-user /~user paths are unsupported; use /~/ for the connected account's HOME");
+	}
+	return { homeRelative, decoded };
 }
 
-export function canonicalSshResourceKey(url: InternalUrl): string {
-	const authority = /^ssh:\/\/([^/?#]*)/i.exec(url.href)?.[1] ?? "";
-	const remotePath = remotePathFromUrl(url);
-	const encodedPath = remotePath
-		.split("/")
-		.map(segment => encodeURIComponent(segment))
-		.join("/");
-	return `ssh://${authority}${encodedPath}`;
+/** The HOME-relative `decoded` path (`/~/x`) below `home`. */
+function joinRemoteHome(home: string, decoded: string): string {
+	// Concatenate rather than normalize: remote .. and symlink semantics
+	// belong to the remote filesystem, not the local path library.
+	return `${home.replace(/\/+$/, "")}${decoded.slice(2)}` || "/";
 }
 
-/** Load caller-scoped effective SSH hosts, with a persistent-only fallback for direct consumers. */
-async function loadConfiguredHosts(context?: Pick<ResolveContext, "cwd" | "sshHosts">): Promise<readonly SSHHost[]> {
-	return context?.sshHosts ?? loadEffectiveSshHosts(context?.cwd);
+/**
+ * Remote absolute path from the URL. Uses `rawPathname` (pre-normalization) so
+ * `..`/`//` and percent-escapes survive verbatim to the remote shell; the
+ * authority (host/user/port) stays on the WHATWG fields, which preserve case for
+ * the non-special `ssh` scheme.
+ */
+async function remotePathFromUrl(url: InternalUrl, target: SSHConnectionTarget, signal?: AbortSignal): Promise<string> {
+	const { homeRelative, decoded } = parseRemotePath(url);
+	return homeRelative ? joinRemoteHome(await remoteHomeDirectory(target, { signal }), decoded) : decoded;
+}
+
+/**
+ * `ssh://<authority as written>/<absolute path>`, each path segment
+ * percent-encoded, so every path spelling of one remote file (`/~/x`,
+ * `/home/u/x`, `/home/u/%78`) reads back under one URL. A literal leading `~`
+ * segment stays encoded (`/%7E`): `/~` spells HOME. The authority keeps its
+ * case, so writes go back through the alias as written; mirrors are keyed by
+ * {@link sshEditLocation} instead.
+ */
+function canonicalSshUrl(url: InternalUrl, absolute: string): string {
+	const authority = /^ssh:\/\/([^/?#]*)/i.exec(url.rawHref ?? url.href)?.[1] ?? url.host;
+	let path = absolute.split("/").map(encodeURIComponent).join("/");
+	if (path.startsWith("/~")) path = `/%7E${path.slice(2)}`;
+	return `ssh://${authority}${path}`;
+}
+
+/**
+ * The edit location of `absolute` on the destination `url` resolved to: keyed by
+ * that destination and the absolute path, so authorities that differ only in case
+ * (`ssh://Prod/x`, `ssh://prod/x`) share one mirror and one tag.
+ */
+function sshEditLocation(url: InternalUrl, target: SSHConnectionTarget, absolute: string): RemoteEditLocation {
+	return { url: canonicalSshUrl(url, absolute), target: sshTargetKey(target), path: absolute };
+}
+
+/** UTF-8 text of `bytes` with any BOM kept, so a mirror edit writes it back; `null` for binary/non-UTF-8 bytes. */
+function decodeEditableText(bytes: Uint8Array): string | null {
+	if (bytes.indexOf(0) !== -1) return null;
+	try {
+		return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+	} catch {
+		return null;
+	}
+}
+
+/** Model-facing refusal for an edit transfer on `url`. */
+function editTransferError(error: unknown, url: string): unknown {
+	if (error instanceof RemoteFileChangedError) return new RemoteEditConflictError(url);
+	if (!(error instanceof RemoteEditPathError)) return error;
+	switch (error.kind) {
+		case "missing":
+			return new RemoteEditMissingError(url);
+		case "symlink":
+			return new Error(
+				`${url} is a symbolic link${error.linkTarget ? ` to ${error.linkTarget}` : ""}; edit does not write through symbolic links. Edit the link's target instead.`,
+			);
+		case "directory":
+			return new Error(`${url} is a directory`);
+		case "special":
+			return new Error(`${url} is not a regular file (FIFO, socket, or device)`);
+	}
+}
+
+/** Effective caller-scoped aliases; session overrides never leak across tool sessions. */
+async function loadConfiguredHosts(
+	context?: Pick<ResolveContext, "cwd" | "sshHosts" | "session">,
+): Promise<readonly SSHHost[]> {
+	return context?.sshHosts ?? (await context?.session?.getSessionSshHosts?.()) ?? loadEffectiveSshHosts(context?.cwd);
 }
 
 /** One-line address for a host, e.g. `deploy@10.0.0.1:2222`. */
-function hostAddress(host: SSHHost): string {
+export function hostAddress(host: SSHHost): string {
 	return `${host.username ? `${host.username}@` : ""}${host.host}${host.port ? `:${host.port}` : ""}`;
 }
 
 /** Render the configured-host index for a bare `ssh://` read (markdown with per-host links). */
 function formatHostIndex(hosts: readonly SSHHost[]): string {
 	if (hosts.length === 0) {
-		return "# SSH hosts\n\nNo SSH hosts are configured. Add hosts to an `ssh.json` capability file, or read `ssh://<host>/<path>` with any destination OpenSSH can resolve (e.g. a `~/.ssh/config` alias).\n";
+		return "# SSH hosts\n\nNo SSH hosts are configured. Add hosts to an `ssh.json` capability file or as `Host` entries in `~/.ssh/config`, or read `ssh://<host>/<path>` with any destination OpenSSH can resolve.\n";
 	}
 	const lines = hosts.map(host => {
 		const addr = hostAddress(host);
@@ -134,13 +205,14 @@ function formatHostIndex(hosts: readonly SSHHost[]): string {
  * user/port, the full DECODED authority (`url.rawHost`) is matched against a
  * configured host name, so percent-encoded reserved-char aliases (e.g.
  * `alice%40prod` → `alice@prod`) resolve correctly. A literal `user@`/`:port`
- * in the URL is an override: it is rejected on a configured bare name (the
- * ControlMaster/host-info caches key on `name` alone) and otherwise treated as
- * an opaque OpenSSH destination so plain `~/.ssh/config` aliases work.
+ * in the URL is an override: it is rejected on a configured name that pins its
+ * own destination (the ControlMaster/host-info caches key on `name` alone) and
+ * otherwise treated as an opaque OpenSSH destination, so `~/.ssh/config`
+ * aliases take overrides the way `ssh -p 2222 root@alias` does.
  */
-async function resolveTarget(
+async function resolveDestination(
 	url: InternalUrl,
-	context?: Pick<ResolveContext, "cwd" | "sshHosts">,
+	context?: Pick<ResolveContext, "cwd" | "sshHosts" | "session">,
 ): Promise<SSHConnectionTarget> {
 	// `parseInternalUrl` falls back to a lenient regex parse when WHATWG `new URL`
 	// rejects the input. For ssh:// that only happens on a malformed authority — an
@@ -172,9 +244,7 @@ async function resolveTarget(
 		}
 	}
 	if (url.password) {
-		// Inline credentials would flow into canonicalSshResourceKey(), which is
-		// reused in hashline snapshot keys and visible error paths. Keep passwords
-		// on configured aliases so tool paths and session-visible resource keys stay clean.
+		// Inline passwords would enter snapshot keys and visible paths; keep them on configured aliases.
 		throw invalidSshUrl(
 			"ssh://: inline password authentication is not supported; configure the password on an SSH host alias (use `ssh_session` for the current session) and use ssh://<name>/<path>",
 		);
@@ -228,11 +298,26 @@ async function resolveTarget(
 	const items = await loadConfiguredHosts(context);
 
 	// A literal user/port in the URL is an authority override. A configured alias
-	// is addressed only by its (percent-encoded) name, never with a separate
-	// user/port — so reject an override on a configured bare name, else opaque.
+	// that pins its destination is addressed only by its (percent-encoded) name —
+	// an override would be ambiguous, so reject it. An entry that only names an
+	// OpenSSH destination (a `~/.ssh/config` alias: host === name, nothing pinned)
+	// means the same thing as the opaque target, so the override goes to OpenSSH.
 	if (username || port !== undefined) {
 		const decodedBareHost = decodeOr(bareHost);
-		if (items.some(entry => entry.name === bareHost || entry.name === decodedBareHost)) {
+		const pinned = items.some(
+			entry =>
+				(entry.name === bareHost || entry.name === decodedBareHost) &&
+				!(
+					entry.host === entry.name &&
+					entry.username === undefined &&
+					entry.port === undefined &&
+					entry.keyPath === undefined &&
+					entry.password === undefined &&
+					entry.proxyJump === undefined &&
+					entry.compat === undefined
+				),
+		);
+		if (pinned) {
 			throw invalidSshUrl(
 				`ssh://: user/port overrides are not allowed for the configured host "${decodedBareHost}"; use ssh://${bareHost}/<path> or an unconfigured hostname`,
 			);
@@ -263,6 +348,31 @@ async function resolveTarget(
 	return { name: rawAuthority, host: isIpv6Literal ? sshHost : rawAuthority };
 }
 
+/** Resolve the destination and this caller's multiplexing policy together. */
+async function resolveTarget(
+	url: InternalUrl,
+	context?: Pick<ResolveContext, "cwd" | "sshHosts" | "settings" | "session">,
+): Promise<SSHConnectionTarget> {
+	const target = await resolveDestination(url, context);
+	const settings = context?.settings ?? context?.session?.settings;
+	const multiplexing = settings ? cfgSshMultiplexing.get(settings) : cfgSshMultiplexing.envValue() !== false;
+	return multiplexing ? target : { ...target, multiplexing: false };
+}
+
+function assertExpectedRemoteLocation(
+	context: WriteContext | undefined,
+	target: SSHConnectionTarget,
+	remotePath: string,
+	url: InternalUrl,
+): void {
+	const expected = context?.expectedRemoteEditLocation;
+	if (expected && (expected.target !== sshTargetKey(target) || expected.path !== remotePath)) {
+		throw new Error(
+			`${url.href} resolves to a different remote destination than this edit fetched; nothing was written.`,
+		);
+	}
+}
+
 export class SshProtocolHandler implements ProtocolHandler {
 	readonly scheme = "ssh";
 	readonly spec: SchemeSpec = {
@@ -270,16 +380,72 @@ export class SshProtocolHandler implements ProtocolHandler {
 		selectors: "lines",
 		portAuthority: true,
 		immutable: false,
-		// resolve/stat/readDir expose only fixed, quoted read operations from
-		// file-transfer, never a caller-supplied SSH command. Remote mutations
-		// and the ordinary SSH command tool retain their separate exec gate.
+		// Fixed, quoted transfer reads require no execution grant; remote mutations do.
 		readTier: "read",
-		write: { via: "handler", payload: "text", scope: "workspace", tier: () => "exec" },
+		write: { via: "handler", payload: "text", scope: "workspace", tier: () => "exec", edits: "update" },
+	};
+
+	/**
+	 * `edit` patches a local mirror keyed by the resolved destination and the
+	 * absolute path: it fetches the file and its checksum only once the edit runs,
+	 * and writes back in place only while the remote bytes still match what it fetched.
+	 */
+	readonly edit: RemoteEditHooks = {
+		locate: async (url, context, options) => {
+			const target = await resolveTarget(url, context);
+			const { homeRelative, decoded } = parseRemotePath(url);
+			if (!homeRelative) return sshEditLocation(url, target, decoded);
+			const home = options?.localOnly
+				? peekRemoteHomeDirectory(target)
+				: await remoteHomeDirectory(target, { signal: context?.signal });
+			if (home === undefined) return undefined;
+			return sshEditLocation(url, target, joinRemoteHome(home, decoded));
+		},
+		fetch: async (url, context) => {
+			const target = await resolveTarget(url, context);
+			const remotePath = await remotePathFromUrl(url, target, context?.signal);
+			const location = sshEditLocation(url, target, remotePath);
+			const canonical = location.url;
+			let file: RemoteFileReadResult;
+			try {
+				file = await readRemoteFileForEdit(target, remotePath, {
+					maxBytes: SSH_TEXT_MAX_BYTES,
+					signal: context?.signal,
+				});
+			} catch (error) {
+				throw editTransferError(error, canonical);
+			}
+			if (file.truncated) {
+				throw new Error(
+					`${canonical} exceeds the 1 MiB limit; ssh:// edits text files up to 1 MiB — use an sshfs mount for larger files`,
+				);
+			}
+			const content = decodeEditableText(file.bytes);
+			if (content === null)
+				throw new Error(`${canonical} is a binary or non-UTF-8 file; ssh:// edits UTF-8 text only`);
+			return { ...location, content, checksum: posixCksum(file.bytes) };
+		},
+		update: async (url, content, checksum, context) => {
+			const target = await resolveTarget(url, context);
+			const remotePath = await remotePathFromUrl(url, target, context?.signal);
+			assertExpectedRemoteLocation(context, target, remotePath, url);
+			try {
+				await updateRemoteFileIfUnchanged(target, remotePath, new TextEncoder().encode(content), checksum, {
+					signal: context?.signal,
+				});
+			} catch (error) {
+				throw editTransferError(error, canonicalSshUrl(url, remotePath));
+			}
+		},
 	};
 
 	/** Advertised only when an `ssh` client is on PATH. */
 	promptDoc(): string | undefined {
 		return $which("ssh") ? sshDoc.trim() : undefined;
+	}
+
+	promptReference(): string | undefined {
+		return $which("ssh") ? sshReferenceDoc.trim() : undefined;
 	}
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
@@ -296,7 +462,7 @@ export class SshProtocolHandler implements ProtocolHandler {
 			return this.#resolveHostIndex(url, context);
 		}
 		const target = await resolveTarget(url, context);
-		const remotePath = remotePathFromUrl(url);
+		const remotePath = await remotePathFromUrl(url, target, context?.signal);
 		// Classify before reading. A FIFO with no writer would block `head` until the
 		// timeout, and a device (e.g. /dev/zero) would stream the whole probe, so a
 		// special file must fail fast. Only a regular file is read; a directory lists.
@@ -374,8 +540,16 @@ export class SshProtocolHandler implements ProtocolHandler {
 		signal?: AbortSignal,
 		skipListing?: boolean,
 	): Promise<InternalResource> {
-		// Filesystem walkers request structured entries separately through readDir.
-		const content = skipListing ? "" : formatDirectoryListing(await listRemoteDir(target, remotePath, { signal }));
+		// Metadata consumers need only the directory shape, not its rendered text.
+		const entries = skipListing ? undefined : await listRemoteDir(target, remotePath, { signal });
+		const content = entries
+			? formatDirectoryListing(
+					entries.map(entry => ({
+						name: entry.name,
+						isDirectory: entry.fileType === ShellFsFileType.Dir,
+					})),
+				)
+			: "";
 		return {
 			url: url.href,
 			content,
@@ -384,6 +558,13 @@ export class SshProtocolHandler implements ProtocolHandler {
 			immutable: true,
 			isDirectory: true,
 		};
+	}
+
+	/** Immediate remote entries for native traversal; paths and results remain ssh:// URLs. */
+	async readDirectory(url: InternalUrl, context?: ResolveContext): Promise<ShellFsDirEntry[]> {
+		const target = await resolveTarget(url, context);
+		const remotePath = await remotePathFromUrl(url, target, context?.signal);
+		return listRemoteDir(target, remotePath, { signal: context?.signal });
 	}
 
 	/** Resolve a bare `ssh://` to a listing of configured hosts (immutable; plain virtual text, so `search` can still grep host names). */
@@ -410,29 +591,24 @@ export class SshProtocolHandler implements ProtocolHandler {
 
 	async stat(url: InternalUrl, context?: ResolveContext): Promise<RemotePathKind> {
 		const target = await resolveTarget(url, context);
-		const remotePath = remotePathFromUrl(url);
+		const remotePath = await remotePathFromUrl(url, target, context?.signal);
 		return statRemotePath(target, remotePath, { signal: context?.signal });
-	}
-
-	async readDir(url: InternalUrl, context?: ResolveContext): Promise<RemoteDirEntry[]> {
-		const target = await resolveTarget(url, context);
-		const remotePath = remotePathFromUrl(url);
-		return listRemoteDir(target, remotePath, { signal: context?.signal });
-	}
-
-	canonicalKey(url: InternalUrl): string {
-		return canonicalSshResourceKey(url);
 	}
 
 	async write(url: InternalUrl, content: string, context?: WriteContext): Promise<void> {
 		const target = await resolveTarget(url, context);
-		const remotePath = remotePathFromUrl(url);
-		await writeRemoteFile(target, remotePath, new TextEncoder().encode(content), { signal: context?.signal });
+		const remotePath = await remotePathFromUrl(url, target, context?.signal);
+		assertExpectedRemoteLocation(context, target, remotePath, url);
+		await writeRemoteFile(target, remotePath, new TextEncoder().encode(content), {
+			signal: context?.signal,
+			exclusive: context?.exclusiveRemoteCreate,
+		});
 	}
 
 	async delete(url: InternalUrl, context?: WriteContext): Promise<void> {
 		const target = await resolveTarget(url, context);
-		const remotePath = remotePathFromUrl(url);
+		const remotePath = await remotePathFromUrl(url, target, context?.signal);
+		assertExpectedRemoteLocation(context, target, remotePath, url);
 		await deleteRemoteFile(target, remotePath, { signal: context?.signal });
 	}
 
@@ -448,8 +624,9 @@ export class SshProtocolHandler implements ProtocolHandler {
 			throw new Error("ssh:// move destination must use the same SSH authority as the source");
 		}
 		const target = await resolveTarget(fromUrl, context);
-		const fromRemotePath = remotePathFromUrl(fromUrl);
-		const toRemotePath = remotePathFromUrl(toUrl);
+		const fromRemotePath = await remotePathFromUrl(fromUrl, target, context?.signal);
+		const toRemotePath = await remotePathFromUrl(toUrl, target, context?.signal);
+		assertExpectedRemoteLocation(context, target, fromRemotePath, fromUrl);
 		if (content !== undefined) {
 			await writeRemoteFile(target, toRemotePath, new TextEncoder().encode(content), { signal: context?.signal });
 			await deleteRemoteFile(target, fromRemotePath, { signal: context?.signal });

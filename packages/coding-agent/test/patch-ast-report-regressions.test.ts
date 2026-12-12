@@ -19,7 +19,6 @@ function makeSession(queue?: ToolChoiceQueue): ToolSession {
 		hasUI: false,
 		enableLsp: false,
 		settings: Settings.isolated({
-			"tools.xdev": false,
 			"edit.enforceSeenLines": false,
 			"edit.fuzzyMatch": true,
 			"edit.autoRepair.enabled": false,
@@ -103,7 +102,7 @@ describe("typed Jest AST rewrite boundaries", () => {
 		expect(result.details?.totalReplacements).toBe(2);
 		expect(result.details?.applied).toBe(false);
 		expect(await Bun.file(filename).text()).toBe(reports.typedJestSource);
-		expect(queue.hasPendingInvoker).toBe(true);
+		expect(queue.peekPendingInvoker()).toBeDefined();
 		await queue.peekPendingInvoker()!({ action: "apply", reason: "apply the two reported expression rewrites" });
 		const expected = reports.typedJestSource
 			.replace("root.settingsStore.setRetryFunc", "root.settingsStore.requestReadRetry")
@@ -124,7 +123,7 @@ describe("typed Jest AST rewrite boundaries", () => {
 		});
 		expect(result.details?.totalReplacements).toBe(0);
 		expect(result.details?.parseErrors?.length).toBeGreaterThan(0);
-		expect(queue.hasPendingInvoker).toBe(false);
+		expect(queue.peekPendingInvoker()).toBeUndefined();
 		expect(await Bun.file(filename).text()).toBe(reports.typedJestSource);
 	});
 });

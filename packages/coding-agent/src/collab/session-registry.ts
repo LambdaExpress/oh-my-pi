@@ -1,9 +1,9 @@
 /**
- * Process-wide session registry for core mode.
+ * Session registry for the desktop collab control plane.
  *
- * Owns every concurrent {@link ManagedSession} in the process — the initial
- * session adopted at startup plus sessions created or resumed through the
- * control room — and answers list/create/resume/drop queries from a single
+ * Tracks every concurrent {@link ManagedSession} — the borrowed RPC primary
+ * plus owned sessions created or resumed through the control room — and answers
+ * list/create/resume/drop queries from a single
  * in-memory table merged with the on-disk session directory. Concurrency is
  * deliberately unbounded (provider/rate limits are the natural backpressure);
  * the registry only guarantees one live writer per JSONL file.
@@ -11,11 +11,8 @@
 
 import * as path from "node:path";
 import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
-import { MCPManager } from "../mcp";
-// Cyclic import with ../modes/core-mode (core-mode will import this registry
-// to run it). Safe: the binding is only invoked at call time inside
-// #provisionSession, long after both modules finished evaluating.
-import { createHeadlessCollabContext } from "../modes/core-mode";
+import { createNoOpUIContext } from "../extensibility/extensions/noop-ui-context";
+import { initializeExtensions } from "../modes/runtime-init";
 import { type CreateAgentSessionOptions, createAgentSession } from "../sdk";
 import type { AgentSession, AgentSessionEvent } from "../session/agent-session";
 import { listSessions, resolveResumableSession } from "../session/session-listing";
@@ -23,7 +20,9 @@ import { SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
 import { EventBus } from "../utils/event-bus";
 import { CollabHost } from "./host";
+import { createHeadlessCollabContext } from "./host-context";
 import { parseCollabLink, type SessionSummary } from "./protocol";
+import { createCollabToolUIContext } from "./ui-context";
 
 /** One live session tracked by the registry. */
 export interface ManagedSession {
@@ -72,6 +71,12 @@ export class SessionRegistry {
 	/** Streaming subscriptions per session id, removed on drop/shutdown. */
 	readonly #streamingUnsubs = new Map<string, () => void>();
 	readonly #listeners = new Set<() => void>();
+	readonly #provisions = new Set<Promise<{ id: string; link: string }>>();
+	readonly #startingHosts = new Set<CollabHost>();
+	readonly #initializations = new Map<AgentSession, Promise<void>>();
+	#initialSession: AgentSession | undefined;
+	#stopping = false;
+	#stopPromise: Promise<void> | undefined;
 
 	constructor(options: SessionRegistryOptions) {
 		this.#relayUrl = options.relayUrl;
@@ -82,17 +87,19 @@ export class SessionRegistry {
 	}
 
 	/**
-	 * Adopt the session core mode created at startup. The caller already built
+	 * Borrow the RPC engine's primary session. The caller already built
 	 * the AgentSession and started its CollabHost; this installs the same
 	 * streaming tracking used for registry-created sessions.
 	 */
 	registerInitial(managed: ManagedSession): void {
+		this.#assertRunning();
 		if (this.#active.has(managed.id)) {
 			throw new Error(`session already registered: ${managed.id}`);
 		}
 		managed.createdAt = new Date().toISOString();
 		managed.streaming = managed.session.isStreaming;
 		managed.state = "running";
+		this.#initialSession = managed.session;
 		this.#active.set(managed.id, managed);
 		this.#streamingUnsubs.set(
 			managed.id,
@@ -103,8 +110,9 @@ export class SessionRegistry {
 
 	/** Create a brand-new persisted session and start its collab host. */
 	async createSession(): Promise<{ id: string; link: string }> {
+		this.#assertRunning();
 		const sessionManager = SessionManager.create(this.#cwd, this.#sessionDir);
-		return await this.#provisionSession(sessionManager);
+		return this.#trackProvision(sessionManager);
 	}
 
 	/**
@@ -115,6 +123,7 @@ export class SessionRegistry {
 	 * link instead.
 	 */
 	async resumeSession(idOrPath: string): Promise<{ id: string; link: string }> {
+		this.#assertRunning();
 		let resolvedPath: string;
 		if (idOrPath.includes("/") || idOrPath.includes("\\") || idOrPath.endsWith(".jsonl")) {
 			// Direct path argument (mirrors main.ts resume handling).
@@ -135,7 +144,8 @@ export class SessionRegistry {
 		}
 
 		const sessionManager = await SessionManager.open(resolvedPath, this.#sessionDir);
-		return await this.#provisionSession(sessionManager);
+		this.#assertRunning();
+		return this.#trackProvision(sessionManager);
 	}
 
 	/**
@@ -146,6 +156,7 @@ export class SessionRegistry {
 	 * until the teardown finishes.
 	 */
 	async dropSession(id: string): Promise<void> {
+		this.#assertRunning();
 		const entry = this.#active.get(id);
 		if (!entry || entry.state === "dropping") throw new Error("no such session");
 		entry.state = "dropping";
@@ -193,21 +204,32 @@ export class SessionRegistry {
 		return summaries;
 	}
 
-	/** Tear down every session in reverse registration order. Never throws. */
-	async stopAll(): Promise<void> {
+	/** Close all rooms and owned sessions once; the RPC owner disposes the borrowed primary session. */
+	stopAll(): Promise<void> {
+		this.#stopping = true;
+		this.#stopPromise ??= this.#stopAll();
+		return this.#stopPromise;
+	}
+
+	async #stopAll(): Promise<void> {
+		await Promise.allSettled([...this.#startingHosts].map(host => host.stop("desktop host shutdown")));
+		await Promise.allSettled([...this.#provisions]);
 		const entries = [...this.#active.values()].reverse();
 		for (const entry of entries) {
 			try {
-				await entry.collabHost.stop("core shutdown");
+				await entry.collabHost.stop("desktop host shutdown");
 			} catch (err) {
 				logger.warn("failed to stop collab host during shutdown", { id: entry.id, error: String(err) });
 			}
-			try {
-				await entry.session.dispose();
-			} catch (err) {
-				logger.warn("failed to dispose session during shutdown", { id: entry.id, error: String(err) });
+			if (entry.session !== this.#initialSession) {
+				try {
+					await entry.session.dispose();
+				} catch (err) {
+					logger.warn("failed to dispose session during shutdown", { id: entry.id, error: String(err) });
+				}
 			}
 		}
+		await Promise.allSettled([...this.#initializations.values()]);
 		for (const unsubscribe of this.#streamingUnsubs.values()) {
 			try {
 				unsubscribe();
@@ -217,6 +239,21 @@ export class SessionRegistry {
 		}
 		this.#streamingUnsubs.clear();
 		this.#active.clear();
+		this.#listeners.clear();
+	}
+
+	#assertRunning(): void {
+		if (this.#stopping) throw new Error("desktop session registry stopped");
+	}
+
+	#trackProvision(sessionManager: SessionManager): Promise<{ id: string; link: string }> {
+		const provision = this.#provisionSession(sessionManager);
+		this.#provisions.add(provision);
+		const settled = (): void => {
+			this.#provisions.delete(provision);
+		};
+		void provision.then(settled, settled);
+		return provision;
 	}
 
 	/** Subscribe to list changes and streaming flips. Returns an unsubscribe. */
@@ -235,24 +272,59 @@ export class SessionRegistry {
 		const eventBus = new EventBus();
 		let host: CollabHost | undefined;
 		let session: AgentSession | undefined;
+		let ready = false;
+		let initialize: (() => Promise<void>) | undefined;
 		try {
 			const result = await createAgentSession({
 				...this.#baseSessionOptions,
 				sessionManager,
 				eventBus,
 				agentId,
+				preloadedExtensions: undefined,
+				subagentEventBus: undefined,
 				// A control-room session is a new root, never a borrower of the
 				// startup session's async jobs or delivery sinks.
 				asyncJobManager: undefined,
 				// MCP transports remain shared and caller-owned.
-				mcpManager: MCPManager.instance() ?? undefined,
+				mcpManager: this.#baseSessionOptions.mcpManager,
 			});
 			session = result.session;
-			host = new CollabHost(createHeadlessCollabContext(session, eventBus));
+			this.#assertRunning();
+			await sessionManager.ensureOnDisk();
+			this.#assertRunning();
+			const ctx = createHeadlessCollabContext(session, result.eventBus, result.subagentEventBus);
+			host = new CollabHost(ctx, { guestActionsReady: () => ready && !this.#stopping });
+			this.#startingHosts.add(host);
 			await host.start(this.#relayUrl, this.#webLinkBase);
+			this.#assertRunning();
+			ctx.collabHost = host;
+			const ui = createCollabToolUIContext(
+				createNoOpUIContext(() => false),
+				host,
+				session,
+			);
+			result.setToolUIContext(ui, true);
+			initialize = async () => {
+				await initializeExtensions(result.session, {
+					mode: "rpc",
+					uiContext: ui,
+					reportSendError: (_action, error) => result.session.emitNotice("error", error.message, "collab"),
+					reportRuntimeError: error => result.session.emitNotice("error", error.error, "extension"),
+					onShutdown: () => {
+						void this.dropSession(id).catch(error =>
+							logger.warn("desktop session shutdown failed", { error: String(error) }),
+						);
+					},
+				});
+				if (this.#stopping) return;
+				ready = true;
+				result.startDeferredMCPDiscovery?.();
+			};
 		} catch (err) {
 			await this.#cleanupFailedProvision(host, session);
 			throw err;
+		} finally {
+			if (host) this.#startingHosts.delete(host);
 		}
 
 		const parsed = parseCollabLink(host.link);
@@ -280,6 +352,17 @@ export class SessionRegistry {
 			session.subscribe(event => this.#onSessionEventFor(entry, event)),
 		);
 		this.#emitChange();
+		// Return the join link before session_start dialogs wait for a writable guest.
+		const initialization = initialize!().catch(async error => {
+			if (this.#stopping) return;
+			session.emitNotice("error", `Session startup failed: ${String(error)}`, "collab");
+			await this.dropSession(id);
+		});
+		this.#initializations.set(session, initialization);
+		const initialized = (): void => {
+			this.#initializations.delete(session);
+		};
+		void initialization.then(initialized, initialized);
 		return { id, link: host.webLink };
 	}
 
@@ -297,9 +380,9 @@ export class SessionRegistry {
 		}
 	}
 
-	/** Flip an entry's streaming flag on agent_start/agent_end and notify. */
+	/** A loop pause releases streaming status without claiming the whole run has finished. */
 	#onSessionEventFor(entry: ManagedSession, event: AgentSessionEvent): void {
-		if (event.type !== "agent_start" && event.type !== "agent_end") return;
+		if (event.type !== "agent_start" && event.type !== "agent_pause" && event.type !== "agent_end") return;
 		const streaming = event.type === "agent_start";
 		if (entry.streaming === streaming) return;
 		entry.streaming = streaming;

@@ -10,7 +10,7 @@ import type { InternalResource, ProtocolHandler } from "@oh-my-pi/pi-coding-agen
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as fileTransfer from "@oh-my-pi/pi-coding-agent/ssh/file-transfer";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
+import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 function makeSettings(): Settings {

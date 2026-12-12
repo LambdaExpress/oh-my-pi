@@ -1,18 +1,20 @@
-import { createReadStream } from "node:fs";
-import type { GrepToolDetails } from "@oh-my-pi/pi-tui/tools/grep";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import * as fs from "node:fs";
+import type { GrepToolDetails } from "./details/grep";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type {
-	AgentTool,
-	AgentToolContext,
-	AgentToolResult,
-	AgentToolUpdateCallback,
-	ToolTier,
-} from "@oh-my-pi/pi-agent-core";
-import { type EditStore, type GrepMatch, GrepOutputMode, type GrepResult, grep, ShellFsOp } from "@oh-my-pi/pi-natives";
-import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import {
+	type EditStore,
+	type GrepMatch,
+	GrepOutputMode,
+	type GrepResult,
+	grep,
+	notebookToEditableText,
+} from "@oh-my-pi/pi-natives";
+import { prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import {
 	type ArchiveReader,
@@ -20,7 +22,8 @@ import {
 	openArchive,
 	parseArchivePathCandidates,
 } from "@oh-my-pi/pi-utils/ar";
-import { getEditStore, recordFullySeenRows } from "../edit/store";
+import { normalizeToLF } from "../edit/normalize";
+import { getEditStore, NO_FULL_LINE, recordFullySeenRows } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
@@ -28,10 +31,11 @@ import grepDescription from "../prompts/tools/grep.md" with { type: "text" };
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_COLUMN,
+	type TruncationResult,
 	truncateHead,
 	truncateLine,
 	truncateLineBytes,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
+} from "./streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { isScoutSpawnable } from "../task/spawn-policy";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
@@ -39,28 +43,40 @@ import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
 import { materializeReadUrlToFile, parseReadUrlTarget } from "./fetch";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
-import { type FileMatchSection, formatFileMatches } from "@oh-my-pi/pi-tui/tools/grouped-file-output";
-import { formatMatchLine } from "@oh-my-pi/pi-tui/tools/match-line-format";
-import { isFindEnabled } from "./jfind";
+import { type FileMatchSection, formatFileMatches } from "./grouped-file-output";
+import { formatMatchLine } from "./match-line-format";
+import { findHintVisible } from "./jfind";
 import {
 	expandDelimitedPathEntries,
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
 	isLineInRanges,
+	normalizePathLikeInput,
+	parseSearchPath,
 	probeLiteralPathExists,
+	probeLiteralPathExistsSync,
 	relativeSearchResultPath,
 	resolveReadPath,
 	resolveSearchResultPath,
 	resolveToolSearchScope,
+	resolveToCwd,
+	searchPathTier,
 	splitPathAndSelPreferringLiteral,
+	splitPathAndSelPreferringLiteralSync,
 } from "./path-utils";
-import { type LineRange, parseLineRanges, selectorLineRanges } from "@oh-my-pi/pi-tui/tools/line-ranges";
-import { splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
-import { toPathList } from "@oh-my-pi/pi-tui/render/render-utils";
+import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
+import {
+	APPROVAL_ROOT_DELIMITERS,
+	approvalRootCandidates,
+	searchApprovalCacheTargets,
+	searchApprovalDetails,
+} from "./search-approval-targets";
+import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
+import { isReadableUrlPath, splitPathAndSel } from "./details/read";
+import { toPathList } from "../utils/render-utils";
 import { isRawSelector } from "./read-selector";
-import { formatCodeFrameLine, sanitizeDisplayLines } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { throwIfAborted } from "./tool-errors";
+import { formatCodeFrameLine, sanitizeDisplayLines } from "../utils/render-utils";
+import { ToolAbortError, ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
 import { cfgGrepContextAfter, cfgGrepContextBefore } from "./settings";
@@ -81,20 +97,17 @@ export type GrepToolInput = typeof searchSchema.infer;
 export const DEFAULT_FILE_LIMIT = 20;
 /** Per-file match cap for multi-file searches — keeps a single hot file
  * from crowding out diverse hits. Applied in JS after grep returns. */
-export const MULTI_FILE_PER_FILE_MATCHES = 20;
+export const MULTI_FILE_PER_FILE_MATCHES = 10;
 /** Per-file match cap for single-file searches — there's no diversity
  * concern when the scope is one file. */
-export const SINGLE_FILE_MATCHES = 200;
+export const SINGLE_FILE_MATCHES = 50;
 /** Hard safety ceiling on how many matches we fetch from native grep
  * before JS-side grouping. Sized to comfortably cover the file window
  * (DEFAULT_FILE_LIMIT files × MULTI_FILE_PER_FILE_MATCHES matches) plus
  * pagination headroom so the caller can see total file count. */
 const INTERNAL_TOTAL_CAP = 2000;
-/** Mirrors `MAX_FILE_BYTES` in `crates/pi-natives/src/grep.rs`. Native grep
- * searches only the first `MAX_FILE_BYTES` of a larger file (a leading mmap
- * window) and drops the rest; matches beyond the window are not returned. We
- * surface a partial-coverage note when the caller explicitly targeted such a
- * file so they know matches past the window are not shown. */
+/** Mirrors `MAX_FILE_BYTES` in native grep. Directory walks and multiline searches
+ * use a leading window; an explicitly named file streams whole in single-line mode. */
 const NATIVE_GREP_MAX_FILE_BYTES = 4 * 1024 * 1024;
 /** Wall-clock budget for a single native grep invocation. Without it, an
  * aborted or runaway search (huge tree, network mount) keeps burning CPU on
@@ -105,6 +118,8 @@ const SEARCH_GREP_TIMEOUT_MS = 30_000;
  * check does: entries are already split, so this only ever over-loads aliases
  * for a target that routes elsewhere anyway. */
 const SSH_PATH_RE = /ssh:\/\//i;
+/** Budget for checking whether gitignored files would match a search that found nothing. */
+const GITIGNORE_PROBE_TIMEOUT_MS = 5_000;
 
 /**
  * Parsed `paths` entry — a path (possibly archive-shaped) plus an optional
@@ -115,6 +130,8 @@ interface GrepPathSpec {
 	original: string;
 	clean: string;
 	literalFilesystemMatch?: boolean;
+	/** An external URL entry: fetched, so never an archive member path (`file.zip:raw` is a selector). */
+	externalUrl?: true;
 	ranges?: [LineRange, ...LineRange[]];
 }
 
@@ -145,6 +162,51 @@ function isReadSelectorGrammar(sel: string): boolean {
 	return lower === "raw" || lower === "conflicts" || parseLineRanges(sel) !== null;
 }
 
+/**
+ * External URL entries (`https://…`) carry read's display selectors. `read`
+ * forwards `:raw` to the fetch (`parseReadUrlTarget` + `isRawSelector`), so
+ * grep forwards it too instead of rejecting the entry as an unsupported
+ * line-range selector (issue #14092). `:conflicts` is a display-only mode
+ * with no meaning for content search — the whole fetched resource is searched
+ * either way. A line range stays a JS-side match filter.
+ *
+ * Returns `null` for entries that are not external URLs, so the caller keeps
+ * its filesystem-path handling.
+ */
+function parseExternalUrlSpec(entry: string): { clean: string; ranges?: [LineRange, ...LineRange[]] } | null {
+	const split = splitPathAndSel(entry);
+	if (split.sel === undefined) return null;
+	// A plain line range needs no special handling — the caller filters matches
+	// by line number, exactly like it does for a filesystem path.
+	if (parseLineRanges(split.sel) !== null) return null;
+	if (!isReadableUrlPath(split.path)) return null;
+	// `:conflicts` is display-only: drop it, then read whatever selectors precede it
+	// (`…:10-20:conflicts` keeps its range, `…:-5:conflicts` is still rejected).
+	const conflicts = split.sel.toLowerCase() === "conflicts";
+	const target = parseReadUrlTarget(conflicts ? split.path : entry);
+	if (!target) return conflicts ? { clean: split.path } : null;
+	if (target.sel.kind === "tail") {
+		throw new ToolError(
+			`path entry "${entry}" has an invalid selector ":-${target.sel.count}" — use ":N-M" line ranges, ":raw"/":conflicts", a range plus ":raw", or percent-encode a literal ":" as %3A`,
+		);
+	}
+	// No URL selector left: only `:conflicts` names the whole resource; anything else (`:img`) is not URL grammar.
+	if (target.sel.kind === "none") return conflicts ? { clean: target.path } : null;
+	if (target.sel.kind === "raw") {
+		// Forward the selector verbatim — the fetch path reads it back.
+		return { clean: `${target.path}:raw` };
+	}
+	if (target.sel.kind === "lines") {
+		return {
+			clean: target.sel.raw ? `${target.path}:raw` : target.path,
+			ranges: target.sel.ranges,
+		};
+	}
+	// A selector the URL grammar does not know (`:img`, a typo) — leave it to
+	// the filesystem path handling, which rejects it with a clear message.
+	return null;
+}
+
 async function parsePathSpecs(rawEntries: readonly string[], cwd: string): Promise<GrepPathSpec[]> {
 	const specs: GrepPathSpec[] = [];
 	const router = InternalUrlRouter.instance();
@@ -173,11 +235,25 @@ async function parsePathSpecs(rawEntries: readonly string[], cwd: string): Promi
 			continue;
 		}
 		// Prefer a literal filesystem match when one exists — a real file named
-		// `test:1-2` outranks the `:1-2` selector interpretation (issue #4618).
+		// `test:1-2` (or `www.example.com:raw`) outranks the selector
+		// interpretation (issue #4618).
 		const strictSplit = splitPathAndSel(entry);
 		const split = await splitPathAndSelPreferringLiteral(entry, cwd);
 		const literalFilesystemMatch = strictSplit.sel !== undefined && split.sel === undefined;
-		let clean = literalFilesystemMatch ? resolveReadPath(entry, cwd) : entry;
+		// External URLs are fetched, not opened from disk, so their display
+		// selectors follow the read tool's URL grammar (`:raw` reaches the
+		// fetch) instead of the filesystem line-range grammar.
+		const externalUrlSpec = literalFilesystemMatch ? null : parseExternalUrlSpec(entry);
+		if (externalUrlSpec) {
+			specs.push({
+				original: entry,
+				clean: externalUrlSpec.clean,
+				externalUrl: true,
+				ranges: externalUrlSpec.ranges,
+			});
+			continue;
+		}
+		let clean = literalFilesystemMatch ? await resolveReadPath(entry, cwd) : entry;
 		let ranges: [LineRange, ...LineRange[]] | undefined;
 		if (!literalFilesystemMatch && split.sel) {
 			const parsed = parseLineRanges(split.sel);
@@ -260,13 +336,13 @@ async function resolveArchiveSearchPaths(
 
 	for (let idx = 0; idx < pathSpecs.length; idx++) {
 		const spec = pathSpecs[idx];
-		if (!spec || spec.literalFilesystemMatch) continue;
+		if (!spec || spec.literalFilesystemMatch || spec.externalUrl) continue;
 		const entry = spec.clean;
 		const candidates = parseArchivePathCandidates(entry);
 		const member = candidates.find(c => c.subPath !== "" && c.archivePath !== entry);
 		if (!member) continue;
 
-		const archiveAbs = resolveReadPath(member.archivePath, cwd);
+		const archiveAbs = await resolveReadPath(member.archivePath, cwd);
 		let archive = archiveCache.get(archiveAbs);
 		if (!archive) {
 			try {
@@ -299,13 +375,13 @@ async function resolveArchiveSearchPaths(
 		}
 
 		if (!tempDir) {
-			tempDir = await mkdtemp(path.join(tmpdir(), "omp-search-archive-"));
+			tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-search-archive-"));
 		}
 		// Per-entry filename keeps the scratch path unique even when two selectors
 		// resolve to members with the same basename.
 		const safeBase = path.basename(member.subPath).replace(/[^\w.-]+/g, "_") || "entry";
 		const tempPath = path.join(tempDir, `${idx}-${safeBase}`);
-		await writeFile(tempPath, text);
+		await fsp.writeFile(tempPath, text);
 		resolvedPaths[idx] = tempPath;
 		displayMap.set(tempPath, entry);
 		displaySet.add(entry);
@@ -313,7 +389,7 @@ async function resolveArchiveSearchPaths(
 
 	const cleanup = async () => {
 		if (tempDir) {
-			await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+			await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
 		}
 	};
 	return { resolvedPaths, displayMap, displaySet, unreadable, cleanup };
@@ -346,12 +422,6 @@ interface SnapshotStamp {
 }
 
 const SNAPSHOT_STAMP_MAX = 256;
-/**
- * Stats younger than this are never memoized (git's racy-clean rule): on
- * coarse-timestamp filesystems a same-size rewrite inside one timestamp
- * granule leaves the stamp unchanged.
- */
-const RACY_STAMP_WINDOW_NS = 2_000_000_000n;
 const snapshotStampsByStore = new WeakMap<EditStore, LRUCache<string, SnapshotStamp>>();
 
 /**
@@ -366,7 +436,9 @@ const snapshotStampsByStore = new WeakMap<EditStore, LRUCache<string, SnapshotSt
 async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly string[]): Promise<(string | null)[]> {
 	const stamps = snapshotStampsByStore.get(store) ?? new LRUCache<string, SnapshotStamp>({ max: SNAPSHOT_STAMP_MAX });
 	snapshotStampsByStore.set(store, stamps);
-	const stats = await Promise.all(snapshotPaths.map(filePath => stat(filePath, { bigint: true }).catch(() => null)));
+	const stats = await Promise.all(
+		snapshotPaths.map(filePath => fsp.stat(filePath, { bigint: true }).catch(() => null)),
+	);
 	return snapshotPaths.map((filePath, index) => {
 		const st = stats[index];
 		if (!st) {
@@ -386,7 +458,7 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
 		}
 		const tag = store.recordSnapshotFile(filePath);
 		const changedNs = st.mtimeNs > st.ctimeNs ? st.mtimeNs : st.ctimeNs;
-		if (tag && BigInt(Date.now()) * 1_000_000n - changedNs >= RACY_STAMP_WINDOW_NS) {
+		if (tag && BigInt(Date.now() - RACY_STAMP_WINDOW_MS) * 1_000_000n >= changedNs) {
 			stamps.set(filePath, { size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino, tag });
 		} else {
 			stamps.delete(filePath);
@@ -401,9 +473,9 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
  * line in line order, so a bounded range's hits all sit within the first
  * `endLine` entries, and an open-ended range starting at S is preceded by at
  * most S-1 out-of-range entries — S-1+perFileKeep entries cover the kept
- * window or exhaust the file. Clamped to the native file-size ceiling (a
- * ≤4 MiB file cannot have more matched lines than bytes), which also keeps
- * the scaled global budget inside the native layer's u32 bounds.
+ * window or exhaust the file. Clamped to the native file-size ceiling, which
+ * keeps the scaled global budget inside the native layer's u32 bounds; a
+ * range past that many matched lines is not fetched.
  */
 function lineRangeFetchCap(pathSpecs: readonly GrepPathSpec[], perFileKeep: number): number {
 	let cap = 0;
@@ -645,7 +717,7 @@ async function nativeChunkedPhysicalFile(
 			limitReached: matchedIndexes.length > matches.length,
 		};
 	}
-	const dir = await mkdtemp(path.join(tmpdir(), "omp-search-physical-"));
+	const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-search-physical-"));
 	const matches: GrepMatch[] = [];
 	let totalMatches = 0;
 	let limitReached = false;
@@ -690,7 +762,7 @@ async function nativeChunkedPhysicalFile(
 		const lines = chunkLines;
 		chunkLines = [];
 		chunkBytes = 0;
-		await writeFile(scratch, lines.join("\n"));
+		await fsp.writeFile(scratch, lines.join("\n"));
 		const probe = await grep(
 			{
 				pattern,
@@ -755,21 +827,31 @@ async function nativeChunkedPhysicalFile(
 	};
 
 	try {
-		const stream = createReadStream(filePath, { highWaterMark: 64 * 1024 });
-		const decoder = new TextDecoder("utf-8");
-		let pending = "";
-		for await (const bytes of stream) {
-			throwIfAborted(signal);
-			pending += decoder.decode(bytes as Buffer, { stream: true });
-			const lines = pending.split("\n");
-			pending = lines.pop() ?? "";
-			for (const line of lines) await appendLine(line);
+		const stream = fs.createReadStream(filePath, { highWaterMark: 64 * 1024 });
+		const abortStream = (): void => {
+			stream.destroy(new ToolAbortError());
+		};
+		if (signal?.aborted) abortStream();
+		else signal?.addEventListener("abort", abortStream, { once: true });
+		try {
+			const decoder = new TextDecoder("utf-8");
+			let pending = "";
+			for await (const bytes of stream) {
+				throwIfAborted(signal);
+				pending += decoder.decode(bytes as Buffer, { stream: true });
+				const lines = pending.split("\n");
+				pending = lines.pop() ?? "";
+				for (const line of lines) await appendLine(line);
+			}
+			pending += decoder.decode();
+			if (pending.length > 0) await appendLine(pending);
+		} finally {
+			signal?.removeEventListener("abort", abortStream);
+			stream.destroy();
 		}
-		pending += decoder.decode();
-		if (pending.length > 0) await appendLine(pending);
 		await flush();
 	} finally {
-		await rm(dir, { recursive: true, force: true }).catch(() => {});
+		await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
 	}
 
 	return {
@@ -779,6 +861,79 @@ async function nativeChunkedPhysicalFile(
 		filesSearched: 1,
 		limitReached,
 	};
+}
+
+/** Names of the files a per-file cap trimmed: the first few, then a count. */
+function formatCappedFiles(paths: readonly string[]): string {
+	const shown = paths.slice(0, 5).join(", ");
+	const rest = paths.length - 5;
+	return rest > 0 ? `${shown} and ${rest} more ${rest === 1 ? "file" : "files"}` : shown;
+}
+
+/**
+ * Whether a path entry is a `!glob` exclusion rather than a path to search: it
+ * starts with `!` and is confirmed missing on disk once a `:selector` is split
+ * off the way `read` splits it, so `!notes.txt:1-2` still reads a real
+ * `!notes.txt`, and a dangling `!link` or an inconclusive probe stays a path
+ * whose error the search reports. Approval and execution both classify entries
+ * through this.
+ */
+function isExclusionEntry(entry: string, cwd: string): boolean {
+	if (!entry.startsWith("!")) return false;
+	return probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(entry, cwd).path, cwd) === "missing";
+}
+
+/** One exclusion with Windows separators and trailing separators normalized away. */
+function normalizeExclusion(pattern: string): string {
+	return pattern.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+/**
+ * Where an anchored exclusion points: one with a `/` that does not start with
+ * `**`, resolved against cwd like any tool path. `undefined` for a pattern that
+ * matches at any depth, `null` for one that resolves to no filesystem path.
+ */
+function anchoredExclusionPath(pattern: string, cwd: string): string | null | undefined {
+	if (!pattern.includes("/") || pattern.startsWith("**")) return undefined;
+	try {
+		return resolveToCwd(pattern, cwd);
+	} catch {
+		return null;
+	}
+}
+
+/** `target` relative to `root` with `/` separators, or `undefined` unless it lies strictly inside `root`. */
+function relativeInside(root: string, target: string): string | undefined {
+	const relative = path.relative(root, target);
+	// Across Windows drives `path.relative` returns an absolute path.
+	if (relative === "" || path.isAbsolute(relative)) return undefined;
+	const posix = relative.split(path.sep).join("/");
+	return posix === ".." || posix.startsWith("../") ? undefined : posix;
+}
+
+/**
+ * Rebase `!glob` exclusions, written relative to cwd, onto one search root for
+ * native grep, which matches them against root-relative paths. A pattern with
+ * no `/` (or starting with `**`) matches at any depth and passes through; any
+ * other is anchored to the root with a leading `/` (`!./gen` must not drop
+ * `sub/gen`); one naming a place outside this root has nothing to exclude there.
+ */
+function exclusionsForRoot(patterns: readonly string[], cwd: string, root: string): string[] | undefined {
+	const rebased: string[] = [];
+	const internalRoot = InternalUrlRouter.instance().canHandle(root);
+	for (const raw of patterns) {
+		const pattern = normalizeExclusion(raw);
+		if (!pattern) continue;
+		const target = anchoredExclusionPath(pattern, cwd);
+		if (target === undefined) {
+			rebased.push(pattern);
+			continue;
+		}
+		if (internalRoot || target === null) continue;
+		const relative = relativeInside(root, target);
+		if (relative !== undefined) rebased.push(`/${relative}`);
+	}
+	return rebased.length > 0 ? rebased : undefined;
 }
 
 type SearchParams = typeof searchSchema.infer;
@@ -804,35 +959,71 @@ export interface GrepToolOptions {
 
 export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails> {
 	readonly name = "grep";
-	readonly approval = (args: unknown): ToolTier => {
-		const a = args as { path?: string | string[]; paths?: string | string[] };
-		// Substring scan over the raw entries: delimited lists are only split after approval.
-		return InternalUrlRouter.instance().readTier(toPathList(a.path ?? a.paths).join("\n"));
+	readonly approval = searchPathTier;
+	/**
+	 * `always-ask-cached` keys: every file and folder this grep searches, so a
+	 * folder grant recorded by a `read` covers a search of it and a search of one
+	 * file shares that file's read grant. Roots are split the way `execute` splits
+	 * them (`splitPathAndSel` peels a line-range selector, `parseSearchPath` finds
+	 * the walkable base of a glob) and each costs a single stat; see
+	 * {@link searchApprovalCacheTargets}.
+	 */
+	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
+		const a = args as { path?: string | string[]; paths?: string | string[] } | null | undefined;
+		const cwd = this.session.cwd;
+		const splitBase = (entry: string) => parseSearchPath(splitPathAndSel(entry).path).basePath;
+		const roots = toPathList(a?.path ?? a?.paths);
+		const exclusionParts = (list: string) =>
+			approvalRootCandidates(list)
+				.slice(1)
+				.filter(part => isExclusionEntry(part, cwd));
+		// `!glob` exclusions search nothing and key nothing. A whole list holding one keys itself only when
+		// it is a real path (execution then searches it literally); its other parts key as usual.
+		const skipCandidate = (candidate: string, wholeList: boolean) =>
+			wholeList
+				? exclusionParts(candidate).length > 0 &&
+					probeLiteralPathExistsSync(splitPathAndSelPreferringLiteralSync(candidate, cwd).path, cwd) === "missing"
+				: isExclusionEntry(candidate, cwd);
+		// Execution searches cwd when every entry it splits out is an exclusion, and how it splits a list
+		// depends on its own parser (braces, empty fields, which parts resolve). Rather than re-derive that,
+		// any exclusion in a list keys cwd too: over-keying only adds a prompt, under-keying auto-allows a
+		// recursive cwd read.
+		const hasExclusion = roots.some(root => {
+			const list = normalizePathLikeInput(root);
+			return (
+				isExclusionEntry(list, cwd) ||
+				list.split(APPROVAL_ROOT_DELIMITERS).some(part => part.length > 0 && isExclusionEntry(part, cwd))
+			);
+		});
+		return searchApprovalCacheTargets(
+			hasExclusion ? [...roots, "."] : roots,
+			cwd,
+			splitBase,
+			undefined,
+			skipCandidate,
+		);
+	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { pattern?: unknown; path?: string | string[]; paths?: string | string[] } | null | undefined;
+		return searchApprovalDetails(this.session.cwd, toPathList(a?.path ?? a?.paths), {
+			label: "Pattern",
+			value: a?.pattern,
+		});
 	};
 	readonly label = "Grep";
 	readonly loadMode = "discoverable";
 	readonly summary = "Search file contents by regex";
 	get description(): string {
-		const displayMode = resolveFileDisplayMode(this.session);
-		const isHlMode = displayMode.hashLines;
-		const isLineNumberMode = !displayMode.hashLines && displayMode.lineNumbers;
-		const hasFind = this.session.isToolActive?.("find") ?? isFindEnabled(this.session);
+		const hasFind = findHintVisible(this.session);
 		const eagerDelegation = sessionDelegationBias(this.session) === "eager";
 		const scoutAvailable = isScoutSpawnable(
 			cfgTaskDisabledAgents.get(this.session.settings),
 			this.session.getSessionSpawns?.() ?? "*",
 		);
 		// Every render input is a boolean; pack them so repeat reads skip the template render.
-		const key =
-			(isHlMode ? 1 : 0) |
-			(isLineNumberMode ? 2 : 0) |
-			(hasFind ? 4 : 0) |
-			(eagerDelegation ? 8 : 0) |
-			(scoutAvailable ? 16 : 0);
+		const key = (hasFind ? 1 : 0) | (eagerDelegation ? 2 : 0) | (scoutAvailable ? 4 : 0);
 		if (key !== this.#descriptionKey) {
 			this.#description = prompt.render(grepDescription, {
-				IS_HL_MODE: isHlMode,
-				IS_LINE_NUMBER_MODE: isLineNumberMode,
 				hasFind,
 				eagerDelegation,
 				scoutAvailable,
@@ -867,8 +1058,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		params: SearchParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<GrepToolDetails>,
-		_toolContext?: AgentToolContext,
+		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<GrepToolDetails>> {
+		const earlier = earlierCalls(toolContext, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip } = params;
 
 		return untilAborted(signal, async () => {
@@ -886,7 +1079,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			}
 			const scopedPaths = toPathList(rawPath);
 			const effectivePaths = scopedPaths.length > 0 ? scopedPaths : ["."];
-			const resolveContext = sessionResolveContext(this.session, { signal });
+			const resolveContext = sessionResolveContext(this.session, { signal, containSkillPaths: true });
 			// Session SSH aliases live in session state, not in the user's ssh config, so a
 			// search over `ssh://` entries has to carry them into the resolver. Skip the
 			// (async) host load for ordinary paths.
@@ -895,13 +1088,22 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				: undefined;
 			// Internal URLs resolve inside the native search, bounded by the tier this call was approved at.
 			const urlFilesystem = new InternalUrlFilesystem({
-				context: sshHosts && sshHosts.length > 0 ? { ...resolveContext, sshHosts } : resolveContext,
+				context: sshHosts === undefined ? resolveContext : { ...resolveContext, sshHosts },
 				tier: resolveToolTier(this, params),
 			});
-			const filesystem = urlFilesystem.shellFilesystem();
-			const rawEntries = await expandDelimitedPathEntries(effectivePaths, this.session.cwd, {
-				filesystem: urlFilesystem,
+			const expandedEntries = await expandDelimitedPathEntries(effectivePaths, this.session.cwd, {
+				exclusionParts: true,
+				mixedLocalPaths: urlFilesystem,
 			});
+			// `!glob` entries exclude; the rest are what to search (all of cwd when only exclusions were given).
+			// A file or folder whose name really starts with `!` is still searched.
+			const exclusions: string[] = [];
+			const searchEntries: string[] = [];
+			for (const entry of expandedEntries) {
+				if (isExclusionEntry(entry, this.session.cwd)) exclusions.push(entry.slice(1));
+				else searchEntries.push(entry);
+			}
+			const rawEntries = searchEntries.length > 0 ? searchEntries : ["."];
 			const pathSpecs = await parsePathSpecs(rawEntries, this.session.cwd);
 			const materializedExternalPaths = new Map<string, string>();
 			const materializeExternalUrlForSearch = async (rawPath: string) => {
@@ -912,6 +1114,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					{ path: target.path, raw: isRawSelector(target.sel) },
 					signal,
 				);
+				// An error page or a blocked fetch has no content to search; "no matches" would hide why.
+				const { method, notes } = materialized.details;
+				if (method === "failed" || method === "blocked") {
+					throw new ToolError(`Cannot search ${rawPath}: ${notes?.join("; ") || "the fetch failed"}`);
+				}
 				materializedExternalPaths.set(rawPath, materialized.path);
 				return { sourcePath: materialized.path, immutable: true };
 			};
@@ -960,50 +1167,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// archive entries are keyed by scratch path, external URL entries by read-cache
 				// content path, internal URLs by their URL, and ordinary files by their resolved path.
 				const router = InternalUrlRouter.instance();
-				const searchRoots = new Map<string, string>();
-				const addSearchRoot = (root: string) => {
-					const key = normalizeAbsolutePathKey(root);
-					const separator = router.canHandle(root) ? "/" : path.sep;
-					searchRoots.set(key, key.endsWith(separator) ? key : `${key}${separator}`);
-				};
-				const isSearchDescendant = (key: string) => {
-					for (const prefix of searchRoots.values()) {
-						if (key.startsWith(prefix)) return true;
-					}
-					return false;
-				};
-				for (const root of exactFilePaths ?? multiTargets?.map(target => target.basePath) ?? [searchPath]) {
-					addSearchRoot(root);
-				}
-				// Native grep skips unreadable entries, and its walker probes optional
-				// repository/ignore ancestors all the way to scheme://. Those probes
-				// can cross an authority mount (ssh://host/) into invalid URLs such
-				// as ssh://.git; they are not searched resources. Preserve failures
-				// only for the actual scan roots and their descendants, without
-				// weakening transport/truncation errors inside that scope.
-				let filesystemFailure: string | undefined;
-				const handleFilesystem = filesystem.handler;
-				filesystem.handler = async (error, request) => {
-					const response = await handleFilesystem(error, request);
-					const key = request.path === undefined ? undefined : normalizeAbsolutePathKey(request.path);
-					const isScopeRoot = key !== undefined && searchRoots.has(key);
-					const inScope = key === undefined || isScopeRoot || isSearchDescendant(key);
-					if (isScopeRoot && request.op === ShellFsOp.Canonicalize && response.path !== undefined) {
-						// Native walks use the canonical root. Keep its spelling in scope
-						// too (e.g. a root authored with `.` or a differently cased scheme).
-						addSearchRoot(response.path);
-					}
-					if (
-						inScope &&
-						response.error &&
-						response.error.code !== "ENOENT" &&
-						response.error.code !== "ENOTDIR" &&
-						filesystemFailure === undefined
-					) {
-						filesystemFailure = `Cannot search ${request.path ?? "internal URL"}: ${response.error.message}`;
-					}
-					return response;
-				};
+				const searchFilesystem = urlFilesystem.searchFilesystem(
+					exactFilePaths ?? multiTargets?.map(target => target.basePath) ?? [searchPath],
+				);
+				const filesystem = searchFilesystem.filesystem;
+
 				for (let idx = 0; idx < pathSpecs.length; idx++) {
 					const spec = pathSpecs[idx];
 					if (!spec.ranges) continue;
@@ -1018,7 +1186,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						// Non-archive entry; ensure the cleaned path resolves to a regular file.
 						const absKey = router.canHandle(resolved)
 							? resolved
-							: path.resolve(resolveReadPath(resolved, this.session.cwd));
+							: path.resolve(await resolveReadPath(resolved, this.session.cwd));
 						const stats = await urlFilesystem.stat(absKey).catch((error: unknown) => {
 							throw new ToolError(
 								`Cannot search line-range target ${spec.original}: ${error instanceof Error ? error.message : String(error)}`,
@@ -1086,7 +1254,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					limitReached: false,
 				};
 				let skippedOversizedCount = 0;
-				let nativeTotalLimitReached = false;
+				let binaryMatches: string[] = [];
+				// Native sets `limitReached` for the per-file cap too; only the total cap
+				// stops the walk before every file has been surfaced.
+				let totalCapReached = false;
 				// Only a glob spelled without a directory prefix matches at any depth.
 				// The parsed base alone cannot distinguish `*.ts` from `./*.ts`.
 				try {
@@ -1130,12 +1301,15 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 											multiline: effectiveMultiline,
 											hidden: true,
 											gitignore: useGitignore,
+											// Skills are often linked into place, file by file or whole trees; read follows those links too.
+											followLinks: target.basePath.startsWith("skill://"),
 											maxCount: nativeMaxCount,
 											contextBefore: normalizedContextBefore,
 											contextAfter: normalizedContextAfter,
 											maxColumns: DEFAULT_MAX_COLUMN,
 											mode: effectiveOutputMode,
 											maxCountPerFile: nativeMaxCountPerFile,
+											exclude: exclusionsForRoot(exclusions, this.session.cwd, target.basePath),
 											signal,
 											timeoutMs: SEARCH_GREP_TIMEOUT_MS,
 											filesystem,
@@ -1144,8 +1318,12 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 									);
 							if (targetRanges) fullySearchedOversizedPaths.add(targetKey);
 							skippedOversizedCount += targetResult.skippedOversized ?? 0;
-							nativeTotalLimitReached ||= targetResult.matches.length >= nativeMaxCount;
+							for (const binaryPath of targetResult.binaryMatches ?? []) {
+								const absolute = resolveSearchResultPath(target.basePath, binaryPath);
+								binaryMatches.push(relativeSearchResultPath(searchPath, absolute));
+							}
 							limitReached = limitReached || Boolean(targetResult.limitReached);
+							totalCapReached ||= targetResult.matches.length >= nativeMaxCount;
 							totalMatches += targetResult.totalMatches;
 							filesSearched += targetResult.filesSearched;
 							for (const match of targetResult.matches) {
@@ -1196,12 +1374,14 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 										multiline: effectiveMultiline,
 										hidden: true,
 										gitignore: useGitignore,
+										followLinks: searchPath.startsWith("skill://"),
 										maxCount: nativeMaxCount,
 										contextBefore: normalizedContextBefore,
 										contextAfter: normalizedContextAfter,
 										maxColumns: DEFAULT_MAX_COLUMN,
 										mode: effectiveOutputMode,
 										maxCountPerFile: nativeMaxCountPerFile,
+										exclude: exclusionsForRoot(exclusions, this.session.cwd, searchPath),
 										signal,
 										timeoutMs: SEARCH_GREP_TIMEOUT_MS,
 										filesystem,
@@ -1210,7 +1390,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								);
 						if (searchRanges) fullySearchedOversizedPaths.add(searchPathKey);
 						skippedOversizedCount = result.skippedOversized ?? 0;
-						nativeTotalLimitReached = result.matches.length >= nativeMaxCount;
+						binaryMatches = result.binaryMatches ?? [];
+						totalCapReached = result.matches.length >= nativeMaxCount;
 					}
 				} catch (err) {
 					if (err instanceof Error && /^regex(?: parse)? error/i.test(err.message)) {
@@ -1223,7 +1404,82 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					}
 					throw err;
 				}
+				const filesystemFailure = searchFilesystem.failure();
 				if (filesystemFailure !== undefined) throw new ToolError(filesystemFailure);
+				// read and edit work on a notebook's cell projection, not its JSON: search
+				// that projection too, so line numbers, ranges and anchors agree with them.
+				// A notebook that cannot be projected keeps its JSON matches, unanchored.
+				const projectedNotebooks = new Map<string, { tag: string | null; path: string }>();
+				const notebookPaths = new Set(
+					result.matches.map(match => match.path).filter(matchPath => matchPath.toLowerCase().endsWith(".ipynb")),
+				);
+				if (notebookPaths.size > 0) {
+					const scratch = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-grep-ipynb-"));
+					try {
+						const projectedMatches = new Map<string, GrepMatch[]>();
+						for (const notebookPath of notebookPaths) {
+							const absolute = resolveSearchResultPath(searchPath, notebookPath);
+							if (!path.isAbsolute(absolute)) continue;
+							let text: string;
+							try {
+								text = normalizeToLF(notebookToEditableText(await Bun.file(absolute).text(), notebookPath));
+							} catch {
+								continue;
+							}
+							const scratchPath = path.join(scratch, `${projectedMatches.size}.txt`);
+							await fsp.writeFile(scratchPath, text);
+							const projected = await grep(
+								{
+									pattern: normalizedPattern,
+									path: scratchPath,
+									ignoreCase,
+									multiline: effectiveMultiline,
+									hidden: true,
+									gitignore: false,
+									contextBefore: normalizedContextBefore,
+									contextAfter: normalizedContextAfter,
+									maxColumns: DEFAULT_MAX_COLUMN,
+									mode: effectiveOutputMode,
+									maxCountPerFile: nativeMaxCountPerFile,
+									signal,
+									timeoutMs: SEARCH_GREP_TIMEOUT_MS,
+								},
+								undefined,
+							);
+							projectedMatches.set(
+								notebookPath,
+								projected.matches.map(match => ({ ...match, path: notebookPath })),
+							);
+							const tag = baseDisplayMode.hashLines
+								? getEditStore(this.session).recordSnapshot(absolute, text)
+								: null;
+							projectedNotebooks.set(notebookPath, { tag, path: absolute });
+						}
+						if (projectedMatches.size > 0) {
+							const matches: GrepMatch[] = [];
+							for (const match of result.matches) {
+								const projected = projectedMatches.get(match.path);
+								if (!projected) {
+									matches.push(match);
+									continue;
+								}
+								matches.push(...projected);
+								projectedMatches.set(match.path, []);
+							}
+							result = {
+								...result,
+								matches,
+								totalMatches: matches.length,
+								filesWithMatches: new Set(matches.map(match => match.path)).size,
+							};
+						}
+					} finally {
+						await fsp.rm(scratch, { recursive: true, force: true });
+					}
+				}
+				// A cross-line match is kept by its first line alone, so it carries its file's
+				// ranges to the renderer, which hides the continuation rows they exclude.
+				const rangesByMatch = new Map<GrepMatch, LineRange[]>();
 				if (rangesByAbsPath.size > 0) {
 					const filteredMatches: GrepMatch[] = [];
 					for (const match of result.matches) {
@@ -1239,11 +1495,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						// otherwise leak content the caller explicitly excluded.
 						const trimBefore = match.contextBefore?.filter(c => isLineInRanges(c.lineNumber, ranges));
 						const trimAfter = match.contextAfter?.filter(c => isLineInRanges(c.lineNumber, ranges));
-						filteredMatches.push({
+						const kept: GrepMatch = {
 							...match,
 							contextBefore: trimBefore && trimBefore.length > 0 ? trimBefore : undefined,
 							contextAfter: trimAfter && trimAfter.length > 0 ? trimAfter : undefined,
-						});
+						};
+						filteredMatches.push(kept);
+						rangesByMatch.set(kept, ranges);
 					}
 					result = {
 						matches: filteredMatches,
@@ -1287,8 +1545,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// kept — already capped — for files inside the page window.
 				const fileGroups = new Map<string, { count: number; list?: GrepMatch[] }>();
 				const windowLists: GrepMatch[][] = [];
-				const windowFiles: string[] = [];
 				const perFileLimitedPaths = new Set<string>();
+				const cappedFiles: string[] = [];
 				for (const match of result.matches) {
 					const group = fileGroups.get(match.path);
 					if (!group) {
@@ -1296,7 +1554,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						const list = order >= windowStart && order < windowEnd ? [match] : undefined;
 						if (list) {
 							windowLists.push(list);
-							windowFiles.push(match.path);
 						}
 						fileGroups.set(match.path, { count: 1, list });
 						continue;
@@ -1304,15 +1561,16 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					group.count++;
 					if (group.count > perFileMatchCap) {
 						perFileLimitedPaths.add(match.path);
+						if (group.count === perFileMatchCap + 1 && group.list) cappedFiles.push(match.path);
 						continue;
 					}
 					group.list?.push(match);
 				}
 				const perFileLimitReached = perFileLimitedPaths.size > 0;
 				const totalFiles = fileGroups.size;
-				// When native grep stopped at its internal cap, files past the cap were
+				// When native grep stopped at its total cap, files past the cap were
 				// never surfaced — the file total is only a lower bound.
-				const totalFilesLabel = result.limitReached ? `${totalFiles}+` : `${totalFiles}`;
+				const totalFilesLabel = totalCapReached ? `${totalFiles}+` : `${totalFiles}`;
 				const skipFiles = canPaginate ? Math.min(normalizedSkip, totalFiles) : 0;
 				const fileLimitReached = canPaginate && totalFiles > skipFiles + fileWindow;
 				const selectedMatches: GrepMatch[] = [];
@@ -1341,18 +1599,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const limitMessage = fileLimitReached
 					? `Showing files ${skipFiles + 1}-${nextSkip} of ${totalFilesLabel}. Use skip=${nextSkip} for the next page, or narrow paths/pattern.`
 					: "";
-				const limitedWindowFiles = windowFiles.filter(file => perFileLimitedPaths.has(file));
 				const limitNotes: string[] = [];
-				if (limitedWindowFiles.length > 0) {
-					const firstFile = limitedWindowFiles[0]!;
-					const kept = fileGroups.get(firstFile)!.list!;
-					const nextLine = kept[kept.length - 1]!.lineNumber + 1;
-					limitNotes.push(
-						`Per-file match limit (${perFileMatchCap}) reached in: ${limitedWindowFiles.map(formatPath).join(", ")}. ` +
-							`Additional matching lines are omitted; narrow the pattern or search one file/range, e.g. path=${JSON.stringify(`${formatPath(firstFile)}:${nextLine}-`)}. ` +
-							"`skip` paginates files, not matches within a file.",
-					);
-				}
 				if (totalMatchLimitReached) {
 					limitNotes.push(
 						`Total match limit (${this.#totalMatchLimit}) reached; additional matching lines are omitted. Narrow the file/range or pattern to retrieve them.`,
@@ -1362,7 +1609,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// limits; do not claim the unseen file count or match count is exact.
 				if (result.limitReached) {
 					limitNotes.push(
-						(nativeTotalLimitReached
+						(totalCapReached
 							? `Native total match collection limit (${nativeMaxCount}) reached`
 							: "Native match collection limit reached") +
 							"; additional matching lines or files may be omitted. Narrow the file/range or pattern; these results do not exhaust all matches.",
@@ -1371,11 +1618,14 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				if (limitMessage) limitNotes.push(limitMessage);
 				const { record: recordFile, list: fileList } = createFileRecorder();
 				const fileMatchCounts = new Map<string, number>();
-				// Detect explicit file targets that exceed the native grep size cap.
-				// Native searches only their first NATIVE_GREP_MAX_FILE_BYTES; without
-				// this note the caller might miss that matches beyond the window
-				// (or "no matches") reflect partial coverage, not the whole file.
+				const limitMb = Math.floor(NATIVE_GREP_MAX_FILE_BYTES / (1024 * 1024));
+				// Native streams an explicitly named file whole, except in multiline
+				// mode, which holds the file in memory and so reads only its first
+				// NATIVE_GREP_MAX_FILE_BYTES; without this note the caller might miss
+				// that matches beyond the window (or "no matches") reflect partial
+				// coverage, not the whole file.
 				const oversizedNote = await (async (): Promise<string | undefined> => {
+					if (!effectiveMultiline) return undefined;
 					const explicitFileTargets: string[] = [];
 					if (exactFilePaths) {
 						explicitFileTargets.push(...exactFilePaths);
@@ -1401,14 +1651,21 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						}),
 					);
 					if (oversized.length === 0) return undefined;
-					const limitMb = Math.floor(NATIVE_GREP_MAX_FILE_BYTES / (1024 * 1024));
-					return `Searched only the first ${limitMb}MB of large files (matches past the ${limitMb}MB window are not shown; use \`read\` for the rest): ${oversized.join(", ")}`;
+					return `Multiline search read only the first ${limitMb}MB of large files (matches past the ${limitMb}MB window are not shown; search without a newline in the pattern, or use \`read\`, for the rest): ${oversized.join(", ")}`;
 				})();
 				// Directory/multi-target scopes: native counts files it could not map
 				// even a prefix of (rare mmap failures), but cannot name them.
 				const oversizedScanNote =
 					!oversizedNote && skippedOversizedCount > 0
 						? `Skipped ${skippedOversizedCount} unreadable large file(s); target them directly with \`read\``
+						: undefined;
+				// Binary files are skipped unless named; native lists only those whose content matches.
+				const binaryMatchPaths = binaryMatches.map(filePath =>
+					formatResultPath(filePath, true, searchPath, this.session.cwd),
+				);
+				const binaryMatchNote =
+					binaryMatchPaths.length > 0
+						? `Binary files also match (name one as \`path\` to search it as text): ${formatCappedFiles(binaryMatchPaths)}`
 						: undefined;
 				const archiveNote =
 					archiveUnreadable.length > 0
@@ -1421,7 +1678,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const missingPathsNote =
 					missingPathsForNote.length > 0 ? `Skipped missing paths: ${missingPathsForNote.join(", ")}` : undefined;
 				const warningNote =
-					[missingPathsNote, archiveNote, oversizedNote, oversizedScanNote]
+					[missingPathsNote, archiveNote, oversizedNote, oversizedScanNote, binaryMatchNote]
 						.filter((s): s is string => Boolean(s))
 						.join("\n") || undefined;
 				if (selectedMatches.length === 0) {
@@ -1433,17 +1690,56 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						fileCount: 0,
 						files: [],
 						truncated: Boolean(result.limitReached),
+						binaryMatches: binaryMatchPaths.length > 0 ? binaryMatchPaths : undefined,
 						missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
 					};
 					const skipPastEnd = canPaginate && normalizedSkip > 0 && totalFiles > 0 && skipFiles >= totalFiles;
 					const noMatchText = skipPastEnd
-						? result.limitReached
+						? totalCapReached
 							? `No more collected results (${totalFilesLabel} files collected; skip=${normalizedSkip} is past the collected page)`
 							: `No more results (${totalFilesLabel} files total; skip=${normalizedSkip} is past the end)`
 						: result.limitReached
 							? "No matches found in the collected results"
-							: "No matches found";
-					const text = [noMatchText, ...limitNotes, warningNote].filter(Boolean).join("\n");
+							: oversizedNote || oversizedScanNote
+								? "No matches in searched content"
+								: binaryMatchNote
+									? "No matches in text files"
+									: "No matches found";
+					// A directory search that respected .gitignore and found nothing says
+					// whether ignored files would have matched, so "no matches" is not
+					// mistaken for absence (generated docs, plans, vendored sources).
+					let ignoredNote: string | undefined;
+					if (useGitignore && isDirectory && !multiTargets && !exactFilePaths && !skipPastEnd) {
+						const ignored = await grep(
+							{
+								pattern: normalizedPattern,
+								path: searchPath,
+								glob: globFilter,
+								recursive: scope.bareGlob,
+								ignoreCase,
+								multiline: effectiveMultiline,
+								hidden: true,
+								gitignore: false,
+								followLinks: searchPath.startsWith("skill://"),
+								maxCount: 1,
+								mode: GrepOutputMode.FilesWithMatches,
+								exclude: exclusionsForRoot(exclusions, this.session.cwd, searchPath),
+								signal,
+								timeoutMs: GITIGNORE_PROBE_TIMEOUT_MS,
+								filesystem,
+							},
+							undefined,
+						).catch(error => {
+							// Best effort: a probe that times out or fails leaves the plain no-match result.
+							if (signal?.aborted) throw error;
+							return undefined;
+						});
+						const example = ignored?.matches[0]?.path;
+						if (example !== undefined) {
+							ignoredNote = `Gitignored files match (e.g. ${formatPath(example)}); pass \`gitignore: false\` to search them.`;
+						}
+					}
+					const text = [noMatchText, ...limitNotes, ignoredNote, warningNote].filter(Boolean).join("\n");
 					// Zero matches is useless regardless of warnings: by the time
 					// compaction runs, the follow-up call has already corrected course.
 					return toolResult(details).text(text).useless().done();
@@ -1451,6 +1747,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const outputLines: string[] = [];
 				let linesTruncated = false;
 				const matchesByFile = new Map<string, GrepMatch[]>();
+				const nextLineByFile = new Map<string, number>();
 				for (const match of selectedMatches) {
 					const relativePath = formatPath(match.path);
 					recordFile(relativePath);
@@ -1462,7 +1759,14 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const displayLines: string[] = [];
 				const hashContexts = new Map<string, { tag: string; path: string }>();
 				if (baseDisplayMode.hashLines) {
-					const candidates = fileList.filter(relativePath => !archiveDisplaySet.has(relativePath));
+					// Notebook JSON lines never anchor an edit; projected notebooks got their tag above.
+					const candidates = fileList.filter(
+						relativePath =>
+							!archiveDisplaySet.has(relativePath) && !relativePath.toLowerCase().endsWith(".ipynb"),
+					);
+					for (const [notebookPath, { tag, path: snapshotPath }] of projectedNotebooks) {
+						if (tag) hashContexts.set(formatPath(notebookPath), { tag, path: snapshotPath });
+					}
 					// Immutable schemes get no host file; mutable URLs (`local://`) bind to their backing file.
 					const snapshotPaths = await Promise.all(
 						candidates.map(relativePath => resultSnapshotPath(relativePath, this.session.cwd, resolveContext)),
@@ -1485,15 +1789,25 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						if (tag) hashContexts.set(editable[index].relativePath, { tag, path: editable[index].snapshotPath });
 					}
 				}
+				// Rows count as seen only once the byte cap below has kept them.
+				const seenSections: Array<{
+					relativePath: string;
+					path: string;
+					tag: string;
+					rows: string[];
+					cutLines: Set<number> | undefined;
+				}> = [];
 				const renderMatchesForFile = (relativePath: string): FileMatchSection => {
 					const modelOut: string[] = [];
 					const displayOut: string[] = [];
 					let cutLines: Set<number> | undefined;
 					const fileMatches = matchesByFile.get(relativePath) ?? [];
+					// A cross-line match arrives as one block; give each line it spans its own numbered row.
+					const matchRows = fileMatches.map(match => match.line.split(/\r?\n/));
 					const hashContext = hashContexts.get(relativePath);
 					const useHashLines = hashContext !== undefined;
-					const lineNumberWidth = fileMatches.reduce((width, match) => {
-						let nextWidth = Math.max(width, String(match.lineNumber).length);
+					const lineNumberWidth = fileMatches.reduce((width, match, index) => {
+						let nextWidth = Math.max(width, String(match.lineNumber + matchRows[index].length - 1).length);
 						for (const ctx of match.contextBefore ?? []) {
 							nextWidth = Math.max(nextWidth, String(ctx.lineNumber).length);
 						}
@@ -1504,8 +1818,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					}, 0);
 					let lastEmittedLine: number | undefined;
 					const gutterPad = " ".repeat(lineNumberWidth + 1);
-					for (const match of fileMatches) {
+					for (const [index, match] of fileMatches.entries()) {
 						const pushLine = (lineNumber: number, line: string, isMatch: boolean) => {
+							line = sanitizeText(line);
 							if (lastEmittedLine !== undefined && lineNumber > lastEmittedLine + 1) {
 								modelOut.push("...");
 								displayOut.push(`${gutterPad}│...`);
@@ -1522,50 +1837,129 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								pushLine(ctx.lineNumber, ctx.line, false);
 							}
 						}
+						const rows = matchRows[index];
 						// A cut line shows a window around its first match; name where that match sits.
-						const matchLine = match.column === undefined ? match.line : `${match.line} [col ${match.column}]`;
-						if (match.truncated) (cutLines ??= new Set()).add(match.lineNumber);
-						pushLine(match.lineNumber, matchLine, true);
-						if (match.truncated) linesTruncated = true;
+						if (match.column !== undefined) rows[0] = `${rows[0]} [col ${match.column}]`;
+						if (match.truncated) {
+							linesTruncated = true;
+							// The cut window is contiguous, so only the block's first and last rows may be partial.
+							(cutLines ??= new Set()).add(match.lineNumber).add(match.lineNumber + rows.length - 1);
+						}
+						const ranges = rangesByMatch.get(match);
+						for (let row = 0; row < rows.length; row++) {
+							const lineNumber = match.lineNumber + row;
+							// Like context lines, rows outside the selected ranges are neither shown nor recorded as seen.
+							if (ranges && !isLineInRanges(lineNumber, ranges)) continue;
+							pushLine(lineNumber, rows[row], row === 0);
+						}
 						if (match.contextAfter) {
 							for (const ctx of match.contextAfter) {
 								pushLine(ctx.lineNumber, ctx.line, false);
 							}
 						}
+						nextLineByFile.set(
+							relativePath,
+							Math.max(nextLineByFile.get(relativePath) ?? 1, match.lineNumber + rows.length),
+						);
 						fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
 					}
 					if (hashContext?.tag) {
-						recordFullySeenRows(
-							getEditStore(this.session),
-							hashContext.path,
-							hashContext.tag,
-							modelOut.join("\n"),
+						seenSections.push({
+							relativePath,
+							path: hashContext.path,
+							tag: hashContext.tag,
+							rows: modelOut,
 							cutLines,
-						);
+						});
 					}
 					return { model: modelOut, display: displayOut, tag: hashContext?.tag };
 				};
 				const matchOutput = formatFileMatches(fileList, isDirectory || isMultiScope, renderMatchesForFile);
 				outputLines.push(...matchOutput.model);
 				displayLines.push(...matchOutput.display);
+				let byteLimitReached = false;
+				const trailer = (shownCapped: readonly string[], keptLines = Number.POSITIVE_INFINITY): string => {
+					const firstCapped = shownCapped[0];
+					const resume =
+						firstCapped === undefined
+							? ""
+							: `path=${JSON.stringify(`${firstCapped}:${nextLineByFile.get(firstCapped) ?? 1}-`)}`;
+					const capNotice =
+						shownCapped.length === 0
+							? ""
+							: isMultiScope
+								? `Per-file match limit (${perFileMatchCap}) reached in ${formatCappedFiles(shownCapped)}; grep keeps the first ${perFileMatchCap} per file when searching several. Search one file alone for up to ${SINGLE_FILE_MATCHES}, or use a range, e.g. \`${resume}\`. \`skip\` paginates files, not matches within a file.`
+								: `Per-file match limit (${perFileMatchCap}) reached; grep keeps the first ${perFileMatchCap} in a file. Use a line range, e.g. \`${resume}\`, or narrow the pattern for the rest.`;
+					const clippedFile =
+						fileList.find(file => (matchOutput.modelEnds.get(file) ?? 0) > keptLines) ?? fileList[0];
+					const clippedStart =
+						clippedFile === undefined ? 1 : (matchesByFile.get(clippedFile)?.[0]?.lineNumber ?? 1);
+					const byteRecovery =
+						clippedFile === undefined
+							? ""
+							: ` Search one file, e.g. \`path=${JSON.stringify(`${clippedFile}:${clippedStart}-`)}\`, or use a bounded line range.`;
+					return [
+						...limitNotes,
+						warningNote,
+						capNotice,
+						byteLimitReached
+							? `Output byte limit reached; additional matching lines are omitted.${byteRecovery} Narrow the pattern to retrieve the remaining matches.`
+							: undefined,
+					]
+						.filter(Boolean)
+						.map(note => `\n\n${note}`)
+						.join("");
+				};
+				// The page, warning and cap notices sit past the byte cap so a long result
+				// cannot cut them off. A multi-file notice names only files the kept text
+				// shows with a full cap's worth of matches: a smaller total limit (`pi_grep`)
+				// can leave a capped file short, and the byte cap can drop its section. A
+				// single file's notice names no file, so it stays when the byte cap cuts it.
 				const rawOutput = outputLines.join("\n");
-				const outputNotes = [...limitNotes, ...(warningNote ? [warningNote] : [])];
-				let footer = outputNotes.length > 0 ? `\n\n${outputNotes.join("\n")}` : "";
-				if (Buffer.byteLength(rawOutput, "utf-8") + Buffer.byteLength(footer, "utf-8") > DEFAULT_MAX_BYTES) {
-					outputNotes.unshift(
-						"Output byte limit reached; additional matching lines are omitted. Narrow the file/range or pattern to retrieve them.",
-					);
-					footer = `\n\n${outputNotes.join("\n")}`;
+				const cappedCandidates = cappedFiles
+					.map(formatPath)
+					.filter(relativePath => fileMatchCounts.get(relativePath) === perFileMatchCap);
+				let suffix = trailer(cappedCandidates);
+				if (Buffer.byteLength(rawOutput, "utf-8") + Buffer.byteLength(suffix, "utf-8") > DEFAULT_MAX_BYTES) {
+					byteLimitReached = true;
+					suffix = trailer(cappedCandidates);
 				}
-				// Reserve room for the disclosure: appending it before truncateHead
-				// allowed a hot file to hide the warning along with its later hits.
-				const truncation = truncateHead(rawOutput, {
-					maxLines: Number.MAX_SAFE_INTEGER,
-					maxBytes: Math.max(0, DEFAULT_MAX_BYTES - Buffer.byteLength(footer, "utf-8")),
-				});
-				const output = truncation.content + footer;
-				if (outputNotes.length > 0) displayLines.push("", ...outputNotes);
-				const displayText = sanitizeDisplayLines(displayLines.join("\n")).join("\n");
+				let truncation: TruncationResult;
+				let keptLines: number;
+				for (;;) {
+					const reserved = Buffer.byteLength(suffix);
+					truncation = truncateHead(rawOutput, {
+						maxLines: Number.MAX_SAFE_INTEGER,
+						maxBytes: Math.max(0, DEFAULT_MAX_BYTES - reserved),
+					});
+					keptLines = truncation.truncated ? (truncation.outputLines ?? 0) : outputLines.length;
+					const shownCapped = isMultiScope
+						? cappedCandidates.filter(
+								relativePath => (matchOutput.modelEnds.get(relativePath) ?? Infinity) <= keptLines,
+							)
+						: cappedCandidates;
+					suffix = trailer(shownCapped, keptLines);
+					// Fewer files named can still mean longer names; re-cut until the notice fits its room.
+					if (Buffer.byteLength(suffix) <= reserved) break;
+				}
+				// The byte cap keeps whole lines from the top: record only the rows of each file it kept.
+				const editStore = getEditStore(this.session);
+				for (const section of seenSections) {
+					const end = matchOutput.modelEnds.get(section.relativePath);
+					if (end === undefined) continue;
+					const firstRow = end - section.rows.length;
+					// Dropped with its header: this output never showed the tag.
+					if (keptLines < firstRow) continue;
+					const keptRows = section.rows.slice(0, keptLines - firstRow);
+					if (keptRows.length === 0) {
+						// Only the header survived: it shows the tag, so record provenance that anchors no line.
+						editStore.recordSeenLines(section.path, section.tag, [NO_FULL_LINE]);
+					} else {
+						recordFullySeenRows(editStore, section.path, section.tag, keptRows.join("\n"), section.cutLines);
+					}
+				}
+				const output = truncation.content + suffix;
+				const displayText = sanitizeDisplayLines(displayLines.join("\n") + suffix).join("\n");
 				let displayTargets: Record<string, string> | undefined;
 				// Only grouped headers start with `#`; code-frame rows start with their gutter.
 				for (const line of displayLines) {
@@ -1596,12 +1990,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						count: fileMatchCounts.get(path) ?? 0,
 					})),
 					truncated,
+					binaryMatches: binaryMatchPaths.length > 0 ? binaryMatchPaths : undefined,
 					fileLimitReached: fileLimitReached ? fileWindow : undefined,
-					perFileLimitReached: totalMatchLimitReached
-						? this.#totalMatchLimit
-						: perFileLimitReached
-							? perFileMatchCap
-							: undefined,
+					perFileLimitReached: perFileLimitReached ? perFileMatchCap : undefined,
 					displayContent: displayText,
 					displayTargets,
 					missingPaths: missingPaths.length > 0 ? missingPaths : undefined,

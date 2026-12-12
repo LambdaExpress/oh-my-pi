@@ -1,20 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { IsoBackendKind } from "@oh-my-pi/pi-natives";
-import { setLocale } from "../../src/i18n";
 import {
 	assertSecurityRemediationBaselineClean,
 	prepareSecurityRemediationWorkspace,
 	type SecurityRemediationContext,
-} from "../../src/security";
+} from "../../src/security/remediation";
 import type { IsolationHandle, WorktreeBaseline } from "../../src/task/worktree";
-
-beforeEach(() => {
-	setLocale("en");
-});
-
-afterEach(() => {
-	setLocale(null);
-});
 
 function cleanBaseline(): WorktreeBaseline {
 	return {

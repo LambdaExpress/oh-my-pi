@@ -35,9 +35,7 @@ export interface IsolationOwner {
  * validate so an exact string compare rejects a recycled pid.
  *
  * Linux reads `/proc/<pid>/stat` field 22 (start time in clock ticks since
- * boot); Windows reads the process start time via PowerShell; other Unixes
- * shell out to `ps -o lstart`. Platforms that report neither yield `null`,
- * degrading to a pid-only liveness check.
+ * boot); other Unixes shell out to `ps -o lstart`. Windows reads the process start time through PowerShell.
  */
 async function processStartToken(pid: number): Promise<string | null> {
 	if (process.platform === "linux") {
@@ -70,6 +68,9 @@ async function processStartToken(pid: number): Promise<string | null> {
 	return started.length > 0 ? started : null;
 }
 
+/** This process's start token, read once: every isolated run it starts records the same one. */
+let ownStartToken: Promise<string | null> | undefined;
+
 /**
  * Record the current process as owner of the sandbox rooted at `baseDir`.
  *
@@ -77,7 +78,8 @@ async function processStartToken(pid: number): Promise<string | null> {
  * `omp worktree clear` never sees an owner-less sandbox mid-creation.
  */
 export async function writeIsolationOwner(baseDir: string, id: string): Promise<void> {
-	const startToken = await processStartToken(process.pid);
+	ownStartToken ??= processStartToken(process.pid);
+	const startToken = await ownStartToken;
 	const owner: IsolationOwner = { pid: process.pid, id, ...(startToken ? { startToken } : {}) };
 	await Bun.write(path.join(baseDir, ISOLATION_OWNER_FILE), JSON.stringify(owner));
 }
@@ -133,7 +135,7 @@ export const RETAINED_BACKEND_FILE = ".omp-retained-backend.json";
  *
  * Notably absent: ZFS clones also need dataset-aware teardown, but `isoStop`
  * locates the dataset by its recorded mountpoint property, which no longer
- * matches after the retain rename — that needs pi-iso mount-table support
+ * matches after the retain rename — that needs omp-iso mount-table support
  * before a sidecar here could help.
  */
 export function needsNativeTeardown(backend: unknown): backend is number {

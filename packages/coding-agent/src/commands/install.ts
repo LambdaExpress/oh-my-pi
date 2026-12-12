@@ -18,13 +18,13 @@
  * `name@marketplace`) routes to `plugin install`.
  */
 
-import { existsSync } from "node:fs";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { installHelp as commandHelp } from "../cli/command-help";
 import { type PluginAction, type PluginCommandArgs, runPluginCommand } from "../cli/plugin-cli";
 import { t } from "../i18n";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "../ui/theme/service";
 
 /**
  * Heuristic used to decide whether `omp install <target>` should `link` a
@@ -36,7 +36,7 @@ export function looksLikeLocalPath(target: string, cwd?: string): boolean {
 	if (/^[a-zA-Z]:[\\/]/.test(target)) return true;
 	// Bare names that happen to exist as a local directory (relative to `cwd`).
 	try {
-		return existsSync(cwd ? path.resolve(cwd, target) : path.resolve(target));
+		return fs.existsSync(cwd ? path.resolve(cwd, target) : path.resolve(target));
 	} catch {
 		return false;
 	}
@@ -71,7 +71,7 @@ export default class Install extends Command {
 			process.exit(1);
 		}
 
-		await initTheme();
+		initTheme();
 
 		// Split into local-paths (→ link) and remote specs (→ install). Each batch
 		// preserves user-supplied order so progress output reads naturally.

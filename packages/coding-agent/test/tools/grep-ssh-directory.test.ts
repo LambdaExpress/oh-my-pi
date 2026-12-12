@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ShellFsOp } from "@oh-my-pi/pi-natives";
+import { ShellFsFileType, ShellFsOp } from "@oh-my-pi/pi-natives";
 import { Settings } from "../../src/config/settings";
 import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { InternalUrlFilesystem } from "../../src/internal-urls/url-filesystem";
@@ -44,7 +44,17 @@ describe("SSH directory search through the native filesystem", () => {
 		});
 		listSpy = vi.spyOn(fileTransfer, "listRemoteDir").mockImplementation(async (_target, remote) => {
 			const entries = await fs.readdir(localPath(remote), { withFileTypes: true });
-			return entries.map(entry => ({ name: entry.name, isDirectory: entry.isDirectory() }));
+			return entries.map(entry => {
+				const fileType = entry.isDirectory()
+					? ShellFsFileType.Dir
+					: entry.isSymbolicLink()
+						? ShellFsFileType.Symlink
+						: entry.isFile()
+							? ShellFsFileType.File
+							: undefined;
+				if (fileType === undefined) throw new Error(`Unsupported fixture directory entry: ${entry.name}`);
+				return { name: entry.name, fileType };
+			});
 		});
 		const session: ToolSession = {
 			cwd: root,
@@ -348,36 +358,39 @@ describe("SSH directory search through the native filesystem", () => {
 				await put(failingRemotePath, "error: actual build failure\n");
 				await put("/peer/kept.log", "unrelated\n");
 				let failureInjected = false;
-				const originalFilesystem = InternalUrlFilesystem.prototype.shellFilesystem;
-				vi.spyOn(InternalUrlFilesystem.prototype, "shellFilesystem").mockImplementation(
-					function (this: InternalUrlFilesystem) {
-						const filesystem = originalFilesystem.call(this);
-						const handler = filesystem.handler;
-						filesystem.handler = async (error, request) => {
-							// Native grep retains authored dot segments; the VFS resolves
-							// their resource identity before the transfer boundary.
-							if (
-								request.op === ShellFsOp.Open &&
-								request.path !== undefined &&
-								new URL(request.path).href === failingRemoteUrl
-							) {
-								failureInjected = true;
-								if (failure === "transport")
-									readSpy.mockRejectedValueOnce(
-										new Error(`SSH connection reset by peer while reading ${failingRemotePath}`),
-									);
-								else {
-									readSpy.mockResolvedValueOnce({
-										bytes: new TextEncoder().encode("incomplete prefix"),
-										truncated: true,
-									});
-								}
+				const originalFilesystem = InternalUrlFilesystem.prototype.searchFilesystem;
+				vi.spyOn(InternalUrlFilesystem.prototype, "searchFilesystem").mockImplementation(function (
+					this: InternalUrlFilesystem,
+					roots: readonly string[],
+				) {
+					// Inject at the tracked N-API adapter, not the shell handler it bypasses.
+					const tracked = originalFilesystem.call(this, roots);
+					const filesystem = tracked.filesystem;
+					const handler = filesystem.handler;
+					filesystem.handler = async (error, request) => {
+						// Native grep retains authored dot segments; the VFS resolves
+						// their resource identity before the transfer boundary.
+						if (
+							request.op === ShellFsOp.Open &&
+							request.path !== undefined &&
+							new URL(request.path).href === failingRemoteUrl
+						) {
+							failureInjected = true;
+							if (failure === "transport")
+								readSpy.mockRejectedValueOnce(
+									new Error(`SSH connection reset by peer while reading ${failingRemotePath}`),
+								);
+							else {
+								readSpy.mockResolvedValueOnce({
+									bytes: new TextEncoder().encode("incomplete prefix"),
+									truncated: true,
+								});
 							}
-							return handler(error, request);
-						};
-						return filesystem;
-					},
-				);
+						}
+						return handler(error, request);
+					};
+					return tracked;
+				});
 
 				await expect(
 					tool.execute(`native-open-${failure}`, {

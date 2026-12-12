@@ -21,7 +21,7 @@ import {
 	type FileContents,
 	type FileStreamUpdate,
 	type MediaRef,
-} from "@oh-my-pi/pi-tui/apps/git/state";
+} from "./model/state";
 import { t } from "../../i18n";
 
 /** SHA of git's canonical empty tree: diff base for a root commit. */

@@ -1,4 +1,4 @@
-//! CoreEngine: spawn, parse and stop the omp core subprocess.
+//! CoreEngine: spawn, consume and stop the omp RPC subprocess with its desktop collab host.
 
 use std::{
 	fmt, io,
@@ -21,6 +21,7 @@ use tokio::{
 use crate::config::OmpCommand;
 
 const STDERR_TAIL_CHARS: usize = 4096;
+const RPC_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Convert canonical Win32 `\\?\` drive/UNC paths to the ordinary form Bun
 /// and the coding-agent session-path encoder accept. The canonical path stays
@@ -90,21 +91,21 @@ impl fmt::Display for CoreError {
 			CoreError::Spawn { command, source } => {
 				write!(f, "无法启动 {command}：{source}")
 			},
-			CoreError::Read { source } => write!(f, "读取 omp core 输出失败：{source}"),
+			CoreError::Read { source } => write!(f, "读取 omp RPC 输出失败：{source}"),
 			CoreError::UnexpectedOutput { line, stderr_tail } => {
-				write!(f, "omp core 输出了意外的行：{line:?}")?;
+				write!(f, "omp RPC 输出了意外的行：{line:?}")?;
 				append_stderr_tail(f, stderr_tail)
 			},
 			CoreError::Timeout { stderr_tail } => {
-				write!(f, "等待 omp core 启动超时")?;
+				write!(f, "等待 omp RPC 启动超时")?;
 				append_stderr_tail(f, stderr_tail)
 			},
 			CoreError::ProcessExited { code, stderr_tail } => {
-				write!(f, "omp core 提前退出（code {code:?}）")?;
+				write!(f, "omp RPC 提前退出（code {code:?}）")?;
 				append_stderr_tail(f, stderr_tail)
 			},
 			CoreError::Eof { stderr_tail } => {
-				write!(f, "omp core 未输出预期链接就结束了 stdout")?;
+				write!(f, "omp RPC 未输出 desktop ready 链接就结束了 stdout")?;
 				append_stderr_tail(f, stderr_tail)
 			},
 		}
@@ -125,6 +126,7 @@ pub struct CoreEngine {
 	child_id:         u32,
 	stderr_tail:      Arc<StdMutex<String>>,
 	stderr_task:      Option<JoinHandle<()>>,
+	stdout_task:      Option<JoinHandle<()>>,
 	stop_flag:        Arc<AtomicBool>,
 	stop_tx:          Option<oneshot::Sender<()>>,
 	exit_watch:       Option<JoinHandle<()>>,
@@ -158,8 +160,8 @@ impl CoreEngine {
 		command
 			.args(&omp.argv[1..])
 			.arg("--mode")
-			.arg("core")
-			.arg("--no-open")
+			.arg("rpc-ui")
+			.env("OMP_DESKTOP_HOST", "1")
 			// Launcher wrappers may set their own working directory (the source
 			// launcher uses `bun --cwd=<repo>/packages/coding-agent`). Make the
 			// selected project authoritative at the omp CLI boundary as well as at
@@ -167,7 +169,7 @@ impl CoreEngine {
 			.arg("--cwd")
 			.arg(&cli_project_dir)
 			.current_dir(project_dir)
-			.stdin(Stdio::null())
+			.stdin(Stdio::piped())
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())
 			.kill_on_drop(true);
@@ -191,6 +193,10 @@ impl CoreEngine {
 		let stderr = child.stderr.take().ok_or_else(|| CoreError::Spawn {
 			command: omp.argv[0].clone(),
 			source:  io::Error::other("child stderr was already taken"),
+		})?;
+		let stdin = child.stdin.take().ok_or_else(|| CoreError::Spawn {
+			command: omp.argv[0].clone(),
+			source:  io::Error::other("child stdin was already taken"),
 		})?;
 
 		// Drain stderr in the background so a full pipe can never block the child.
@@ -222,7 +228,7 @@ impl CoreEngine {
 			}),
 		};
 
-		let (control_link, session_link) = match outcome {
+		let ((control_link, session_link), mut stdout) = match outcome {
 			Ok(links) => links,
 			Err(e) => {
 				let _ = child.kill().await;
@@ -231,6 +237,11 @@ impl CoreEngine {
 				return Err(e.with_stderr(tail_now()));
 			},
 		};
+		// RPC keeps writing events after ready; dropping this pipe would make the real host fail with EPIPE.
+		let stdout_task = tokio::spawn(async move {
+			let mut buffer = [0_u8; 8192];
+			while matches!(stdout.read(&mut buffer).await, Ok(n) if n > 0) {}
+		});
 
 		// Coordinate shutdown: stop() flips the flag and signals the channel, so
 		// the watch task kills the child instead of reporting an unexpected exit.
@@ -239,6 +250,7 @@ impl CoreEngine {
 
 		let watch_stop_flag = Arc::clone(&stop_flag);
 		let exit_watch: JoinHandle<()> = tokio::spawn(async move {
+			let mut stdin = Some(stdin);
 			let exit_code = tokio::select! {
 				status = child.wait() => {
 					if watch_stop_flag.load(Ordering::Relaxed) {
@@ -248,11 +260,16 @@ impl CoreEngine {
 					}
 				}
 				_ = stop_rx => {
-					let _ = child.kill().await;
-					let _ = child.wait().await;
+					// EOF lets RPC close its collab rooms and dispose owned resources before the process exits.
+					drop(stdin.take());
+					if tokio::time::timeout(RPC_SHUTDOWN_TIMEOUT, child.wait()).await.is_err() {
+						let _ = child.kill().await;
+						let _ = child.wait().await;
+					}
 					None
 				}
 			};
+			drop(stdin);
 			if let Some(code) = exit_code {
 				on_unexpected_exit(code);
 			}
@@ -265,6 +282,7 @@ impl CoreEngine {
 			child_id,
 			stderr_tail,
 			stderr_task: Some(stderr_task),
+			stdout_task: Some(stdout_task),
 			stop_flag,
 			stop_tx: Some(stop_tx),
 			exit_watch: Some(exit_watch),
@@ -278,6 +296,10 @@ impl CoreEngine {
 		}
 		if let Some(watch) = self.exit_watch.take() {
 			let _ = watch.await;
+		}
+		if let Some(task) = self.stdout_task.take() {
+			task.abort();
+			let _ = task.await;
 		}
 		if let Some(task) = self.stderr_task.take() {
 			let _ = task.await;
@@ -305,30 +327,42 @@ impl ProjectCore for CoreEngine {
 	}
 }
 
+#[derive(serde::Deserialize)]
+struct RpcReady<'a> {
+	#[serde(rename = "type")]
+	kind: &'a str,
+	collab: Option<DesktopLinks>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopLinks {
+	control_link: String,
+	session_link: String,
+}
+
 async fn read_links(
-	reader: BufReader<tokio::process::ChildStdout>,
+	mut reader: BufReader<tokio::process::ChildStdout>,
 	tail_now: &(dyn Fn() -> String + Sync),
-) -> Result<(String, String), CoreError> {
-	let mut lines = reader.lines();
-	let control = match lines.next_line().await {
-		Ok(Some(line)) => match line.strip_prefix("ctrl: ") {
-			Some(link) => link.to_string(),
-			None => {
-				return Err(CoreError::UnexpectedOutput { line, stderr_tail: tail_now() });
-			},
-		},
-		Ok(None) => return Err(CoreError::Eof { stderr_tail: tail_now() }),
-		Err(source) => return Err(CoreError::Read { source }),
-	};
-	let session = match lines.next_line().await {
-		Ok(Some(line)) => match line.strip_prefix("session: ") {
-			Some(link) => link.to_string(),
-			None => {
-				return Err(CoreError::UnexpectedOutput { line, stderr_tail: tail_now() });
-			},
-		},
-		Ok(None) => return Err(CoreError::Eof { stderr_tail: tail_now() }),
-		Err(source) => return Err(CoreError::Read { source }),
-	};
-	Ok((control, session))
+) -> Result<((String, String), BufReader<tokio::process::ChildStdout>), CoreError> {
+	let mut line = String::new();
+	loop {
+		line.clear();
+		match reader.read_line(&mut line).await {
+			Ok(0) => return Err(CoreError::Eof { stderr_tail: tail_now() }),
+			Ok(_) => {},
+			Err(source) => return Err(CoreError::Read { source }),
+		}
+		let frame: RpcReady<'_> = serde_json::from_str(&line).map_err(|_| CoreError::UnexpectedOutput {
+			line: line.clone(),
+			stderr_tail: tail_now(),
+		})?;
+		if frame.kind != "ready" {
+			continue;
+		}
+		let Some(links) = frame.collab.filter(|links| !links.control_link.is_empty() && !links.session_link.is_empty()) else {
+			return Err(CoreError::UnexpectedOutput { line, stderr_tail: tail_now() });
+		};
+		return Ok(((links.control_link, links.session_link), reader));
+	}
 }

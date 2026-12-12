@@ -18,16 +18,18 @@ describe("block context for partial reads", () => {
 
 	it("finds all lexical bracket pairs while ignoring comments and quoted brackets", () => {
 		const lines = ["/* { */", "'['", '"("', "(", "plain", ")", "[", "plain", "]", "{", "plain", "}"];
-		expect([...findBlockContextLines(lines, [4, 7, 10])]).toEqual([
-			[6, ")"],
-			[9, "]"],
-			[12, "}"],
-		]);
-		expect([...findBlockContextLines(lines, [6, 9, 12])]).toEqual([
-			[4, "("],
-			[7, "["],
-			[10, "{"],
-		]);
+		for (const [selected, expected] of [
+			[
+				[4, 7, 10],
+				[6, 9, 12],
+			],
+			[
+				[6, 9, 12],
+				[4, 7, 10],
+			],
+		]) {
+			expect([...findBlockContextLines(lines, selected)]).toEqual(expected.map(line => [line, lines[line - 1]]));
+		}
 	});
 
 	it("retains native indentation boundaries for Python without brackets", () => {
@@ -35,5 +37,26 @@ describe("block context for partial reads", () => {
 		const context = findBlockContextLines(lines, [1], { path: "fixture.py" });
 		expect(context.get(3)).toBe("    result = value");
 		expect(context.has(4)).toBe(false);
+	});
+
+	it("bounds context and its omission markers without dropping the selected source rows", () => {
+		const openers = Array.from({ length: 8 }, (_, index) => (index % 2 === 0 ? `${" ".repeat(100)}{` : "{"));
+		const lines = [...openers, ...Array.from({ length: 8 }, () => "}")];
+		const entries = buildLineEntriesWithBlockContext(
+			lines,
+			[{ startLine: 9, endLine: 16 }],
+			{},
+			{ contextMaxBytes: 16 },
+		);
+		expect(entries.filter(entry => entry.kind === "line" && !entry.context)).toEqual(
+			Array.from({ length: 8 }, (_, index) => ({
+				kind: "line",
+				lineNumber: index + 9,
+				text: "}",
+				context: false,
+			})),
+		);
+		expect(entries.filter(entry => entry.kind === "line" && entry.context)).toHaveLength(2);
+		expect(entries.some(entry => entry.kind === "ellipsis")).toBe(true);
 	});
 });

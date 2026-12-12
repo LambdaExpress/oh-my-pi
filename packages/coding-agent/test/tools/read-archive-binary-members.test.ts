@@ -36,7 +36,7 @@ function makeSession(testDir: string): ToolSession {
 		getArtifactsDir: () => artifactsDir,
 		getSessionSpawns: () => null,
 		getActiveModel: () => ({ input: ["image"] }),
-		settings: Settings.isolated({ "images.autoResize": false }),
+		settings: Settings.isolated({ "images.noAutoResize": true }),
 	} as unknown as ToolSession;
 }
 
@@ -240,7 +240,9 @@ describe("read archive binary members", () => {
 		);
 		expect(packageRange).toContain('"name": "asar-fixture"');
 		expect(packageRange).toContain('"main": "dist/app.js"');
-		const scriptRange = joinText((await tool.execute("script", { path: `${bundlePath}:dist/app.js:2-2` })).content);
+		const scriptRange = joinText(
+			(await tool.execute("script", { path: `${bundlePath}:dist/app.js:raw:2-2` })).content,
+		);
 		expect(scriptRange).toContain('const selected = "selected";');
 		expect(scriptRange).not.toContain('const before = "before";');
 		expect(scriptRange).not.toContain('const after = "after";');

@@ -8,6 +8,7 @@ from omp_rpc import (
     AutoCompactionEndEvent,
     AutoCompactionStartEvent,
     CacheWarmingEndEvent,
+    ContextInjectedEvent,
     ExtensionUiRequest,
     GoalUpdatedEvent,
     IrcMessageEvent,
@@ -45,6 +46,36 @@ GOAL = {
 
 
 class ProtocolParsingTests(unittest.TestCase):
+    def test_injected_sources_route_as_typed_session_events(self) -> None:
+        notification = parse_notification(
+            {
+                "type": "context_injected",
+                "items": [
+                    {
+                        "kind": "skill",
+                        "label": "reviewer",
+                        "detail": "project",
+                        "count": 2,
+                        "preview": "Check cancellation ownership.",
+                    }
+                ],
+            }
+        )
+        self.assertIsInstance(notification, ContextInjectedEvent)
+        source = notification.items[0]
+        self.assertEqual((source.kind, source.label, source.count), ("skill", "reviewer", 2))
+        self.assertEqual(source.preview, "Check cancellation ownership.")
+
+    def test_html_form_keeps_the_real_form_and_requires_a_response(self) -> None:
+        html = '<form><input name="target" value="生产" required></form>'
+        request = parse_notification(
+            {"type": "extension_ui_request", "id": "form-1", "method": "form", "html": html}
+        )
+        self.assertIsInstance(request, ExtensionUiRequest)
+        self.assertEqual(request.html, html)
+        self.assertTrue(request.requires_response())
+        self.assertFalse(request.accepts_text())
+
     def test_parse_session_state_goal(self) -> None:
         base = {"sessionId": "s", "goal": None}
         self.assertIsNone(parse_session_state(base).goal)
@@ -638,10 +669,7 @@ class ProtocolParsingTests(unittest.TestCase):
         self.assertEqual(notification.todos[0].content, "Map tools")
         self.assertEqual(notification.todos[0].status, "pending")
 
-    def test_parse_session_state_accepts_blocked_todo(self) -> None:
-        # Regression: the TS agent added a `blocked` todo status (with a
-        # `blocker` note); resuming a session whose todos were blocked must
-        # not fail state parsing.
+    def test_parse_session_state_reads_todo_phases(self) -> None:
         state = parse_session_state(
             {
                 "sessionId": "session-123",
@@ -656,8 +684,7 @@ class ProtocolParsingTests(unittest.TestCase):
                             {
                                 "id": "task-1",
                                 "content": "Open PR",
-                                "status": "blocked",
-                                "blocker": "waiting on maintainer go-ahead",
+                                "status": "in_progress",
                             }
                         ],
                     }
@@ -666,8 +693,7 @@ class ProtocolParsingTests(unittest.TestCase):
         )
 
         task = state.todo_phases[0].tasks[0]
-        self.assertEqual(task.status, "blocked")
-        self.assertEqual(task.blocker, "waiting on maintainer go-ahead")
+        self.assertEqual((task.content, task.status), ("Open PR", "in_progress"))
 
     def test_assistant_text_excludes_thinking_by_default(self) -> None:
         message = {

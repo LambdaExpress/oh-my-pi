@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
@@ -6,8 +6,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
 import type { LspClient } from "@oh-my-pi/pi-coding-agent/lsp/types";
-import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/utils";
-import type { LspToolDetails } from "@oh-my-pi/pi-tui/tools/lsp";
+import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
+import type { LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -218,7 +218,12 @@ async function mockWhich(commands: Record<string, string>): Promise<void> {
 }
 
 describe("lsp csharp-ls references", () => {
+	let sharedLsp: { release(): void };
+	beforeEach(() => {
+		sharedLsp = lspClient.holdSharedLsp(false);
+	});
 	afterEach(() => {
+		sharedLsp.release();
 		vi.restoreAllMocks();
 	});
 
@@ -307,7 +312,7 @@ describe("lsp csharp-ls references", () => {
 		}
 	});
 
-	it("marks empty references as useless for TypeScript input", async () => {
+	it("preserves the incomplete-index warning when an empty TypeScript result omits source occurrences", async () => {
 		const tempDir = TempDir.createSync("@omp-lsp-fake-ts-");
 		try {
 			await Bun.write(path.join(tempDir.path(), "Inventory.ts"), "export function uploadInventoryData() {}\n");
@@ -338,7 +343,10 @@ describe("lsp csharp-ls references", () => {
 
 			expect(server.referencesRequests.length).toBeGreaterThan(0);
 			expect(result.details).toMatchObject({ action: "references", success: true });
-			expect(result.useless).toBe(true);
+			expect(textResult(result)).toContain("No references found");
+			expect(textResult(result)).toContain("textual occurrence(s)");
+			expect(textResult(result)).toContain("uploadInventoryData");
+			expect(result.useless).toBeUndefined();
 		} finally {
 			await lspClient.shutdownAll();
 			tempDir.removeSync();

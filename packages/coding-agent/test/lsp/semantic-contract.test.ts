@@ -3,13 +3,13 @@ import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
-import { getActiveClients, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
-import { configCache, resolveCommand } from "@oh-my-pi/pi-coding-agent/lsp/config";
+import { getActiveClients, holdSharedLsp, shutdownAll } from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { configCache, getConfig, resolveCommand } from "@oh-my-pi/pi-coding-agent/lsp/config";
 import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp/tool";
 import type { ServerConfig } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { LspToolDetails } from "@oh-my-pi/pi-tui/tools/lsp";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import type { LspToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import { TempDir, WhichCachePolicy } from "@oh-my-pi/pi-utils";
 
 const fixturePath = Bun.fileURLToPath(new URL("./fixtures/semantic-server.ts", import.meta.url));
@@ -39,6 +39,7 @@ async function withFixture(
 	const workspace = path.join(dir.path(), "sibling-worktree");
 	const source = path.join(workspace, "src", "policy.ts");
 	const caller = path.join(workspace, "src", "caller.ts");
+	const sharedLsp = holdSharedLsp(false);
 	try {
 		await Bun.write(path.join(root, "package.json"), "{}\n");
 		await Bun.write(
@@ -54,11 +55,12 @@ async function withFixture(
 			fileTypes: [".ts"],
 			rootMarkers: ["tsconfig.json"],
 		};
-		configCache.set(root, { servers: { [serverName]: config } });
+		Object.assign(getConfig(root), { servers: { [serverName]: config }, nested: undefined, unresolved: undefined });
 		const tool = new LspTool({ cwd: root, settings: Settings.isolated() } as ToolSession);
 		await run({ tool, root, workspace, source, caller, config });
 	} finally {
 		await shutdownAll();
+		sharedLsp.release();
 		configCache.delete(root);
 		configCache.delete(workspace);
 		dir.removeSync();
@@ -156,6 +158,34 @@ describe("semantic rename contract over a real stdio peer", () => {
 			});
 		}, 45_000);
 	}
+
+	test("refuses declaration-only rename after an already discovered caller changes externally", async () => {
+		await withFixture(["--rename=declaration-only"], async ({ tool, source, caller }) => {
+			const known = await tool.execute("discover-caller", {
+				action: "references",
+				file: source,
+				line: 1,
+				symbol: "OldName",
+				timeout: 30,
+			});
+			expect(text(known)).toContain("caller.ts");
+			const currentCaller = `\n\n${callerText}export const another = OldName();\n`;
+			await Bun.write(caller, currentCaller);
+			const result = await tool.execute("fresh-caller-guard", {
+				action: "rename",
+				file: source,
+				line: 1,
+				symbol: "OldName",
+				new_name: "NewName",
+				timeout: 30,
+			});
+			expect(result.details?.success).toBe(false);
+			expect(text(result)).toContain("omits");
+			expect(text(result)).toContain("caller.ts:4");
+			expect(await Bun.file(source).text()).toBe(declaration);
+			expect(await Bun.file(caller).text()).toBe(currentCaller);
+		});
+	}, 45_000);
 });
 
 describe("TypeScript diagnostics require a semantic result", () => {
@@ -214,7 +244,7 @@ describe("TypeScript diagnostics require a semantic result", () => {
 		await withFixture(
 			["--project=disabled"],
 			async ({ tool, source, root }) => {
-				configCache.get(root)!.servers["syntax-linter"] = {
+				getConfig(root).servers["syntax-linter"] = {
 					command: "fixture-syntax-linter",
 					fileTypes: [".ts"],
 					rootMarkers: [],
@@ -242,7 +272,7 @@ describe("TypeScript diagnostics require a semantic result", () => {
 			await withFixture(
 				[`--project=${project}`],
 				async ({ root, workspace, source }) => {
-					const config = configCache.get(root)!;
+					const config = getConfig(root);
 					config.servers["syntax-linter"] = {
 						command: "fixture-syntax-linter",
 						fileTypes: [".ts"],
@@ -253,7 +283,7 @@ describe("TypeScript diagnostics require a semantic result", () => {
 							format: async (_filePath, content) => content,
 						}),
 					};
-					configCache.set(workspace, config);
+					Object.assign(getConfig(workspace), config);
 					const writethrough = createLspWritethrough(workspace, {
 						enableFormat: false,
 						enableDiagnostics: true,

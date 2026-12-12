@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type ChildProcess, ptree } from "@oh-my-pi/pi-utils";
+import { ShellFsFileType } from "@oh-my-pi/pi-natives";
 import type { SSHConnectionTarget } from "../../src/ssh/connection-manager";
 import * as connectionManager from "../../src/ssh/connection-manager";
 import {
@@ -13,14 +14,19 @@ import {
 
 const POWERSHELL_PREFIX = "pwsh -NoProfile -NonInteractive -EncodedCommand ";
 
-type TestStdin = "pipe" | "ignore" | Buffer | Uint8Array | null;
-
-function createChild<In extends TestStdin>(stdout: Uint8Array): ChildProcess<In> {
+function createChild(stdout: Uint8Array): ChildProcess {
 	return {
+		stdout: new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(stdout);
+				controller.close();
+			},
+		}),
 		bytes: async () => stdout,
+		exited: Promise.resolve(0),
 		exitedCleanly: Promise.resolve(0),
 		[Symbol.dispose]() {},
-	} as unknown as ChildProcess<In>;
+	} as unknown as ChildProcess;
 }
 
 function decodePowerShellCommand(command: string): string {
@@ -173,7 +179,8 @@ describe("ssh file-transfer backend guard", () => {
 		expect(dispatches[1]).toMatch(/^bash -c '.*cat > /);
 		expect(buildSpy.mock.calls[1]?.[2]).toMatchObject({ allowStdin: true });
 		expect(dispatches[2]).toMatch(/^bash -c '.*if \[ -d /);
-		expect(dispatches[3]).toMatch(/^bash -c '.*LC_ALL=C ls -1Ap /);
+		expect(dispatches[3]).toBe("bash -s");
+		expect(buildSpy.mock.calls[3]?.[2]).toMatchObject({ allowStdin: true });
 		expect(dispatches[4]).toMatch(/^bash -c '.*rm -f -- /);
 		expect(dispatches[5]).toMatch(/^bash -c '.*mv -- /);
 	});
@@ -201,14 +208,14 @@ describe("ssh file-transfer backend guard", () => {
 			new TextEncoder().encode("read-bytes"),
 			new Uint8Array(),
 			new TextEncoder().encode("file\n"),
-			new TextEncoder().encode("dir/\nfile.txt\n"),
+			new TextEncoder().encode("dir\0dir\0file\0file.txt\0"),
 			new Uint8Array(),
 			new Uint8Array(),
 		];
 		let spawnIndex = 0;
-		const spawnSpy = vi.spyOn(ptree, "spawn").mockImplementation(<In extends TestStdin>() => {
+		const spawnSpy = vi.spyOn(ptree, "spawn").mockImplementation(() => {
 			const stdout = stdoutBySpawn[spawnIndex++] ?? new Uint8Array();
-			return createChild<In>(stdout);
+			return createChild(stdout);
 		});
 		const content = new Uint8Array([0, 1, 2, 255]);
 
@@ -219,8 +226,8 @@ describe("ssh file-transfer backend guard", () => {
 		await expect(writeRemoteFile(target, "/tmp/secret.txt", content, {})).resolves.toBeUndefined();
 		await expect(statRemotePath(target, "/tmp/secret.txt")).resolves.toBe("file");
 		await expect(listRemoteDir(target, "/tmp")).resolves.toEqual([
-			{ name: "dir", isDirectory: true },
-			{ name: "file.txt", isDirectory: false },
+			{ name: "dir", fileType: ShellFsFileType.Dir },
+			{ name: "file.txt", fileType: ShellFsFileType.File },
 		]);
 		await expect(deleteRemoteFile(target, "/tmp/secret.txt", {})).resolves.toBeUndefined();
 		await expect(moveRemoteFile(target, "/tmp/secret.txt", "/tmp/secret-renamed.txt", {})).resolves.toBeUndefined();

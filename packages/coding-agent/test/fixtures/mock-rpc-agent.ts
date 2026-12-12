@@ -42,30 +42,39 @@ if (Bun.env.MOCK_RPC_EXIT_BEFORE_READY) {
 }
 
 let protocolV2Enabled = false;
-process.stdout.write(
-	`${JSON.stringify(
-		supportsProtocolV2
-			? {
-					type: "ready",
-					protocolVersion: 1,
-					supportedProtocolVersions: [1, 2],
-					maxFrameBytes: 1024 * 1024,
-					maxReassembledFrameBytes: 64 * 1024 * 1024,
-				}
-			: { type: "ready" },
-	)}\n`,
+await writeFrame(
+	supportsProtocolV2
+		? {
+				type: "ready",
+				protocolVersion: 1,
+				supportedProtocolVersions: [1, 2],
+				maxFrameBytes: 1024 * 1024,
+				maxReassembledFrameBytes: 64 * 1024 * 1024,
+			}
+		: { type: "ready" },
 );
 
-function writeFrame(frame: Record<string, unknown>): void {
+/** Complete the pipe write before a later frame or process exit can overtake it. */
+function writeOutput(line: string): Promise<void> {
+	const { promise, resolve, reject } = Promise.withResolvers<void>();
+	try {
+		process.stdout.write(line, error => (error ? reject(error) : resolve()));
+	} catch (error) {
+		reject(error);
+	}
+	return promise;
+}
+
+async function writeFrame(frame: Record<string, unknown>): Promise<void> {
 	const logical = Buffer.from(JSON.stringify(frame), "utf8");
 	if (!protocolV2Enabled || logical.byteLength <= 1024 * 1024) {
-		process.stdout.write(`${logical.toString("utf8")}\n`);
+		await writeOutput(`${logical.toString("utf8")}\n`);
 		return;
 	}
 	const chunkBytes = 256 * 1024;
 	const count = Math.ceil(logical.byteLength / chunkBytes);
 	for (let index = 0; index < count; index++) {
-		process.stdout.write(
+		await writeOutput(
 			`${JSON.stringify({
 				type: "rpc_chunk",
 				chunkId: "mock-rpc-v2",
@@ -89,21 +98,25 @@ for await (const raw of console) {
 				process.exit(Number(Bun.env.MOCK_RPC_EXIT_ON_COMMAND));
 			}
 			if (Bun.env.MOCK_RPC_INVALID_OUTPUT === "1") {
-				process.stdout.write("{invalid-json\n");
+				await writeOutput("{invalid-json\n");
 				continue;
 			}
 			if (Bun.env.MOCK_RPC_IGNORE_COMMANDS === "1") continue;
 			const id = typeof frame.id === "string" ? frame.id : undefined;
+			if (Bun.env.MOCK_RPC_EXIT_AFTER_PROMPT_ACK === "1" && frame.type === "prompt") {
+				await writeFrame({ id, type: "response", command: "prompt", success: true, data: { agentInvoked: true } });
+				process.exit(0);
+			}
 			if (Bun.env.MOCK_RPC_LATE_PROMPT_ERROR === "1" && frame.type === "prompt") {
-				writeFrame({ id, type: "response", command: "prompt", success: true });
-				writeFrame({
+				await writeFrame({ id, type: "response", command: "prompt", success: true });
+				await writeFrame({
 					id,
 					type: "response",
 					command: "prompt",
 					success: false,
 					error: "skill file was deleted",
 				});
-				writeFrame({
+				await writeFrame({
 					type: "prompt_result",
 					id,
 					agentInvoked: false,
@@ -114,7 +127,7 @@ for await (const raw of console) {
 				continue;
 			}
 			if (frame.type === "negotiate_protocol" && frame.protocolVersion === 2) {
-				writeFrame({
+				await writeFrame({
 					id,
 					type: "response",
 					command: frame.type,
@@ -126,7 +139,7 @@ for await (const raw of console) {
 			}
 			if (frame.type === "get_messages_page") {
 				if (Bun.env.MOCK_RPC_PAGE_BUSY === "1") {
-					writeFrame({
+					await writeFrame({
 						id,
 						type: "response",
 						command: frame.type,
@@ -137,7 +150,7 @@ for await (const raw of console) {
 					continue;
 				}
 				if (Bun.env.MOCK_RPC_PAGE_STALE === "1" && frame.cursor !== undefined) {
-					writeFrame({
+					await writeFrame({
 						id,
 						type: "response",
 						command: frame.type,
@@ -148,7 +161,7 @@ for await (const raw of console) {
 					continue;
 				}
 				const first = frame.cursor === undefined;
-				writeFrame({
+				await writeFrame({
 					id,
 					type: "response",
 					command: frame.type,
@@ -170,7 +183,7 @@ for await (const raw of console) {
 				frame.type === "get_messages" &&
 				(Bun.env.MOCK_RPC_PAGE_BUSY === "1" || Bun.env.MOCK_RPC_PAGE_STALE === "1")
 			) {
-				writeFrame({
+				await writeFrame({
 					id,
 					type: "response",
 					command: frame.type,
@@ -191,7 +204,7 @@ for await (const raw of console) {
 					...legacyState,
 					...(Bun.env.MOCK_RPC_INVALID_TPS === "1" ? { tokensPerSecond: "invalid" } : {}),
 				};
-				writeFrame({
+				await writeFrame({
 					id,
 					type: "response",
 					command: frame.type,
@@ -201,7 +214,7 @@ for await (const raw of console) {
 				continue;
 			}
 
-			writeFrame({
+			await writeFrame({
 				id,
 				type: "response",
 				command: frame.type,
@@ -209,8 +222,9 @@ for await (const raw of console) {
 				data: supportsProtocolV2 ? { payload: "😀".repeat(270_000) } : {},
 			});
 		}
-	} catch {
-		// ignore parse errors — the test harness sends well-formed frames.
+	} catch (error) {
+		// Ignore malformed JSON only; a transport failure must exit instead of stranding the client's request.
+		if (!(error instanceof SyntaxError)) throw error;
 	}
 }
 process.exit(0);

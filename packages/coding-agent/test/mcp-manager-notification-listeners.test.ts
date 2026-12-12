@@ -1,343 +1,242 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { LocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
+import { mcpUpstreams } from "@oh-my-pi/pi-coding-agent/mcp/host/peers";
+import { McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
-import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import type { MCPServerConfig, MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
+import { isRecord, removeWithRetries } from "@oh-my-pi/pi-utils";
 import { CUSTOM_NOTIFICATION_METHOD, CUSTOM_NOTIFICATION_PAYLOAD } from "./fixtures/notifications-mcp";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "notifications-mcp.ts");
-const BUN_EXEC = process.execPath;
+const LIST_CHANGED = "notifications/tools/list_changed";
 
 type CapturedFrame = { server: string; method: string; params: unknown };
-
-function serverConfig(): MCPServerConfig {
-	return { type: "stdio", command: BUN_EXEC, args: [FIXTURE_PATH] };
+interface FrameCollector {
+	frames: CapturedFrame[];
+	listener: (server: string, method: string, params: unknown) => void;
+	awaitFrame: (server: string, method: string) => Promise<CapturedFrame>;
 }
 
-/**
- * Bind a capturing listener that ALSO exposes a promise-based await for a
- * specific `(server, method)` pair. Lets each test wait for the exact frame it
- * cares about without polling — the frame arriving is the real signal, not a
- * timer. bun:test's per-test timeout backstops a genuine hang.
- */
-function makeFrameCollector(): {
-	listener: (server: string, method: string, params: unknown) => void;
-	frames: CapturedFrame[];
-	awaitFrame: (server: string, method: string) => Promise<CapturedFrame>;
-} {
+/** Equal configs share one server process per manager; a second handshake burst needs a second `instance`. */
+function serverConfig(instance?: string): MCPServerConfig {
+	const config: MCPStdioServerConfig = { type: "stdio", command: process.execPath, args: [FIXTURE_PATH] };
+	if (instance) config.env = { NOTIFICATIONS_FIXTURE_INSTANCE: instance };
+	return config;
+}
+
+/** A capturing listener plus a wait for one `(server, method)` frame. */
+function makeFrameCollector(): FrameCollector {
 	const frames: CapturedFrame[] = [];
-	const waiters = new Map<string, Array<(frame: CapturedFrame) => void>>();
-	const key = (server: string, method: string) => `${server}\x00${method}`;
+	const waiters: Array<{ server: string; method: string; resolve: (frame: CapturedFrame) => void }> = [];
 	return {
 		frames,
 		listener: (server, method, params) => {
-			const frame: CapturedFrame = { server, method, params };
+			const frame = { server, method, params };
 			frames.push(frame);
-			const bucket = waiters.get(key(server, method));
-			if (bucket && bucket.length > 0) {
-				waiters.delete(key(server, method));
-				for (const resolve of bucket) resolve(frame);
+			for (const waiter of waiters.filter(w => w.server === server && w.method === method)) {
+				waiters.splice(waiters.indexOf(waiter), 1);
+				waiter.resolve(frame);
 			}
 		},
 		awaitFrame: (server, method) => {
 			const existing = frames.find(f => f.server === server && f.method === method);
 			if (existing) return Promise.resolve(existing);
 			const { promise, resolve } = Promise.withResolvers<CapturedFrame>();
-			const bucket = waiters.get(key(server, method)) ?? [];
-			bucket.push(resolve);
-			waiters.set(key(server, method), bucket);
+			waiters.push({ server, method, resolve });
 			return promise;
 		},
 	};
 }
 
+/** Both handshake frames arrive; order is not guaranteed because list_changed awaits a refresh before fanout. */
+async function expectHandshakeFrames(collector: FrameCollector): Promise<void> {
+	const [, custom] = await Promise.all([
+		collector.awaitFrame("alpha", LIST_CHANGED),
+		collector.awaitFrame("alpha", CUSTOM_NOTIFICATION_METHOD),
+	]);
+	expect(custom.params).toEqual(CUSTOM_NOTIFICATION_PAYLOAD);
+}
+
 describe("MCPManager notification listeners", () => {
-	let workDir: string;
-
-	beforeEach(() => {
-		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-notif-"));
-	});
-
-	afterEach(() => {
-		removeSyncWithRetries(workDir);
-	});
-
-	it("delivers known and server-custom notifications to a registered listener", async () => {
-		const manager = new MCPManager(workDir);
-		const collector = makeFrameCollector();
-		const unsubscribe = manager.addNotificationListener(collector.listener);
-		expect(typeof unsubscribe).toBe("function");
-
-		try {
-			await manager.connectServers({ alpha: serverConfig() }, {});
-
-			// Await both the known list_changed and the server-custom frame
-			// independently. Arrival order across the two isn't guaranteed
-			// because list_changed triggers an internal `tools/list` refresh
-			// that MCPManager awaits before fanout (so listeners see fresh
-			// `getTools()`), which lets a non-refresh frame like the custom
-			// one overtake in the same batch. Both MUST still be delivered;
-			// that's the actual contract this test exercises.
-			const [listChanged, custom] = await Promise.all([
-				collector.awaitFrame("alpha", "notifications/tools/list_changed"),
-				collector.awaitFrame("alpha", CUSTOM_NOTIFICATION_METHOD),
-			]);
-			expect(custom.params).toEqual(CUSTOM_NOTIFICATION_PAYLOAD);
-			expect(listChanged.method).toBe("notifications/tools/list_changed");
-		} finally {
-			await manager.disconnectAll();
-		}
-	});
-
-	it("dispatches to every listener and isolates handler errors", async () => {
-		const manager = new MCPManager(workDir);
-		const collectorA = makeFrameCollector();
-		const collectorC = makeFrameCollector();
-
-		manager.addNotificationListener(collectorA.listener);
-		manager.addNotificationListener(() => {
-			// Middle listener throws synchronously. Must NOT prevent the third
-			// listener from being invoked for the same frame.
-			throw new Error("listener-B intentionally throws");
+	it("does not resolve a refreshed tool view before its async owner rebind", async () => {
+		const manager = await settledManager();
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const events: string[] = [];
+		manager.setOnToolsChanged(async () => {
+			events.push("rebind:start");
+			entered.resolve();
+			await release.promise;
+			events.push("rebind:end");
 		});
-		manager.addNotificationListener(collectorC.listener);
-
+		const refresh = manager.refreshServerTools("alpha").then(() => {
+			events.push("refresh:end");
+		});
 		try {
-			await manager.connectServers({ alpha: serverConfig() }, {});
-			const [frameA, frameC] = await Promise.all([
-				collectorA.awaitFrame("alpha", CUSTOM_NOTIFICATION_METHOD),
-				collectorC.awaitFrame("alpha", CUSTOM_NOTIFICATION_METHOD),
-			]);
-			expect(frameA.params).toEqual(CUSTOM_NOTIFICATION_PAYLOAD);
-			expect(frameC.params).toEqual(CUSTOM_NOTIFICATION_PAYLOAD);
+			await entered.promise;
+			await new Promise<void>(resolve => setImmediate(resolve));
+			expect(events).toEqual(["rebind:start"]);
+			release.resolve();
+			await refresh;
+			expect(events).toEqual(["rebind:start", "rebind:end", "refresh:end"]);
 		} finally {
-			await manager.disconnectAll();
+			release.resolve();
+			await refresh;
 		}
+	});
+
+	const managers: MCPManager[] = [];
+	const hosts: LocalMcpHost[] = [];
+	const dirs: string[] = [];
+
+	afterEach(async () => {
+		for (const manager of managers.splice(0)) await manager.disconnectAll();
+		for (const host of hosts.splice(0)) await host.dispose();
+		for (const dir of dirs.splice(0)) await removeWithRetries(dir);
+	});
+
+	function newManager(): MCPManager {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-notif-"));
+		dirs.push(dir);
+		const host = new LocalMcpHost({ store: McpStore.memory(), upstreams: mcpUpstreams });
+		hosts.push(host);
+		const manager = new MCPManager(dir, undefined, undefined, host);
+		managers.push(manager);
+		return manager;
+	}
+
+	/** Connected to `alpha`, with the handshake's list_changed refresh already fanned out. */
+	async function settledManager(): Promise<MCPManager> {
+		const manager = newManager();
+		const collector = makeFrameCollector();
+		manager.addNotificationListener(collector.listener);
+		await manager.connectServers({ alpha: serverConfig() }, {});
+		await collector.awaitFrame("alpha", LIST_CHANGED);
+		return manager;
+	}
+
+	it("delivers known and custom notifications to every listener, isolating a throwing one", async () => {
+		const manager = newManager();
+		const first = makeFrameCollector();
+		const last = makeFrameCollector();
+		manager.addNotificationListener(first.listener);
+		manager.addNotificationListener(() => {
+			throw new Error("listener intentionally throws");
+		});
+		manager.addNotificationListener(last.listener);
+
+		await manager.connectServers({ alpha: serverConfig() }, {});
+		await expectHandshakeFrames(first);
+		await expectHandshakeFrames(last);
 	});
 
 	it("unsubscribe stops delivery to that listener without affecting others", async () => {
-		const manager = new MCPManager(workDir);
+		const manager = newManager();
 		const early = makeFrameCollector();
 		const late = makeFrameCollector();
-
 		const unsubscribeEarly = manager.addNotificationListener(early.listener);
 
-		try {
-			await manager.connectServers({ alpha: serverConfig() }, {});
-			await early.awaitFrame("alpha", CUSTOM_NOTIFICATION_METHOD);
-			const earlyCountBeforeUnsub = early.frames.length;
+		await manager.connectServers({ alpha: serverConfig() }, {});
+		await early.awaitFrame("alpha", CUSTOM_NOTIFICATION_METHOD);
+		const earlyCount = early.frames.length;
+		unsubscribeEarly();
 
-			unsubscribeEarly();
-
-			// Add a fresh listener AFTER unsub, then connect a second server so
-			// the fixture emits a new batch. The unsubscribed listener must not
-			// grow; the fresh listener must observe the fresh batch. Dispatch
-			// per frame is synchronous over the listener set, so once `late`
-			// resolves for a `beta` frame, any concurrent delivery to `early`
-			// would have already happened had the unsubscribe not landed.
-			manager.addNotificationListener(late.listener);
-			await manager.connectServers({ beta: serverConfig() }, {});
-			await late.awaitFrame("beta", CUSTOM_NOTIFICATION_METHOD);
-
-			expect(early.frames.length).toBe(earlyCountBeforeUnsub);
-		} finally {
-			await manager.disconnectAll();
-		}
+		// Dispatch is synchronous over the listener set: once `late` sees a beta frame, `early` would have too.
+		manager.addNotificationListener(late.listener);
+		await manager.connectServers({ beta: serverConfig("beta") }, {});
+		await late.awaitFrame("beta", CUSTOM_NOTIFICATION_METHOD);
+		expect(early.frames.length).toBe(earlyCount);
 	});
 
-	it("buffers notifications received before any listener attaches, drains into first subscriber", async () => {
-		const manager = new MCPManager(workDir);
-
-		try {
-			// Connect FIRST, before any listener is registered. The fixture
-			// emits `notifications/tools/list_changed` plus a server-custom
-			// notification during its `notifications/initialized` handshake,
-			// so the startup barrier ensures its notification frames have
-			// already been received by the manager with no consumer.
-			await manager.connectServers({ alpha: serverConfig() }, {});
-			await manager.waitForStartup(0);
-
-			// Attach the FIRST listener AFTER frames were already dispatched.
-			// Drain-on-first-subscribe must deliver the buffered frames now.
-			const collector = makeFrameCollector();
-			manager.addNotificationListener(collector.listener);
-			// Both the known list_changed and the server-custom frame must
-			// have been buffered and drained on attach. Await each
-			// independently — arrival order between refresh-triggering and
-			// non-refresh frames is not guaranteed (see the delivery test
-			// for rationale), but both are always delivered.
-			const [listChanged, custom] = await Promise.all([
-				collector.awaitFrame("alpha", "notifications/tools/list_changed"),
-				collector.awaitFrame("alpha", CUSTOM_NOTIFICATION_METHOD),
-			]);
-			expect(custom.params).toEqual(CUSTOM_NOTIFICATION_PAYLOAD);
-			expect(listChanged.method).toBe("notifications/tools/list_changed");
-		} finally {
-			await manager.disconnectAll();
-		}
+	it("buffers notifications received before any listener attaches and drains them into the first", async () => {
+		const manager = newManager();
+		await manager.connectServers({ alpha: serverConfig() }, {});
+		const collector = makeFrameCollector();
+		manager.addNotificationListener(collector.listener);
+		await expectHandshakeFrames(collector);
 	});
 
 	it("runs a refresh queued during a failed tools refresh instead of dropping it", async () => {
-		const manager = new MCPManager(workDir);
-		const collector = makeFrameCollector();
-		manager.addNotificationListener(collector.listener);
+		const manager = await settledManager();
+		let calls = 0;
+		manager.setOnToolsChanged(async () => {
+			calls++;
+			if (calls === 1) {
+				void manager.refreshServerTools("alpha");
+				throw new Error("in-flight refresh failed");
+			}
+		});
 
-		try {
-			await manager.connectServers({ alpha: serverConfig() }, {});
-			await manager.waitForStartup(0);
-			// The handshake's list_changed refresh fans out only after it settles.
-			await collector.awaitFrame("alpha", "notifications/tools/list_changed");
-
-			let calls = 0;
-			manager.setOnToolsChanged(async () => {
-				calls++;
-				if (calls === 1) {
-					// A tools/list_changed arriving mid-flight marks the refresh dirty…
-					void manager.refreshServerTools("alpha");
-					// …and then the in-flight pass fails.
-					throw new Error("in-flight refresh failed");
-				}
-			});
-
-			await manager.refreshServerTools("alpha");
-			expect(calls).toBe(2);
-		} finally {
-			await manager.disconnectAll();
-		}
+		await manager.refreshServerTools("alpha");
+		expect(calls).toBe(2);
 	});
 
 	it("coalesces a burst of tool refreshes into one trailing pass that every caller waits for", async () => {
-		const manager = new MCPManager(workDir);
-		const collector = makeFrameCollector();
-		manager.addNotificationListener(collector.listener);
+		const manager = await settledManager();
+		const firstEntered = Promise.withResolvers<void>();
+		const releaseFirst = Promise.withResolvers<void>();
+		let calls = 0;
+		manager.setOnToolsChanged(async () => {
+			calls++;
+			if (calls === 1) {
+				firstEntered.resolve();
+				await releaseFirst.promise;
+			}
+		});
 
-		try {
-			await manager.connectServers({ alpha: serverConfig() }, {});
-			await manager.waitForStartup(0);
-			await collector.awaitFrame("alpha", "notifications/tools/list_changed");
-
-			const firstEntered = Promise.withResolvers<void>();
-			const releaseFirst = Promise.withResolvers<void>();
-			let calls = 0;
-			manager.setOnToolsChanged(async () => {
-				calls++;
-				if (calls === 1) {
-					firstEntered.resolve();
-					await releaseFirst.promise;
-				}
-			});
-
-			const first = manager.refreshServerTools("alpha");
-			await firstEntered.promise;
-			const burst = [1, 2, 3, 4].map(() => manager.refreshServerTools("alpha"));
-			let burstSettled = false;
-			void Promise.all(burst).then(() => {
-				burstSettled = true;
-			});
-			releaseFirst.resolve();
-			await Promise.all([first, ...burst]);
-
-			expect(burstSettled).toBe(true);
-			// The held pass plus exactly one trailing pass for the whole burst.
-			expect(calls).toBe(2);
-		} finally {
-			await manager.disconnectAll();
-		}
+		const first = manager.refreshServerTools("alpha");
+		await firstEntered.promise;
+		const burst = [1, 2, 3, 4].map(() => manager.refreshServerTools("alpha"));
+		releaseFirst.resolve();
+		await Promise.all([first, ...burst]);
+		expect(calls).toBe(2);
 	});
 
-	it("refreshServerTools awaits an async setOnToolsChanged handler before resolving", async () => {
-		const manager = new MCPManager(workDir);
-		const collector = makeFrameCollector();
-		manager.addNotificationListener(collector.listener);
+	it("fires a tools/list_changed listener only after the async setOnToolsChanged callback resolves (#6535)", async () => {
+		const manager = newManager();
 		const events: string[] = [];
-		const entered = Promise.withResolvers<void>();
-		const { promise: hold, resolve: release } = Promise.withResolvers<void>();
+		let cbCall = 0;
+		const gate = Promise.withResolvers<void>();
+		const initialDone = Promise.withResolvers<void>();
+		const callbackStarted = Promise.withResolvers<void>();
+		const listenerFired = Promise.withResolvers<void>();
+		manager.setOnToolsChanged(async () => {
+			// Call #1 is the initial load's background continuation; only the injected frame's call is gated.
+			if (++cbCall === 1) {
+				initialDone.resolve();
+				return;
+			}
+			events.push("cb:start");
+			callbackStarted.resolve();
+			await gate.promise;
+			events.push("cb:end");
+		});
+		// Only the injected frame counts, not the fixture's own startup list_changed.
+		manager.addNotificationListener((_server, method, params) => {
+			if (method === LIST_CHANGED && isRecord(params) && params.probe === "post-connect") {
+				events.push("listener:fire");
+				listenerFired.resolve();
+			}
+		});
 
 		try {
-			await manager.connectServers({ alpha: serverConfig() }, {});
-			await manager.waitForStartup(0);
-			await collector.awaitFrame("alpha", "notifications/tools/list_changed");
-
-			// Install the held handler only after startup and its notifications settle.
-			manager.setOnToolsChanged(async () => {
-				events.push("cb:start");
-				entered.resolve();
-				await hold;
-				events.push("cb:end");
-			});
-			const refreshDone = manager.refreshServerTools("alpha").then(() => {
-				events.push("refresh:end");
-			});
-			await entered.promise;
-			// Drain runnable continuations without releasing the callback.
-			const nextTurn = Promise.withResolvers<void>();
-			setImmediate(nextTurn.resolve);
-			await nextTurn.promise;
-			expect(events).toEqual(["cb:start"]);
-
-			release();
-			await refreshDone;
-			expect(events).toEqual(["cb:start", "cb:end", "refresh:end"]);
-		} finally {
-			release();
-			await manager.disconnectAll();
-		}
-	});
-
-	it("mcp_notification listener for tools/list_changed fires only AFTER setOnToolsChanged callback resolves", async () => {
-		const manager = new MCPManager(workDir);
-		const collector = makeFrameCollector();
-		manager.addNotificationListener(collector.listener);
-		const events: string[] = [];
-		const entered = Promise.withResolvers<void>();
-		const delivered = Promise.withResolvers<void>();
-		const { promise: gate, resolve: releaseGate } = Promise.withResolvers<void>();
-
-		try {
-			await manager.connectServers({ alpha: serverConfig() }, {});
-			await manager.waitForStartup(0);
-			await collector.awaitFrame("alpha", "notifications/tools/list_changed");
-
-			manager.setOnToolsChanged(async () => {
-				events.push("cb:start");
-				entered.resolve();
-				await gate;
-				events.push("cb:end");
-			});
-			manager.addNotificationListener((_server, method) => {
-				if (method === "notifications/tools/list_changed") {
-					events.push("listener:fire");
-					delivered.resolve();
-				}
-			});
-
-			// Simulate a post-connect `notifications/tools/list_changed` frame
-			// by driving the transport's onNotification hook directly — that's
-			// exactly what the transport does when a server pushes a
-			// notification after startup. Bypasses the fixture's initial
-			// handshake burst so we exercise the connectionKnown=true path
-			// (where refresh actually runs and the callback is awaited).
+			await manager.connectServers({ alpha: serverConfig() }, {}, undefined, 0);
+			await initialDone.promise;
 			const conn = manager.getConnection("alpha");
 			if (!conn?.transport.onNotification) throw new Error("expected transport onNotification to be wired");
-			void conn.transport.onNotification("notifications/tools/list_changed", {});
+			void conn.transport.onNotification(LIST_CHANGED, { probe: "post-connect" });
 
-			await entered.promise;
-			const nextTurn = Promise.withResolvers<void>();
-			setImmediate(nextTurn.resolve);
-			await nextTurn.promise;
+			await callbackStarted.promise;
 			expect(events).toEqual(["cb:start"]);
-
-			// Release the gate. Now the callback resolves, refresh completes,
-			// and the listener fires — in that order.
-			releaseGate();
-			await delivered.promise;
-			expect(events).toEqual(["cb:start", "cb:end", "listener:fire"]);
+			gate.resolve();
+			await listenerFired.promise;
+			expect(events.indexOf("cb:end")).toBe(1);
+			expect(events.indexOf("listener:fire")).toBeGreaterThan(1);
 		} finally {
-			// Ensure gate is released even on early failure so no promise leaks.
-			releaseGate();
-			await manager.disconnectAll();
+			gate.resolve();
 		}
 	}, 15_000);
 });

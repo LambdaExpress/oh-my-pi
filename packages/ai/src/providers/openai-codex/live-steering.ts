@@ -41,6 +41,8 @@ export interface CodexSteerOutcome {
 	accepted: CodexAcceptedSteer[];
 	/** The protocol code of an explicit rejection; its input remains caller-owned. */
 	rejectedCode: string | undefined;
+	/** A steer was submitted, whether or not the server accepted it. */
+	submitted: boolean;
 	/**
 	 * A submission ended without an acknowledgement, so the server may or may
 	 * not hold it. The caller must drop the socket rather than chain from it.
@@ -68,6 +70,7 @@ export class CodexSteerPump {
 	#run: Promise<void> | undefined;
 	#rejectedCode: string | undefined;
 	#uncertain = false;
+	#submitted = false;
 
 	constructor(
 		source: LiveSteering,
@@ -99,6 +102,7 @@ export class CodexSteerPump {
 			responseId: this.#responseId,
 			accepted: this.#accepted,
 			rejectedCode: this.#rejectedCode,
+			submitted: this.#submitted,
 			uncertain: this.#uncertain,
 		};
 	}
@@ -124,6 +128,7 @@ export class CodexSteerPump {
 				}
 				const sentAt = performance.now();
 				let ack: CodexSteerAck | undefined;
+				this.#submitted = true;
 				try {
 					ack = await withTimeout(this.#socket.steer(responseId, input), STEER_ACK_TIMEOUT_MS);
 				} catch (error) {
