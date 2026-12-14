@@ -24,9 +24,10 @@
 import { type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type TspSpan, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { PersistedSnapshot } from "../../../daemon/daemon-types";
+import { t } from "../../../i18n";
 import type { AsyncNotifyDetails } from "../../../session/transcript/messages";
 import { formatArtifactErrorNotice, type OutputMeta } from "../../../tools/output-meta-format";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
@@ -35,7 +36,7 @@ import type { Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
 import { formatMinimized } from "../../tools/run";
 import { type FramedMessage, type FrameRenderer, MessageFrame } from "./frame";
-import { Notice, StatusBlock, type StatusRow } from "./notices";
+import { FoldedActivity, Notice, StatusBlock, type StatusRow } from "./notices";
 import { ToolActivity } from "./panel";
 
 /** A native row's trailing facts: each after a dim ` · `, absent ones skipped. */
@@ -79,14 +80,25 @@ export interface AsyncResultJob {
 /** `details` of an `async-result` message: a batch (`jobs`) or, as older sessions wrote it, one job inline. */
 export interface AsyncResultDetails extends Omit<AsyncResultJob, "meta"> {
 	readonly jobs?: readonly AsyncResultJob[];
-	/** The delivery's own capture failure. */
-	readonly meta?: Pick<OutputMeta, "artifactError">;
+	/** The delivery's own capture failure, and minimization of an older inline job. */
+	readonly meta?: Pick<OutputMeta, "artifactError" | "minimized">;
 }
 
 /** The jobs of an `async-result` message: its batch, or the one job older sessions wrote inline. */
 function asyncResultJobs(details: AsyncResultDetails | undefined): readonly AsyncResultJob[] {
 	if (details?.jobs?.length) return details.jobs;
-	return [{ jobId: details?.jobId, type: details?.type, label: details?.label, durationMs: details?.durationMs }];
+	return [
+		{
+			jobId: details?.jobId,
+			type: details?.type,
+			status: details?.status,
+			label: details?.label,
+			intent: details?.intent,
+			exitCode: details?.exitCode,
+			durationMs: details?.durationMs,
+			meta: details?.meta?.minimized ? { minimized: details.meta.minimized } : undefined,
+		},
+	];
 }
 
 /** A note row under a finished job (or the whole delivery), `indent` cells in. */
@@ -106,7 +118,8 @@ function jobNotes(job: AsyncResultJob, indent: number | undefined): StatusRow[] 
 	const notes: StatusRow[] = [];
 	if (job.meta?.artifactError)
 		notes.push(noteRow(formatArtifactErrorNotice(job.meta.artifactError), "warning", indent));
-	if (job.meta?.minimized) notes.push(noteRow(`Minimized: ${formatMinimized(job.meta.minimized)}`, "info", indent));
+	if (job.meta?.minimized)
+		notes.push(noteRow(t("Minimized: {summary}", { summary: formatMinimized(job.meta.minimized) }), "info", indent));
 	return notes;
 }
 
@@ -137,9 +150,10 @@ export function asyncResultRows(details: AsyncResultDetails | undefined, indent?
 		const type = job.type ?? "job";
 		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
 		const outcome = job.status && Object.hasOwn(JOB_OUTCOMES, job.status) ? JOB_OUTCOMES[job.status] : JOB_COMPLETED;
+		const label = t(outcome.label);
 		rows.push({
 			parts: [
-				{ text: `${symbols.symbol(outcome.symbol)} ${outcome.label}`, color: outcome.tone },
+				{ text: `${symbols.symbol(outcome.symbol)} ${label}`, color: outcome.tone },
 				{ text: `[${type}]`, color: "dim" },
 				{ text: jobId, color: "accent" },
 				duration ? { text: `(${duration})`, color: "dim" } : undefined,
@@ -147,7 +161,7 @@ export function asyncResultRows(details: AsyncResultDetails | undefined, indent?
 			indent,
 			native: {
 				tone: outcome.tone,
-				message: [{ t: outcome.label }, ...statusFacts([type, jobId, duration])],
+				message: [{ t: label }, ...statusFacts([type, jobId, duration])],
 			},
 		});
 		rows.push(...jobNotes(job, indent));
@@ -205,11 +219,47 @@ function AsyncResultBlock(props: {
 	);
 }
 
+/** One folded row per finished job, including tasks whose full native cards live elsewhere. */
+function FoldedAsyncResult(props: { details: AsyncResultDetails | undefined; visible: Reactive<boolean> }): JSXNode {
+	const jobs = asyncResultJobs(props.details);
+	const artifactError = props.details?.meta?.artifactError;
+	return (
+		<ToolActivity visible={props.visible} chatPart="note">
+			{jobs.map((job, index) => {
+				const outcome =
+					job.status && Object.hasOwn(JOB_OUTCOMES, job.status) ? JOB_OUTCOMES[job.status] : JOB_COMPLETED;
+				const detail: TspSpan[] = [
+					{ t: `[${job.type ?? "job"}] `, s: "dim" },
+					{ t: job.jobId ?? "unknown", s: "accent" },
+					...statusFacts([
+						job.intent ? toolIntentLabel(job.intent) : job.label,
+						job.exitCode !== undefined ? t("exit {code}", { code: job.exitCode }) : undefined,
+						typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined,
+						job.meta?.minimized
+							? t("Minimized: {summary}", { summary: formatMinimized(job.meta.minimized) })
+							: undefined,
+					]),
+				];
+				if (job.meta?.artifactError)
+					detail.push(
+						{ t: " · ", s: "dim" },
+						{ t: formatArtifactErrorNotice(job.meta.artifactError), s: "warning" },
+					);
+				if (index === jobs.length - 1 && artifactError)
+					detail.push({ t: " · ", s: "dim" }, { t: formatArtifactErrorNotice(artifactError), s: "warning" });
+				return <FoldedActivity label={outcome.label} detail={detail} tone={outcome.tone} />;
+			})}
+		</ToolActivity>
+	);
+}
+
 /** An `async-result` message (its `details`: {@link AsyncResultDetails}). */
 export interface AsyncResultProps {
 	readonly message: FramedMessage & { readonly details?: unknown };
 	/** The transcript-wide expansion; the renderer is asked again when it changes. */
 	readonly expanded: Reactive<boolean>;
+	/** Folded activity rows; expansion restores the full block or registered renderer. */
+	readonly rowsFolded?: Reactive<boolean>;
 	/** Tool activity shown; hides the built-in rows (not a renderer's output). */
 	readonly visible: Reactive<boolean>;
 	/** The extension renderer registered for `async-result`: it owns the card. */
@@ -224,25 +274,34 @@ export interface AsyncResultProps {
  */
 export function AsyncResult(props: AsyncResultProps): JSXNode {
 	const details = props.message.details as AsyncResultDetails | undefined;
-	const custom = props.renderer;
-	if (!custom) return <AsyncResultBlock details={details} visible={props.visible} />;
-	const fallback = (): JSXNode => <AsyncResultBlock details={details} indent={0} visible={props.visible} />;
-	const renderer: FrameRenderer = expanded => {
-		try {
-			return custom(expanded) ?? fallback();
-		} catch {
-			return fallback();
-		}
+	const full = (): JSXNode => {
+		const custom = props.renderer;
+		if (!custom) return <AsyncResultBlock details={details} visible={props.visible} />;
+		const fallback = (): JSXNode => <AsyncResultBlock details={details} indent={0} visible={props.visible} />;
+		const renderer: FrameRenderer = expanded => {
+			try {
+				return custom(expanded) ?? fallback();
+			} catch {
+				return fallback();
+			}
+		};
+		return (
+			<MessageFrame
+				message={props.message}
+				role="omp.custom"
+				renderer={renderer}
+				expanded={props.expanded}
+				onToggle={props.onToggle}
+			/>
+		);
 	};
-	return (
-		<MessageFrame
-			message={props.message}
-			role="omp.custom"
-			renderer={renderer}
-			expanded={props.expanded}
-			onToggle={props.onToggle}
-		/>
-	);
+	if (props.rowsFolded === undefined) return full();
+	return () =>
+		read(props.rowsFolded) && !read(props.expanded) ? (
+			<FoldedAsyncResult details={details} visible={props.visible} />
+		) : (
+			full()
+		);
 }
 
 // ─── launch-completion ────────────────────────────────────────────────────────
@@ -272,8 +331,8 @@ export function launchCompletionRows(details: LaunchCompletionDetails | undefine
 		const name = "key" in daemon ? daemon.key : daemon.name;
 		const { exitCode, startedAt, exitedAt } = daemon;
 		const failed = daemon.state === "failed" || (exitCode !== undefined && exitCode !== 0);
-		const label = failed ? "Supervised process failed" : "Supervised process completed";
-		const exit = exitCode !== undefined ? `exit ${exitCode}` : undefined;
+		const label = t(failed ? "Supervised process failed" : "Supervised process completed");
+		const exit = exitCode !== undefined ? t("exit {code}", { code: exitCode }) : undefined;
 		const duration =
 			exitedAt !== undefined && startedAt !== undefined ? formatDuration(exitedAt - startedAt) : undefined;
 		rows.push({
@@ -325,9 +384,9 @@ export function asyncNotifyRows(details: AsyncNotifyDetails | undefined): Status
 		},
 	});
 	for (const report of details?.reports ?? []) {
-		const label = report.type === "service" ? "Supervised process output" : "Background job output";
+		const label = t(report.type === "service" ? "Supervised process output" : "Background job output");
 		const total = report.lines.length + report.omitted;
-		const tally = formatCount("line", total);
+		const tally = t(total === 1 ? "{count} line" : "{count} lines", { count: total });
 		rows.push({
 			parts: [
 				{ text: `${info} ${label}`, color: "accent" },
@@ -353,8 +412,8 @@ export function asyncNotifyRows(details: AsyncNotifyDetails | undefined): Status
 				},
 			});
 		}
-		if (total > shown.length) rows.push(detail(`… ${total - shown.length} more`, "info"));
-		if (report.stopped) rows.push(detail("Matched too often: notify is off for it", "warning"));
+		if (total > shown.length) rows.push(detail(t("… {count} more", { count: total - shown.length }), "info"));
+		if (report.stopped) rows.push(detail(t("Matched too often: notify is off for it"), "warning"));
 	}
 	return rows;
 }
@@ -421,6 +480,7 @@ export function IrcMessageBlock(props: {
 		readonly timestamp: number;
 	};
 	expanded: Reactive<boolean>;
+	rowsFolded?: Reactive<boolean>;
 	visible: Reactive<boolean>;
 }): JSXNode {
 	const { customType, details, timestamp } = props.message;
@@ -430,7 +490,7 @@ export function IrcMessageBlock(props: {
 	};
 	return (
 		<ToolActivity visible={props.visible} chatPart="note">
-			<IrcMessageCard message={card} expanded={() => read(props.expanded)} />
+			<IrcMessageCard message={card} expanded={() => read(props.expanded)} rowsFolded={props.rowsFolded} />
 		</ToolActivity>
 	);
 }
@@ -440,6 +500,7 @@ export function ParentIrcMessage(props: {
 	parentIrc: { readonly from: string; readonly body: string };
 	timestamp: number;
 	expanded: Reactive<boolean>;
+	rowsFolded?: Reactive<boolean>;
 }): JSXNode {
 	const card: IrcMessage = {
 		kind: "incoming",
@@ -447,5 +508,5 @@ export function ParentIrcMessage(props: {
 		body: props.parentIrc.body,
 		timestamp: props.timestamp,
 	};
-	return <IrcMessageCard message={card} expanded={() => read(props.expanded)} />;
+	return <IrcMessageCard message={card} expanded={() => read(props.expanded)} rowsFolded={props.rowsFolded} />;
 }

@@ -178,7 +178,7 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 				const match = row.kind === "hunk" ? /^(@@[^@]*@@)\s?(.*)$/.exec(sanitizeText(row.raw)) : null;
 				const label: TspSpan[] =
 					row.kind !== "hunk"
-						? [{ s: "muted", t: "No newline at end of file" }]
+						? [{ s: "muted", t: t("No newline at end of file") }]
 						: match
 							? [
 									{ s: "mono", t: match[1]! },
@@ -280,7 +280,7 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 			<list
 				key="files"
 				actions={{ click: "select", dblclick: "activate" }}
-				empty={[{ s: "muted", t: "No files" }]}
+				empty={() => [{ s: "muted", t: t("No files") }]}
 				max={() => ({ lines: model.nativeBodyRows() })}
 				role="omp.review.files"
 				selected={() => (rev(), model.files.length > 0 ? `f${model.fileIndex}` : null)}
@@ -324,7 +324,7 @@ export function AnnotationReview(props: { readonly model: AnnotationReviewModel 
 			case "chooser":
 				return (
 					<col key="chooser" role="omp.review.composer">
-						<text key="caption" spans={[{ s: "strong", t: "Edit which note?" }]} />
+						<text key="caption" spans={() => [{ s: "strong", t: t("Edit which note?") }]} />
 						<list
 							key="chooser"
 							actions={{ click: "select", dblclick: "activate" }}

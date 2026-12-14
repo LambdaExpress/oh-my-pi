@@ -1,4 +1,5 @@
 import type { CommandMetadata } from "@oh-my-pi/pi-utils/cli";
+import { t } from "../i18n";
 
 export const acpHelp = {
 	description: "Run omp as an ACP (Agent Client Protocol) server over stdio",
@@ -190,7 +191,9 @@ export function nativeShellHelp(name: keyof typeof NATIVE_SHELL_DESCRIPTIONS) {
 		args: {
 			args: {
 				kind: "string",
-				description: `Arguments passed to ${name} unchanged (options, -c COMMAND, a script and its arguments)`,
+				description: t("Arguments passed to {name} unchanged (options, -c COMMAND, a script and its arguments)", {
+					name,
+				}),
 				multiple: true,
 			},
 		},

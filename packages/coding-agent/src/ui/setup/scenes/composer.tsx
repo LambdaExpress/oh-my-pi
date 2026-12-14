@@ -11,6 +11,7 @@ import { composerShapePreviewRows } from "../../styles/overlays/composer-shape-p
 import type { SetupScene } from "../types";
 import { type Choice, ChoiceList, ChoiceModel, keyLabel } from "./choice";
 import { actionKeyId } from "../../keys/hints";
+import { t } from "../../../i18n";
 
 /** Shapes in the order the scene lists them. */
 const SHAPE_ORDER = ["band", "box", "claude", "pi", "borderless", "rule", "field", "rail"] as const;
@@ -37,7 +38,10 @@ export const composerScene: SetupScene = {
 			initial: configured,
 			commit: shape => host.saveComposerShape(shape),
 		});
-		const intro = `Select a layout; live preview updates below. Press ${keyLabel(actionKeyId("tui.select.confirm", "enter"))} to confirm.`;
+		const intro = () =>
+			t("Select a layout; live preview updates below. Press {key} to confirm.", {
+				key: keyLabel(actionKeyId("tui.select.confirm", "enter")),
+			});
 		return {
 			body: (
 				<col
@@ -46,10 +50,10 @@ export const composerScene: SetupScene = {
 					term={() => ({ maxLines: context.maxLines() })}
 					onKey={key => model.key(key)}
 				>
-					<text spans={[{ s: "muted", t: intro }]} />
+					<text spans={() => [{ s: "muted", t: intro() }]} />
 					<ChoiceList model={model} />
 					<col term={() => ({ shape: model.selected() })}>
-						<text spans={[{ s: "muted", t: "Preview:" }]} />
+						<text spans={() => [{ s: "muted", t: t("Preview:") }]} />
 						<ansi
 							cols={NATIVE_PREVIEW_COLS}
 							text={() =>

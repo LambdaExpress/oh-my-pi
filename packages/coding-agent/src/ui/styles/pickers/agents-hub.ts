@@ -219,7 +219,7 @@ function createRows(
 	if (spec) {
 		lines.push(truncate(theme.style("strong accent", ` ${t("Review generated agent")}`), width), "");
 		lines.push(truncate(theme.style("muted", ` ${t("Identifier:")} ${spec.identifier}`), width));
-		lines.push(truncate(theme.style("muted", ` ${t("Scope:")} ${body.scope}`), width), "");
+		lines.push(truncate(theme.style("muted", ` ${t("Scope:")} ${t(body.scope)}`), width), "");
 		lines.push(theme.style("muted", " whenToUse:"));
 		for (const line of wrap(replaceTabs(spec.whenToUse), Math.max(20, width - 2)).slice(0, 6))
 			lines.push(truncate(` ${line}`, width));
@@ -235,7 +235,7 @@ function createRows(
 		lines.push(
 			truncate(
 				theme.style("muted", ` ${t("Describe what the agent should do; scope:")} `) +
-					theme.style("accent", body.scope),
+					theme.style("accent", t(body.scope)),
 				width,
 			),
 			"",

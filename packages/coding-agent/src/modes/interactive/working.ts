@@ -8,6 +8,7 @@ import { adjustHsv } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { StatusHudModel, WorkingAccent, WorkingSpec } from "../../ui/dock";
 import { sessionAccentHex } from "../../ui/status/accent";
+import { t } from "../../i18n";
 import type { WorkingKind } from "../types";
 
 /** The turn row's label until something more specific is set. */
@@ -35,7 +36,7 @@ export interface WorkingHost {
 export class WorkingRows {
 	readonly #host: WorkingHost;
 	#kind: WorkingKind | undefined;
-	#message: string | (() => string) = DEFAULT_WORKING_MESSAGE;
+	#message: string | (() => string) = () => t(DEFAULT_WORKING_MESSAGE);
 	/** A message set before the turn row exists; applied when it shows. */
 	#pending: string | (() => string) | undefined;
 
@@ -71,7 +72,7 @@ export class WorkingRows {
 		const wasTurn = this.#kind === "turn";
 		this.#kind = undefined;
 		this.#host.status.row.set(undefined);
-		if (wasTurn) this.#message = DEFAULT_WORKING_MESSAGE;
+		if (wasTurn) this.#message = () => t(DEFAULT_WORKING_MESSAGE);
 		this.syncRetryHint();
 		return true;
 	}
@@ -92,7 +93,7 @@ export class WorkingRows {
 	setMessage(message?: string | (() => string)): void {
 		if (message === undefined) {
 			this.#pending = undefined;
-			this.#message = DEFAULT_WORKING_MESSAGE;
+			this.#message = () => t(DEFAULT_WORKING_MESSAGE);
 			return;
 		}
 		if (this.#kind === "turn") this.#message = message;

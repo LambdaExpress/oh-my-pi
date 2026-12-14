@@ -40,6 +40,7 @@ import {
 import { actionKeyId, cancelKbd, kbdOf } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
 import { ActionButton } from "./common";
+import { t } from "../../../i18n";
 
 /** A scope a grant choice approves (this session, or always once remembered). */
 export interface ApprovalGrant {
@@ -359,7 +360,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 				)}
 				<ActionButton
 					id="deny"
-					label="Deny"
+					label={() => t("Deny")}
 					title={`Deny this call  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
 					tone="error"
 					keys={cancelKbd()}

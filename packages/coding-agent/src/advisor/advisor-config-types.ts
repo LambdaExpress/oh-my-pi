@@ -1,5 +1,6 @@
 import { resolveUsedFraction, type UsageLimit, type UsageReport } from "@oh-my-pi/pi-ai";
 import { formatDuration } from "@oh-my-pi/pi-utils";
+import { t } from "../i18n";
 
 /** Advisor severities, weakest first; shared by settings without importing transcript rendering. */
 export const ADVISOR_SEVERITIES = ["nit", "concern", "blocker"] as const;
@@ -79,12 +80,17 @@ export function formatCompactQuota(
 		const windowLabel = limit.window?.label ?? limit.scope.windowId ?? "—";
 		const identity = limit.label.trim();
 		const header = identity && identity !== windowLabel ? `${windowLabel} (${identity})` : windowLabel;
-		const parts = [`${header}: ${pct}% used`];
+		const parts = [t("{window}: {percent}% used", { window: header, percent: pct })];
 		const window = limit.window;
 		if (window?.resetsAt !== undefined && Number.isFinite(window.resetsAt) && window.resetsAt > nowMs) {
-			parts.push(`${window.resetLabel ?? "resets"} in ${formatDuration(window.resetsAt - nowMs)}`);
+			parts.push(
+				t("{label} in {duration}", {
+					label: window.resetLabel ?? t("resets"),
+					duration: formatDuration(window.resetsAt - nowMs),
+				}),
+			);
 		}
 		lines.push(parts.join(" · "));
 	}
-	return `Quota: ${lines.join(" │ ")}`;
+	return t("Quota: {quota}", { quota: lines.join(" │ ") });
 }

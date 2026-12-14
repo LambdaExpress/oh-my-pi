@@ -5,6 +5,7 @@ import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import type { SkillSearchSort } from "@oh-my-pi/pi-wire/skillshare";
 import { skillHelp as commandHelp } from "../cli/command-help";
 import { runSkillCommand, SKILL_ACTIONS, SKILL_USAGE, type SkillAction } from "../cli/skill-cli";
+import { t } from "../i18n";
 
 export default class Skill extends Command {
 	static description = commandHelp.description;
@@ -48,7 +49,7 @@ export default class Skill extends Command {
 	async run(): Promise<void> {
 		const { args, flags } = await this.parse(Skill);
 		if (!args.action) {
-			process.stdout.write(SKILL_USAGE);
+			process.stdout.write(t(SKILL_USAGE));
 			return;
 		}
 		const exitCode = await runSkillCommand({

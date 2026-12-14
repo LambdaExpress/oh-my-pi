@@ -102,7 +102,7 @@ function paintPreview(node: UiNode, cx: PaintContext): Block {
 		bottom: (groups, width) => chrome.bottomBar(cx, groups, width),
 	};
 	const rows = look ? composerShapePreviewRows(cx.theme, look.shape, cx.width, status) : [];
-	return { rows: ["", cx.theme.style("muted", "Preview:"), ...rows] };
+	return { rows: ["", cx.theme.style("muted", t("Preview:")), ...rows] };
 }
 
 defineRolePainter("col", "omp.preview.composer-shape", paintPreview);

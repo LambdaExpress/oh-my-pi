@@ -930,7 +930,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const editor = labelEditor();
 		if (editor)
 			return [
-				<text text="Label" role="omp.picker.title" />,
+				<text text={() => t("Label")} role="omp.picker.title" />,
 				<text spans={[{ t: "Empty to remove", s: "muted" }]} />,
 				<input text={editor.line.text} cursor={editor.line.cursor} prompt="> " sendable={false} />,
 			];

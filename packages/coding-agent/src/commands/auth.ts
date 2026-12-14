@@ -26,6 +26,7 @@ import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
 import { authHelp as commandHelp } from "../cli/command-help";
+import { t } from "../i18n";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
 
 /** Format version of the `omp auth export` document. */
@@ -70,10 +71,10 @@ export function exportAuthCredentials(store: Pick<AuthCredentialStore, "listAuth
 }
 
 function parseCredential(value: unknown, where: string): AuthCredential {
-	if (!isRecord(value)) throw new AuthTransferError(`${where}: credential is not an object.`);
+	if (!isRecord(value)) throw new AuthTransferError(t("{where}: credential is not an object.", { where }));
 	if (value.type === "api_key") {
 		if (typeof value.key !== "string" || value.key.length === 0) {
-			throw new AuthTransferError(`${where}: API key credential has no key.`);
+			throw new AuthTransferError(t("{where}: API key credential has no key.", { where }));
 		}
 		return value.source === "login"
 			? { type: "api_key", key: value.key, source: "login" }
@@ -82,43 +83,50 @@ function parseCredential(value: unknown, where: string): AuthCredential {
 	if (value.type === "oauth") {
 		if (typeof value.access !== "string" || typeof value.refresh !== "string" || typeof value.expires !== "number") {
 			throw new AuthTransferError(
-				`${where}: OAuth credential needs string access/refresh tokens and a numeric expires.`,
+				t("{where}: OAuth credential needs string access/refresh tokens and a numeric expires.", { where }),
 			);
 		}
 		if (value.refresh === REMOTE_REFRESH_SENTINEL) {
 			throw new AuthTransferError(
-				`${where}: OAuth credential has no refresh token (it comes from an auth-broker snapshot).`,
+				t("{where}: OAuth credential has no refresh token (it comes from an auth-broker snapshot).", { where }),
 			);
 		}
 		// Required fields are checked above; the optional identity fields are
 		// carried as stored so the target store derives the same account identity.
 		return value as OAuthCredential;
 	}
-	throw new AuthTransferError(`${where}: unknown credential type ${JSON.stringify(value.type)}.`);
+	throw new AuthTransferError(
+		t("{where}: unknown credential type {type}.", { where, type: JSON.stringify(value.type) }),
+	);
 }
 
 /**
  * Parse and validate an `omp auth export` document. Throws
  * {@link AuthTransferError} naming the first offending entry.
  */
-export function parseAuthExport(text: string, source = "credential file"): AuthExport {
+export function parseAuthExport(text: string, source = t("credential file")): AuthExport {
 	let value: unknown;
 	try {
 		value = JSON.parse(text);
 	} catch {
-		throw new AuthTransferError(`${source} is not valid JSON.`);
+		throw new AuthTransferError(t("{source} is not valid JSON.", { source }));
 	}
-	if (!isRecord(value)) throw new AuthTransferError(`${source} is not an \`omp auth export\` document.`);
+	if (!isRecord(value)) throw new AuthTransferError(t("{source} is not an `omp auth export` document.", { source }));
 	if (value.version !== AUTH_EXPORT_VERSION) {
 		throw new AuthTransferError(
-			`${source} has export version ${JSON.stringify(value.version)}; this omp reads version ${AUTH_EXPORT_VERSION}.`,
+			t("{source} has export version {version}; this omp reads version {supported}.", {
+				source,
+				version: JSON.stringify(value.version),
+				supported: AUTH_EXPORT_VERSION,
+			}),
 		);
 	}
-	if (!Array.isArray(value.credentials)) throw new AuthTransferError(`${source} has no credentials array.`);
+	if (!Array.isArray(value.credentials))
+		throw new AuthTransferError(t("{source} has no credentials array.", { source }));
 	const credentials = value.credentials.map((entry: unknown, index): AuthExportEntry => {
 		const where = `${source}: credentials[${index}]`;
 		if (!isRecord(entry) || typeof entry.provider !== "string" || entry.provider.length === 0) {
-			throw new AuthTransferError(`${where} has no provider.`);
+			throw new AuthTransferError(t("{where} has no provider.", { where }));
 		}
 		return {
 			provider: entry.provider,
@@ -178,12 +186,12 @@ async function runKey(value: string | undefined): Promise<void> {
 		if (value === undefined) {
 			const key = await readCredentialMasterKey();
 			if (key === null) {
-				process.stderr.write(`${chalk.red("error: this machine's credential vault holds no master key.")}\n`);
+				process.stderr.write(`${chalk.red(t("error: this machine's credential vault holds no master key."))}\n`);
 				process.exitCode = 1;
 				return;
 			}
 			process.stderr.write(
-				`${chalk.yellow("warning: this key decrypts every encrypted credential in agent.db.")}\n`,
+				`${chalk.yellow(t("warning: this key decrypts every encrypted credential in agent.db."))}\n`,
 			);
 			process.stdout.write(`${key}\n`);
 			return;
@@ -191,25 +199,29 @@ async function runKey(value: string | undefined): Promise<void> {
 		const text = (value === "-" ? await Bun.stdin.text() : value).trim();
 		const key = Buffer.from(text, "base64");
 		if (key.length !== 32 || key.toString("base64") !== text) {
-			throw new Error("a master key is 32 bytes, base64-encoded, as `omp auth key` prints it");
+			throw new Error(t("a master key is 32 bytes, base64-encoded, as `omp auth key` prints it"));
 		}
 		const store = await SqliteAuthCredentialStore.open(getAgentDbPath());
 		try {
 			const resealed = await store.rekey(key);
-			process.stderr.write(`Stored the master key; re-encrypted ${resealed} credential(s).\n`);
+			process.stderr.write(
+				`${t("Stored the master key; re-encrypted {count} credential(s).", { count: resealed })}\n`,
+			);
 		} finally {
 			store.close();
 		}
 	} catch (error) {
 		if (error instanceof CredentialRekeyError) {
 			process.stderr.write(
-				`${chalk.red(`error: ${error.message}. Run \`omp auth key -\` with the previous key below to restore it.`)}\n`,
+				`${chalk.red(t("error: {error}. Run `omp auth key -` with the previous key below to restore it.", { error: error.message }))}\n`,
 			);
 			process.stdout.write(`${error.previousMasterKey}\n`);
 			process.exitCode = 1;
 			return;
 		}
-		process.stderr.write(`${chalk.red(`error: ${error instanceof Error ? error.message : String(error)}`)}\n`);
+		process.stderr.write(
+			`${chalk.red(t("error: {error}", { error: error instanceof Error ? error.message : String(error) }))}\n`,
+		);
 		process.exitCode = 1;
 	}
 }
@@ -242,16 +254,20 @@ export default class Auth extends Command {
 		const { args, argv } = await this.parse(Auth);
 		const action = args.action;
 		if (action === "export" && argv.length > 1) {
-			throw new CliUsageError(`Unexpected argument "${argv[1]}". Usage: omp auth export`);
+			throw new CliUsageError(t('Unexpected argument "{argument}". Usage: omp auth export', { argument: argv[1] }));
 		}
 		if (action === "import" && !args.file) {
-			throw new CliUsageError("Missing credential file. Usage: omp auth import <file|->");
+			throw new CliUsageError(t("Missing credential file. Usage: omp auth import <file|->"));
 		}
 		if (action === "import" && argv.length > 2) {
-			throw new CliUsageError(`Unexpected argument "${argv[2]}". Usage: omp auth import <file|->`);
+			throw new CliUsageError(
+				t('Unexpected argument "{argument}". Usage: omp auth import <file|->', { argument: argv[2] }),
+			);
 		}
 		if (action === "key" && argv.length > 2) {
-			throw new CliUsageError(`Unexpected argument "${argv[2]}". Usage: omp auth key [<key>|-]`);
+			throw new CliUsageError(
+				t('Unexpected argument "{argument}". Usage: omp auth key [<key>|-]', { argument: argv[2] }),
+			);
 		}
 		// The master key protects this machine's agent.db, broker or not.
 		if (action === "key") {
@@ -262,8 +278,8 @@ export default class Auth extends Command {
 		const broker = await resolveAuthBrokerConfig();
 		if (broker) {
 			process.stderr.write(
-				`${chalk.red(`error: omp uses the auth broker at ${broker.url}; credentials live there, not in this machine's agent.db.`)}\n` +
-					"Run this on the broker host, or disable the broker (`omp config reset auth.broker.url`) first.\n",
+				`${chalk.red(t("error: omp uses the auth broker at {url}; credentials live there, not in this machine's agent.db.", { url: broker.url }))}\n` +
+					`${t("Run this on the broker host, or disable the broker (`omp config reset auth.broker.url`) first.")}\n`,
 			);
 			process.exitCode = 1;
 			return;
@@ -280,7 +296,7 @@ export default class Auth extends Command {
 			const oauthCount = data.credentials.filter(entry => entry.credential.type === "oauth").length;
 			if (oauthCount > 0) {
 				process.stderr.write(
-					`${chalk.yellow(`warning: this output holds live secrets, including ${oauthCount} OAuth refresh token(s). Providers that rotate refresh tokens on use accept only the newest one: once the importing machine refreshes, this machine may be signed out of those accounts.`)}\n`,
+					`${chalk.yellow(t("warning: this output holds live secrets, including {count} OAuth refresh token(s). Providers that rotate refresh tokens on use accept only the newest one: once the importing machine refreshes, this machine may be signed out of those accounts.", { count: oauthCount }))}\n`,
 				);
 			}
 			process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
@@ -293,7 +309,7 @@ export default class Auth extends Command {
 			text = file === "-" ? await Bun.stdin.text() : await Bun.file(file).text();
 		} catch (error) {
 			if (!isEnoent(error)) throw error;
-			process.stderr.write(`${chalk.red(`error: credential file not found: ${file}`)}\n`);
+			process.stderr.write(`${chalk.red(t("error: credential file not found: {file}", { file }))}\n`);
 			process.exitCode = 1;
 			return;
 		}
@@ -302,7 +318,7 @@ export default class Auth extends Command {
 			data = parseAuthExport(text, file === "-" ? "stdin" : file);
 		} catch (error) {
 			if (!(error instanceof AuthTransferError)) throw error;
-			process.stderr.write(`${chalk.red(`error: ${error.message}`)}\n`);
+			process.stderr.write(`${chalk.red(t("error: {error}", { error: error.message }))}\n`);
 			process.exitCode = 1;
 			return;
 		}
@@ -311,8 +327,8 @@ export default class Auth extends Command {
 			const summary = await importAuthCredentials(store, data);
 			process.stderr.write(
 				summary.imported === 0
-					? "No credentials to import.\n"
-					: `Imported ${summary.imported} credential(s) for ${summary.providers.join(", ")}.\n`,
+					? `${t("No credentials to import.")}\n`
+					: `${t("Imported {count} credential(s) for {providers}.", { count: summary.imported, providers: summary.providers.join(", ") })}\n`,
 			);
 		} finally {
 			store.close();

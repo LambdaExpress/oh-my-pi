@@ -47,7 +47,8 @@ function parseSshAddArgs(rest: string): ParsedSshAddArgs | { error: string } {
 								? "password"
 								: undefined;
 		if (field) {
-			if (!value || (field === "proxyJump" && !value.trim())) return { error: t(`Missing value for ${arg}.`) };
+			if (!value || (field === "proxyJump" && !value.trim()))
+				return { error: t("Missing value for {option}.", { option: arg }) };
 			options[field] = field === "proxyJump" ? value.trim() : value;
 		} else if (arg === "--port") {
 			if (!value) return { error: t("Missing value for --port.") };

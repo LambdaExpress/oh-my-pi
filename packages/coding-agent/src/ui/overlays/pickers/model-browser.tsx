@@ -47,7 +47,7 @@ import {
 /** Detail chips as spans: the current mark, then each held role (auto-selected ones hollow and dim). */
 export function roleChipSpans(current: boolean, roles: readonly RoleChip[]): TspSpan[] {
 	const spans: TspSpan[] = [];
-	if (current) spans.push({ s: "success", t: `${glyph("status.enabled")} current` });
+	if (current) spans.push({ s: "success", t: `${glyph("status.enabled")} ${t("current")}` });
 	for (const role of roles) {
 		if (spans.length > 0) spans.push({ s: "dim", t: " · " });
 		spans.push(
@@ -91,7 +91,9 @@ function ModelItem(props: { browser: ModelBrowserState; item: ModelBrowserItem }
 			value={() => [{ s: "dim", t: metrics() }]}
 			detail={() => {
 				const over = row().overContext;
-				return over ? [{ s: "warning", t: `${glyph("status.disabled")} context>${over}` }] : undefined;
+				return over
+					? [{ s: "warning", t: `${glyph("status.disabled")} ${t("context>{limit}", { limit: over })}` }]
+					: undefined;
 			}}
 			tone={() => (row().overContext ? "muted" : undefined)}
 		/>
@@ -106,9 +108,9 @@ function detailChildren(browser: ModelBrowserState): JSXNode[] {
 	const children: JSXNode[] = [
 		<row gap="sm" align="center" wrap>
 			<text spans={[{ s: "strong", t: model.name }]} />
-			{model.isNew ? <badge text="new" tone="accent" /> : null}
-			{model.isBeta ? <badge text="beta" tone="warning" /> : null}
-			{model.isRecommended ? <badge text="recommended" tone="success" /> : null}
+			{model.isNew ? <badge text={() => t("new")} tone="accent" /> : null}
+			{model.isBeta ? <badge text={() => t("beta")} tone="warning" /> : null}
+			{model.isRecommended ? <badge text={() => t("recommended")} tone="success" /> : null}
 		</row>,
 		<text
 			spans={[{ s: "muted", t: browser.detailFacts(selected, { badges: false, description: false }).join(" · ") }]}
@@ -118,7 +120,7 @@ function detailChildren(browser: ModelBrowserState): JSXNode[] {
 	const description = flatDescription(model.description);
 	if (description) children.push(<text spans={[{ s: "dim", t: description }]} wrap="word" lines={2} />);
 	if (browser.isOverContext(selected)) {
-		const warning = `${glyph("status.disabled")} context ${tokenCount(browser.contextTokens)} exceeds ${tokenCount(model.contextWindow ?? 0)} limit · compacts with current model, then switches`;
+		const warning = `${glyph("status.disabled")} ${t("context {context} exceeds {limit} limit · compacts with current model, then switches", { context: tokenCount(browser.contextTokens), limit: tokenCount(model.contextWindow ?? 0) })}`;
 		children.push(<text spans={[{ s: "warning", t: warning }]} wrap="word" />);
 	} else {
 		const chips = roleChipSpans(selected.selector === browser.currentSelector, browser.roleChips(model));
@@ -155,7 +157,7 @@ export function ModelBrowser(props: { browser: ModelBrowserState }): JSXNode {
 					if (browser.visible.length > 0) return undefined;
 					const text =
 						browser.emptyNote?.trim() ||
-						(browser.query.trim() ? "No matching models" : "No models available in this scope");
+						t(browser.query.trim() ? "No matching models" : "No models available in this scope");
 					return [{ s: "muted", t: text }];
 				}}
 				virtual
@@ -179,7 +181,7 @@ function roleBadge(browser: ModelBrowserState, role: string, assignment: RoleAss
 	const info = browser.source.getRoleInfo(role);
 	const level =
 		assignment && assignment.thinkingLevel !== ThinkingLevel.Inherit
-			? getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label
+			? t(getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label)
 			: undefined;
 	return (
 		<badge
@@ -258,9 +260,9 @@ export function modelPreview(
 	if (measured) {
 		speed.push(`${formatTps(measured.perf.tps).replace("t/s", " t/s")}${measured.tier ? ` ${measured.tier}` : ""}`);
 		if (measured.perf.ttftMs !== null) speed.push(`${formatTtft(measured.perf.ttftMs).replace("s", " s")} TTFT`);
-		speed.push(`${measured.perf.samples} ${measured.perf.samples === 1 ? "sample" : "samples"}`);
+		speed.push(`${measured.perf.samples} ${t(measured.perf.samples === 1 ? "sample" : "samples")}`);
 	} else if (model.tps != null && Number.isFinite(model.tps) && model.tps > 0) {
-		speed.push(`~${formatTps(model.tps).replace("t/s", " t/s")} (catalog)`);
+		speed.push(`~${formatTps(model.tps).replace("t/s", " t/s")} ${t("(catalog)")}`);
 	}
 	const facts: { k: TspText; v: TspText }[] = [];
 	const fact = (k: string, v: string | undefined): void => {
@@ -271,13 +273,16 @@ export function modelPreview(
 	if (compaction) {
 		const value =
 			compaction.tokens === undefined
-				? "off"
+				? t("off")
 				: `${compaction.tokens.toLocaleString("en-US")}${compaction.basis !== undefined ? ` · ${compaction.basis}` : ""}`;
 		facts.push({
 			k: [{ s: "muted", t: t("Compacts at") }],
 			v: [
 				{ s: "mono", t: value },
-				{ s: "dim", t: ` · ${compaction.source}` },
+				{
+					s: "dim",
+					t: ` · ${compaction.source === "global" || compaction.source === "default" ? t(compaction.source) : compaction.source}`,
+				},
 			],
 		});
 	}

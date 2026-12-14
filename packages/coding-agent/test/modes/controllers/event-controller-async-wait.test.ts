@@ -21,6 +21,7 @@ import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { setLocale } from "../../../src/i18n";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
 import {
 	AGENT_START,
@@ -39,7 +40,7 @@ beforeEach(() => {
 const yieldedPause = () => agentPause(true, [assistantMessage()]);
 
 /** Stub session paused on outside work; `cancel(id)` drops one job without a wake, `end()` closes the run. */
-function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
+function makeAwaitingContext(jobIds: readonly string[], agentIds: readonly string[] = []) {
 	const jobs = [...jobIds];
 	let runActive = true;
 	let streaming = false;
@@ -96,6 +97,30 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 }
 
 describe("EventController — run paused on outside work", () => {
+	it.each([{ jobs: ["bg_1"] }, { jobs: ["bg_1", "bg_2", "bg_3", "bg_4", "bg_5"] }])(
+		"localizes a waiting job list while preserving its identifiers and omitted count: $jobs",
+		async ({ jobs }) => {
+			setLocale("zh-CN");
+			try {
+				const { controller, rowLabel } = makeAwaitingContext(jobs, ["Scout"]);
+				await controller.handleEvent(yieldedPause());
+				const label = rowLabel();
+				for (const id of [...jobs.slice(0, 3), "Scout"]) expect(label).toContain(id);
+				expect(label).toContain("后台任务");
+				expect(label).not.toContain("Waiting for");
+				if (jobs.length > 3) {
+					expect(label).toContain("+2");
+					expect(label).not.toContain("bg_4");
+				}
+				setLocale("en");
+				expect(rowLabel()).toContain("Waiting for");
+				expect(rowLabel()).toContain("Scout");
+			} finally {
+				setLocale(null);
+			}
+		},
+	);
+
 	it("keeps program status working and names the awaited jobs and agents, then hands the row back to a woken loop", async () => {
 		const { ctx, controller, emit, wake, rowLabel, setWorkingMessage } = makeAwaitingContext(
 			["bg_1", "bg_2"],

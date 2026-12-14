@@ -61,7 +61,7 @@ export default class Gc extends Command {
 			progress: process.stderr,
 		};
 		if (!flags.apply && process.stderr.isTTY) {
-			process.stderr.write("Dry run: nothing will be changed. Pass --apply to apply.\n");
+			process.stderr.write(`${t("Dry run: nothing will be changed. Pass --apply to apply.")}\n`);
 		}
 		const result = await runGcCommand(cmd);
 		const errors = collectGcErrors(result);

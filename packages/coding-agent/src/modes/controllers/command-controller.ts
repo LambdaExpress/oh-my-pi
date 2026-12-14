@@ -471,7 +471,7 @@ export class CommandController {
 		try {
 			const formatted = this.ctx.session.formatSessionAsText();
 			if (!formatted) {
-				this.ctx.showError("No messages to dump yet.");
+				this.ctx.showError(t("No messages to dump yet."));
 				return;
 			}
 			// Build the LLM request JSON sidecar first so its path (and a
@@ -512,14 +512,16 @@ export class CommandController {
 		try {
 			const archive = await write();
 			if (!archive) {
-				this.ctx.showError("No messages to dump yet.");
+				this.ctx.showError(t("No messages to dump yet."));
 				return;
 			}
 			await copyToClipboard(archive.path);
-			this.ctx.showStatus([...formatDumpArchiveReport(archive), "Archive path copied to clipboard"].join("\n"));
+			this.ctx.showStatus([...formatDumpArchiveReport(archive), t("Archive path copied to clipboard")].join("\n"));
 		} catch (error: unknown) {
 			this.ctx.showError(
-				`Failed to write session dump: ${error instanceof Error ? error.message : "Unknown error"}`,
+				t("Failed to write session dump: {error}", {
+					error: error instanceof Error ? error.message : t("Unknown error"),
+				}),
 			);
 		}
 	}
@@ -559,7 +561,7 @@ export class CommandController {
 			}
 			const rendered = renderedLines.join("\n").trimEnd();
 			if (!rendered) {
-				this.ctx.showError("No messages to dump yet.");
+				this.ctx.showError(t("No messages to dump yet."));
 				return;
 			}
 			const tmpPath = path.join(os.tmpdir(), `${Snowflake.next()}-tmp.txt`);
@@ -1035,7 +1037,7 @@ export class CommandController {
 			if (!provider.fetchUsageReports) {
 				const sessionAiu = this.ctx.session.getSessionStats().aiu;
 				if (sessionAiu) this.ctx.showUsageDashboard([], sessionAiu);
-				else this.ctx.showWarning("Usage reporting is not configured for this session.");
+				else this.ctx.showWarning(t("Usage reporting is not configured for this session."));
 				return;
 			}
 			try {
@@ -1129,7 +1131,7 @@ export class CommandController {
 		if (epoch !== this.#reportEpoch || session !== this.ctx.session) return;
 		const breakdown = computeSessionContextBreakdown(session, snapcompact);
 		if (!(breakdown.contextWindow > 0) || !Number.isFinite(breakdown.contextWindow)) {
-			this.ctx.showWarning("Context usage is unavailable: the model's context window is unknown or invalid.");
+			this.ctx.showWarning(t("Context usage is unavailable: the model's context window is unknown or invalid."));
 			return;
 		}
 		const data = buildSessionContextView(session, breakdown);
@@ -1327,7 +1329,7 @@ export class CommandController {
 			const response = await client.listMentalModels(state.bankId, { detail: "metadata" });
 			const items = response.items ?? [];
 			if (items.length === 0) {
-				this.ctx.showStatus(`No mental models on bank ${state.bankId}.`);
+				this.ctx.showStatus(t("No mental models on bank {bank}.", { bank: state.bankId }));
 				return;
 			}
 			const lines = items
@@ -1346,7 +1348,7 @@ export class CommandController {
 		try {
 			const model = await state.client.getMentalModel(state.bankId, id, { detail: "content" });
 			if (!model) {
-				this.ctx.showError(`Mental model not found: ${id}`);
+				this.ctx.showError(t("Mental model not found: {id}", { id }));
 				return;
 			}
 			const tags = model.tags && model.tags.length > 0 ? t("\n_tags: {tags}_", { tags: model.tags.join(", ") }) : "";
@@ -1441,7 +1443,7 @@ export class CommandController {
 				state.client.getMentalModelHistory(state.bankId, id),
 			]);
 			if (!model) {
-				this.ctx.showError(`Mental model not found: ${id}`);
+				this.ctx.showError(t("Mental model not found: {id}", { id }));
 				return;
 			}
 			if (history.length === 0) {
@@ -1535,7 +1537,7 @@ export class CommandController {
 		try {
 			const removed = await state.client.deleteMentalModel(state.bankId, id);
 			if (!removed) {
-				this.ctx.showError(`Mental model not found: ${id}`);
+				this.ctx.showError(t("Mental model not found: {id}", { id }));
 				return;
 			}
 			// Drop the cached snippet so the closing tag does not silently keep
@@ -1664,8 +1666,11 @@ export class CommandController {
 		this.ctx.present(() =>
 			successLineView(
 				previousSessionId
-					? `Session forked · return to original: ${resumeCommand(previousSessionId)} or /resume ${previousSessionId}`
-					: `Session forked`,
+					? t("Session forked · return to original: {command} or /resume {id}", {
+							command: resumeCommand(previousSessionId),
+							id: previousSessionId,
+						})
+					: t("Session forked"),
 			),
 		);
 	}
@@ -1678,7 +1683,7 @@ export class CommandController {
 		const tern = classified === null ? resolveTernPane(environment) : null;
 		if (tern) {
 			const refusal = await this.#forkIntoTern(tern, placement);
-			if (refusal !== undefined) this.ctx.showError(`Tern could not open the fork: ${refusal}`);
+			if (refusal !== undefined) this.ctx.showError(t("Tern could not open the fork: {error}", { error: refusal }));
 			return;
 		}
 		const multiplexer = detectTerminalLaunchMultiplexer(environment, classified);
@@ -1690,33 +1695,41 @@ export class CommandController {
 
 		if (this.ctx.session.isStreaming) {
 			const confirmed = await this.ctx.showHookConfirm(
-				"Fork while a response is running?",
-				"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
+				t("Fork while a response is running?"),
+				t(
+					"The child may not include the partial response. Continue opening a fork? The current session will keep running here.",
+				),
 			);
 			if (!confirmed) return;
 		}
 
 		const initialSessionFile = this.ctx.sessionManager.getSessionFile();
 		if (!initialSessionFile) {
-			this.ctx.showError("Cannot open a fork in another terminal: the current session has not been persisted yet.");
+			this.ctx.showError(
+				t("Cannot open a fork in another terminal: the current session has not been persisted yet."),
+			);
 			return;
 		}
 
 		const childArgs = restartArgv(dependencies.argv(), FORK_LAUNCH_OVERRIDES);
 		if (hasForkApiKeyOverride(childArgs)) {
 			this.ctx.showError(
-				"Cannot open a fork in another terminal when --api-key was supplied at startup; the key cannot be forwarded without exposing it in the multiplexer command. Configure provider credentials in the auth store and retry.",
+				t(
+					"Cannot open a fork in another terminal when --api-key was supplied at startup; the key cannot be forwarded without exposing it in the multiplexer command. Configure provider credentials in the auth store and retry.",
+				),
 			);
 			return;
 		}
 		const shellGrammar = placementInfo.shellGrammar;
 		if (shellGrammar === "posix") {
 			const confirmed = await this.ctx.showHookConfirm(
-				"Confirm destination shell compatibility",
-				"This fork command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.",
+				t("Confirm destination shell compatibility"),
+				t(
+					"This fork command uses POSIX shell syntax. Continue only if the destination's configured interactive shell accepts POSIX syntax; this cannot be inferred from the current terminal.",
+				),
 			);
 			if (!confirmed) {
-				this.ctx.showWarning("Fork cancelled: POSIX shell compatibility was not confirmed for the destination.");
+				this.ctx.showWarning(t("Fork cancelled: POSIX shell compatibility was not confirmed for the destination."));
 				return;
 			}
 		}
@@ -1726,20 +1739,22 @@ export class CommandController {
 			saved = await this.#saveForFork();
 		} catch (error) {
 			logger.error("Failed to flush the session before opening a terminal fork", { error });
-			this.ctx.showError("Cannot open a fork in another terminal: failed to save the current session.");
+			this.ctx.showError(t("Cannot open a fork in another terminal: failed to save the current session."));
 			return;
 		}
 
 		const sessionFile = this.ctx.sessionManager.getSessionFile();
 		if (!saved || !sessionFile) {
-			this.ctx.showError("Cannot open a fork in another terminal: the current session is no longer persisted.");
+			this.ctx.showError(t("Cannot open a fork in another terminal: the current session is no longer persisted."));
 			return;
 		}
 		const sourceSessionFile = path.resolve(sessionFile);
 		try {
 			await fs.access(sourceSessionFile);
 		} catch {
-			this.ctx.showError("Cannot open a fork in another terminal: the persisted session transcript is unavailable.");
+			this.ctx.showError(
+				t("Cannot open a fork in another terminal: the persisted session transcript is unavailable."),
+			);
 			return;
 		}
 
@@ -1791,19 +1806,30 @@ export class CommandController {
 			const result = await dependencies.launchTerminal(launchPlan.request);
 			if (result.warning) {
 				this.ctx.showWarning(
-					`Opened a fork in ${placementInfo.displayName}, but ${result.warning} This session continues here.`,
+					t("Opened a fork in {terminal}, but {warning} This session continues here.", {
+						terminal: placementInfo.displayName,
+						warning: result.warning,
+					}),
 				);
 				return;
 			}
 			this.ctx.showStatus(
-				`Opened a fork in ${placementInfo.displayName} (${placementInfo.placementLabel}); this session continues here.`,
+				t("Opened a fork in {terminal} ({placement}); this session continues here.", {
+					terminal: placementInfo.displayName,
+					placement: placementInfo.placementLabel,
+				}),
 			);
 		} catch (error) {
 			logger.error("Failed to open a terminal fork", { multiplexer, error });
 			this.ctx.showError(
 				error instanceof TerminalLaunchError
-					? `Could not open a fork in ${placementInfo.displayName}: ${error.message}`
-					: `Could not open a fork in ${placementInfo.displayName}. See logs for details.`,
+					? t("Could not open a fork in {terminal}: {error}", {
+							terminal: placementInfo.displayName,
+							error: error.message,
+						})
+					: t("Could not open a fork in {terminal}. See logs for details.", {
+							terminal: placementInfo.displayName,
+						}),
 			);
 		}
 	}
@@ -1838,8 +1864,8 @@ export class CommandController {
 				logger.debug("Tern unreachable for /fork", { error: message });
 				return message;
 			}
-			if (!client.supports("fork")) return "this Tern build cannot open forks; update Tern";
-			if (!(await this.#saveForFork())) return "the current session is not persisted";
+			if (!client.supports("fork")) return t("this Tern build cannot open forks; update Tern");
+			if (!(await this.#saveForFork())) return t("the current session is not persisted");
 			try {
 				forked = await client.fork(
 					placement === "window" ? { block: tern.pane, tab: true } : { block: tern.pane },
@@ -1853,7 +1879,9 @@ export class CommandController {
 					return error.message;
 				}
 				this.ctx.showError(
-					`Tern did not confirm the fork: ${error instanceof Error ? error.message : String(error)}`,
+					t("Tern did not confirm the fork: {error}", {
+						error: error instanceof Error ? error.message : String(error),
+					}),
 				);
 				return undefined;
 			}
@@ -1861,10 +1889,12 @@ export class CommandController {
 			client.close();
 		}
 		const notes: string[] = [];
-		if (placement === "window" && forked.tab === undefined) notes.push("this Tern opens forks only in panes");
-		if (this.ctx.session.isStreaming) notes.push("the running response continues here, not in the fork");
-		const where = forked.tab === undefined ? "pane" : "tab";
-		this.ctx.present(() => successLineView([`Session forked into a new ${where}`, ...notes].join(" · ")));
+		if (placement === "window" && forked.tab === undefined) notes.push(t("this Tern opens forks only in panes"));
+		if (this.ctx.session.isStreaming) notes.push(t("the running response continues here, not in the fork"));
+		const where = forked.tab === undefined ? t("pane") : t("tab");
+		this.ctx.present(() =>
+			successLineView([t("Session forked into a new {placement}", { placement: where }), ...notes].join(" · ")),
+		);
 		return undefined;
 	}
 
@@ -2208,7 +2238,9 @@ export class CommandController {
 			}
 		} catch (error) {
 			run.setComplete(undefined, false);
-			this.ctx.showError(`Bash command failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+			this.ctx.showError(
+				t("Bash command failed: {error}", { error: error instanceof Error ? error.message : t("Unknown error") }),
+			);
 		} finally {
 			finished = true;
 			detachInput?.();
@@ -2287,7 +2319,11 @@ export class CommandController {
 			});
 		} catch (error) {
 			run.setComplete(undefined, false);
-			this.ctx.showError(`Python execution failed: ${error instanceof Error ? error.message : "Unknown error"}`);
+			this.ctx.showError(
+				t("Python execution failed: {error}", {
+					error: error instanceof Error ? error.message : t("Unknown error"),
+				}),
+			);
 		}
 
 		if (this.ctx.pythonRun === run) this.ctx.pythonRun = undefined;
@@ -2389,7 +2425,7 @@ export class CommandController {
 		this.ctx.updatePendingMessagesDisplay();
 		if (session.isCompacting) {
 			// Another pass (auto, or an extension's `ctx.compact()`) already compacts.
-			this.ctx.showStatus("Skipped queued compaction: context is already compacting");
+			this.ctx.showStatus(t("Skipped queued compaction: context is already compacting"));
 			while (session.isCompacting) {
 				await Bun.sleep(10);
 			}
@@ -2434,7 +2470,9 @@ export class CommandController {
 			(result.interruptedThinkingNotesDropped ?? 0);
 		if (dropped === 0) {
 			// Replayed thinking was left in place: nothing to rebuild, but say so.
-			this.ctx.showStatus((result.thinkingBlocksKept ?? 0) > 0 ? formatShakeSummary(result) : "Nothing to shake.");
+			this.ctx.showStatus(
+				(result.thinkingBlocksKept ?? 0) > 0 ? formatShakeSummary(result) : t("Nothing to shake."),
+			);
 			return;
 		}
 		this.ctx.rebuildChatFromMessages();
@@ -2466,15 +2504,20 @@ export class CommandController {
 			// another view is focused).
 			(!background && this.ctx.eventController.compactionWorkingSpec(session)?.kind === "maintenance")
 		) {
-			this.ctx.showWarning("Context compaction is already in progress");
+			this.ctx.showWarning(t("Context compaction is already in progress"));
 			return "failed";
 		}
 		const sessionId = background ? this.ctx.sessionManager.getSessionId() : undefined;
 		const inView = () =>
 			this.ctx.viewSession === session && (!background || this.ctx.sessionManager.getSessionId() === sessionId);
 
-		const verb = isAuto ? "Auto-compacting context" : "Compacting context";
-		const label = background ? `${verb} in the background` : verb;
+		const label = background
+			? isAuto
+				? t("Auto-compacting context in the background")
+				: t("Compacting context in the background")
+			: isAuto
+				? t("Auto-compacting context")
+				: t("Compacting context");
 		const startedAt = Date.now();
 		let manualSpec: WorkingSpec | undefined;
 		if (background) {
@@ -2514,7 +2557,7 @@ export class CommandController {
 			if (inView()) {
 				this.ctx.rebuildChatFromMessages();
 				this.ctx.statusLine.refresh();
-				if (background) this.ctx.showStatus("Compaction complete");
+				if (background) this.ctx.showStatus(t("Compaction complete"));
 				// Rebuilding resets the transcript's emission ledger. Clear terminal
 				// scrollback before re-emitting its blocks (#12140).
 				this.ctx.shell.host?.replayHistory({ preserveDock: true });
@@ -2525,12 +2568,12 @@ export class CommandController {
 				if (inView()) this.ctx.showWarning(error.message);
 			} else if (error instanceof CompactionCancelledError) {
 				outcome = "cancelled";
-				if (inView()) this.ctx.showError("Compaction cancelled");
+				if (inView()) this.ctx.showError(t("Compaction cancelled"));
 			} else {
 				outcome = "failed";
 				const message = error instanceof Error ? error.message : String(error);
 				logger.error("Compaction failed", { error: message });
-				if (inView()) this.ctx.showError(`Compaction failed: ${message}`);
+				if (inView()) this.ctx.showError(t("Compaction failed: {error}", { error: message }));
 			}
 		}
 		// A plan approval may switch models before queued input can dispatch.

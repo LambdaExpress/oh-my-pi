@@ -23,6 +23,8 @@
 
 ### Fixed
 
+- Fixed settings-menu action hints remaining in English when the host uses a localized interface.
+- Restored elapsed time in terminal working rows even when shimmer or motion is disabled.
 - Fixed historical collapsed-run summaries reappearing among resumed tool output after terminal history replays; settled summary prefixes now retain their original order across redraws and width changes.
 - Fixed streamed text being reordered at multibyte inline-head boundaries, corrupting long JSONL output and full-output artifacts.
 - Fixed overflowing running tool cards repeatedly appending their headers and preview fragments to terminal history as loading animations or partial results update.

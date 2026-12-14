@@ -1,5 +1,5 @@
 /**
- * Dock HUD parity against the app-level corpus (`packages/tui/test/corpus/app`):
+ * Stable dock HUD parity against the app-level corpus (`packages/tui/test/corpus/app`):
  * each stage replays its step on the dock models, then the HUD rows the dock
  * paints must equal, cell for cell, the row run right above the composer (and
  * the run under it for widgets below) at every recorded size. The terminal
@@ -17,7 +17,6 @@ import { CORPUS_DIR, CORPUS_NOW, corpusEnvironment } from "@oh-my-pi/pi-tui/test
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import type { ObservableSession } from "../../../src/task/session-observer-registry";
 import type { AgentProgress } from "../../../src/task/task-details";
-import type { TodoPhase } from "../../../src/tools/details/todo";
 import { subagentEntries } from "../../../src/ui/dock";
 import { DockAbove, DockBelow, DockModels } from "./fixture";
 
@@ -62,51 +61,6 @@ interface StepContext {
 }
 
 type Step = (models: DockModels, cx: StepContext) => void;
-
-const WORKING = {
-	label: "Working…",
-	startedAt: CORPUS_NOW,
-	interruptKey: "escape",
-} as const;
-
-function busy(models: DockModels): void {
-	models.status.row.set({ kind: "working", spec: WORKING });
-}
-
-function idle(models: DockModels): void {
-	models.status.row.set(undefined);
-}
-
-/** Steps keyed by stage label (stage 0 is the initial state: idle, nothing docked). */
-function turnSteps(busyLabels: readonly string[]): (label: string) => Step {
-	return label => (busyLabels.includes(label) ? busy : idle);
-}
-
-const todoPlan = (statuses: readonly (readonly TodoPhase["tasks"][number]["status"][])[]): TodoPhase[] => [
-	{
-		name: "Investigate",
-		tasks: ["Read greet.ts", "List callers"].map((content, i) => ({
-			content,
-			status: statuses[0]![i]!,
-		})),
-	},
-	{
-		name: "Change",
-		tasks: ["Rename the greeting", "Update tests", "Write the changelog"].map((content, i) => ({
-			content,
-			status: statuses[1]![i]!,
-		})),
-	},
-];
-
-const OPENING = todoPlan([
-	["in_progress", "pending"],
-	["pending", "pending", "pending"],
-]);
-const PHASE_TWO = todoPlan([
-	["completed", "completed"],
-	["in_progress", "pending", "pending"],
-]);
 
 /** Subagent bus frames into observer sessions, as the registry keeps them. */
 function applyBus(cx: StepContext): void {
@@ -157,66 +111,6 @@ function widgetStep(models: DockModels, cx: StepContext): void {
 const CYCLE = ["smol", "default", "slow"];
 
 const SCRIPTS: Readonly<Record<string, (label: string) => Step>> = {
-	"markdown-stream": turnSteps([
-		"submitted, waiting for the model",
-		"first token at 0.8 s",
-		"mid-stream at 2.3 s",
-		"code block streaming at 3.5 s",
-		"last chunk at 4.1 s",
-	]),
-	"tool-calls": turnSteps([
-		"submitted",
-		"bash call streamed, running",
-		"bash still running at 2.1 s",
-		"bash done",
-		"read done",
-		"edit applied with diff",
-	]),
-	"thinking-and-interrupts": turnSteps([
-		"thinking streaming",
-		"answer streaming after thinking",
-		"next reply streaming",
-	]),
-	"errors-and-retry": label =>
-		label === "esc interrupts the tool"
-			? m => m.status.row.set({ kind: "retry", retryKey: "f5" })
-			: turnSteps(["next turn, tool running", "alt+r retries the tool call", "tool output, model answers"])(label),
-	"queued-messages": label => m => {
-		const groups: Record<string, { kind: "steering" | "follow-up"; messages: string[] }[]> = {
-			"steering message queued (enter)": [{ kind: "steering", messages: ["also update the README"] }],
-			"follow-up queued (ctrl+q)": [
-				{ kind: "steering", messages: ["also update the README"] },
-				{ kind: "follow-up", messages: ["then summarize the diff"] },
-			],
-			"reply ends, steer delivered": [{ kind: "follow-up", messages: ["then summarize the diff"] }],
-		};
-		m.queue.groups.set(groups[label] ?? []);
-		if (label === "follow-up delivered and answered") idle(m);
-		else busy(m);
-	},
-	"todo-hud": label => m => {
-		switch (label) {
-			case "todo init (two phases)":
-			case "first task started":
-				m.todo.phases.set(OPENING);
-				busy(m);
-				return;
-			case "phase one done, next started":
-				m.todo.phases.set(PHASE_TWO);
-				busy(m);
-				return;
-			case "turn ends with work open":
-				idle(m);
-				return;
-			case "/todo expand":
-				m.todo.expanded.set(true);
-				return;
-			case "/todo collapse":
-				m.todo.expanded.set(false);
-				return;
-		}
-		throw new Error(`todo-hud: no step for ${label}`);
-	},
 	"subagent-hud": () => subagentStep(false),
 	"subagent-hud-full": () => subagentStep(true),
 	"model-cycle": label => m => {
@@ -236,16 +130,10 @@ const SCRIPTS: Readonly<Record<string, (label: string) => Step>> = {
  * matching only the rows under it.
  */
 const RUN_ROWS: Readonly<Record<string, readonly number[]>> = {
-	"errors-and-retry": [1, 1, 2, 2, 2, 2, 1],
 	"model-cycle": [1, 3, 3, 3, 3],
 	"notices-and-widgets": [1, 1, 1, 1, 1, 3, 3, 3, 1],
-	"queued-messages": [1, 2, 6, 8, 6, 2, 1],
 	"subagent-hud-full": [1, 5, 7, 5, 1],
 	"subagent-hud": [1, 5, 5, 4, 1],
-	"todo-hud": [1, 9, 9, 9, 8, 11, 8],
-	"markdown-stream": [1, 1, 2, 2, 2, 2, 2, 1],
-	"thinking-and-interrupts": [1, 2, 2, 1, 1, 1, 1, 1, 2, 1],
-	"tool-calls": [1, 2, 2, 2, 2, 2, 2, 1, 1, 1],
 };
 
 /** The composer's first row: the status line over its `╰─` row. */

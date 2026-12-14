@@ -3,6 +3,7 @@
 import "../../styles/setup";
 import type { SetupScene } from "../types";
 import { ChoiceList, ChoiceModel } from "./choice";
+import { t } from "../../../i18n";
 
 type UpdateMode = "auto" | "notify";
 
@@ -36,10 +37,12 @@ export const updatesScene: SetupScene = {
 				>
 					<text
 						wrap="word"
-						spans={[
+						spans={() => [
 							{
 								s: "muted",
-								t: "Updates install through whatever installed omp: the standalone binary, Homebrew, mise, bun, or npm. Change this later in /settings.",
+								t: t(
+									"Updates install through whatever installed omp: the standalone binary, Homebrew, mise, bun, or npm. Change this later in /settings.",
+								),
 							},
 						]}
 					/>

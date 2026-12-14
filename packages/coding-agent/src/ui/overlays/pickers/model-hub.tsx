@@ -383,7 +383,7 @@ function rolePickerItems(hub: ModelHubState): TspPickerItem[] {
 			const selector = `${assignment.model.provider}/${assignment.model.id}`;
 			facts.model = assignment.autoSelected ? t("auto → {selector}", { selector }) : selector;
 			if (assignment.thinkingLevel !== ThinkingLevel.Inherit)
-				facts.thinking = getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label;
+				facts.thinking = t(getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label);
 		} else facts.model = "—";
 		const stop = cycle.indexOf(row.role);
 		items.push({
@@ -458,7 +458,7 @@ function rolePreview(hub: ModelHubState, row: RolesRow | undefined): JSXNode[] {
 							{ k: [{ s: "muted", t: t("Role") }], v: info.name },
 							{
 								k: [{ s: "muted", t: t("Thinking") }],
-								v: getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label,
+								v: t(getConfiguredThinkingLevelMetadata(assignment.thinkingLevel).label),
 							},
 							{
 								k: [{ s: "muted", t: t("Source") }],
@@ -616,7 +616,10 @@ function hubProps(hub: ModelHubState): TspPickerProps {
 	if (hub.lockedView())
 		return {
 			...base,
-			columns: MODEL_PICKER_COLUMNS,
+			columns: MODEL_PICKER_COLUMNS.map(column => ({
+				...column,
+				head: typeof column.head === "string" ? t(column.head) : column.head,
+			})),
 			...catalogue,
 			order: [],
 			selected: null,

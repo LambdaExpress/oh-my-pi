@@ -1,6 +1,7 @@
 import { emitKeypressEvents, type Key } from "node:readline";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { secretsHelp } from "../cli/command-help";
+import { t } from "../i18n";
 import { isUnsafeSecretName } from "../secrets/detect";
 import { normalizeSecretId } from "../secrets/id";
 import { SecretStoreError, UserSecretStore } from "../secrets/store";
@@ -14,7 +15,7 @@ async function readMaskedSecret(): Promise<string> {
 	const wasRaw = input.isRaw;
 	const { promise, resolve, reject } = Promise.withResolvers<string>();
 	let value = "";
-	const cancel = () => reject(new CliUsageError("Secret entry cancelled."));
+	const cancel = () => reject(new CliUsageError(t("Secret entry cancelled.")));
 	const onKeypress = (text: string | undefined, key: Key) => {
 		if (key.name === "return" || key.name === "enter") {
 			resolve(value);
@@ -33,7 +34,7 @@ async function readMaskedSecret(): Promise<string> {
 		input.on("keypress", onKeypress);
 		input.once("end", cancel);
 		input.once("error", cancel);
-		process.stderr.write("Secret value (input hidden): ");
+		process.stderr.write(t("Secret value (input hidden): "));
 		input.resume();
 		return await promise;
 	} finally {
@@ -62,7 +63,7 @@ export default class Secrets extends Command {
 	async run(): Promise<void> {
 		const { args, flags, argv } = await this.parse(Secrets).catch(() => {
 			// Parse errors can quote unexpected flags. A caller may have passed a value by mistake.
-			throw new CliUsageError(USAGE);
+			throw new CliUsageError(t(USAGE));
 		});
 		const action = args.action ?? "list";
 		const adding = action === "add" || action === "set";
@@ -74,44 +75,45 @@ export default class Secrets extends Command {
 			argv.length !== expectedArgs ||
 			(flags.stdin && !adding)
 		) {
-			throw new CliUsageError(USAGE);
+			throw new CliUsageError(t(USAGE));
 		}
 
 		const id = args.name === undefined ? undefined : normalizeSecretId(args.name);
 		const newId = args.newName === undefined ? undefined : normalizeSecretId(args.newName);
-		if ((action !== "list" && !id) || (renaming && !newId)) throw new CliUsageError("Invalid secret name.");
+		if ((action !== "list" && !id) || (renaming && !newId)) throw new CliUsageError(t("Invalid secret name."));
 
 		let value: string | undefined;
 		if (adding) {
 			if (flags.stdin ? process.stdin.isTTY : !process.stdin.isTTY) {
-				throw new CliUsageError("Use a terminal for hidden input or pipe the value with --stdin.");
+				throw new CliUsageError(t("Use a terminal for hidden input or pipe the value with --stdin."));
 			}
 			value = flags.stdin ? await Bun.stdin.text() : await readMaskedSecret();
-			if (value.length === 0) throw new CliUsageError("A secret value cannot be empty.");
+			if (value.length === 0) throw new CliUsageError(t("A secret value cannot be empty."));
 			if (isUnsafeSecretName(args.name!, value)) {
-				throw new CliUsageError("The name resembles a secret value. Choose a different name.");
+				throw new CliUsageError(t("The name resembles a secret value. Choose a different name."));
 			}
 		}
 
 		const store = await UserSecretStore.open();
 		try {
 			if (action === "list") {
-				process.stdout.write(`${store.encrypted ? "storage: OS keychain" : UNENCRYPTED_NOTICE}\n`);
+				process.stdout.write(`${store.encrypted ? t("storage: OS keychain") : t(UNENCRYPTED_NOTICE)}\n`);
 				for (const row of store.listMeta())
 					process.stdout.write(`${row.id}\t${new Date(row.updatedAt).toISOString()}\n`);
 			} else if (adding) {
 				store.set(id!, value!);
-				if (!store.encrypted) process.stderr.write(`Warning: ${UNENCRYPTED_NOTICE}\n`);
-				process.stdout.write(`Saved @s:${id}\n`);
+				if (!store.encrypted)
+					process.stderr.write(`${t("Warning: {notice}", { notice: t(UNENCRYPTED_NOTICE) })}\n`);
+				process.stdout.write(`${t("Saved @s:{id}", { id })}\n`);
 			} else if (removing) {
-				if (!store.delete(id!)) throw new CliUsageError("Secret not found.");
-				process.stdout.write(`Removed @s:${id}\n`);
+				if (!store.delete(id!)) throw new CliUsageError(t("Secret not found."));
+				process.stdout.write(`${t("Removed @s:{id}", { id })}\n`);
 			} else {
 				if (isUnsafeSecretName(args.newName!, store.get(id!) ?? "")) {
-					throw new CliUsageError("The new name resembles a secret value. Choose a different name.");
+					throw new CliUsageError(t("The new name resembles a secret value. Choose a different name."));
 				}
 				store.rename(id!, newId!);
-				process.stdout.write(`Renamed @s:${id} to @s:${newId}\n`);
+				process.stdout.write(`${t("Renamed @s:{id} to @s:{newId}", { id, newId })}\n`);
 			}
 		} catch (error) {
 			if (error instanceof SecretStoreError) throw new CliUsageError(error.message);

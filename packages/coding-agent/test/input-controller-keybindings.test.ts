@@ -134,6 +134,47 @@ describe("InputController keybinding setup", () => {
 		expect(fn.resetDisplayAfterAppearanceRefresh).toHaveBeenCalledTimes(1);
 	});
 
+	it.each([
+		[false, false],
+		[false, true],
+		[true, false],
+		[true, true],
+	] as const)(
+		"opens jobs while streaming %p and with composer focus %p, without submitting the draft",
+		(streaming, composerFocus) => {
+			const showJobsSheet = vi.fn();
+			const t = wired({ ctx: { showJobsSheet }, session: { isStreaming: streaming } });
+			t.editor.setText("unsent jobs draft");
+			if (!composerFocus) t.setFocused(fakeNode("list"));
+			expect(t.press("alt+j")).toBe(composerFocus ? "composer" : "global");
+			expect(showJobsSheet).toHaveBeenCalledTimes(1);
+			expect(t.editor.text()).toBe("unsent jobs draft");
+			expect(t.session.prompt).not.toHaveBeenCalled();
+			expect(t.session.abort).not.toHaveBeenCalled();
+		},
+	);
+
+	it("respects remapped and disabled jobs keys, leaving covering dialogs in control", () => {
+		const showJobsSheet = vi.fn();
+		const t = wired({ ctx: { showJobsSheet } });
+		t.setKeys({ "app.jobs.show": "alt+k" });
+		t.editor.setText("keep this draft");
+		expect(t.press("alt+j")).toBe("unhandled");
+		expect(t.press("alt+k")).toBe("composer");
+		t.setFocused(fakeNode("list"));
+		t.setOverlayVisible(true);
+		expect(t.press("alt+k")).toBe("unhandled");
+		t.setOverlayVisible(false);
+		expect(t.press("alt+k", { kind: "release" })).toBe("unhandled");
+		expect(t.press("alt+k")).toBe("global");
+		t.setKeys({ "app.jobs.show": [] });
+		t.setFocused(t.editor.field);
+		expect(t.press("alt+k")).toBe("unhandled");
+		expect(t.press("alt+j")).toBe("unhandled");
+		expect(showJobsSheet).toHaveBeenCalledTimes(2);
+		expect(t.editor.text()).toBe("keep this draft");
+	});
+
 	it("enters Python mode once whitespace follows a typed sigil, but not for pasted shell prompts", () => {
 		const { ctx, editor } = wired();
 		for (const draft of ["$", "$H", "$$", "$$a", "$ cd ~/project && sudo ./build.sh 2>&1 | tail -4"]) {

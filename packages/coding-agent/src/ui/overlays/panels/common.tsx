@@ -18,6 +18,7 @@ import {
 import { nodeState, type WidgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
 import type { TspMark, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { findNode } from "../../node-tree";
+import { t } from "../../../i18n";
 
 /** What an {@link ActionButton} takes. */
 export interface ActionButtonProps {
@@ -100,9 +101,16 @@ export function EscCloseButton(props: { readonly act?: string; readonly nodeKey?
 	const actions = { click: props.act ?? "close" };
 	return () =>
 		nativeSupports("button") ? (
-			<button key={key} role="omp.btn" keys={["escape"]} actions={actions} title="Close  esc" aria="Close" />
+			<button
+				key={key}
+				role="omp.btn"
+				keys={["escape"]}
+				actions={actions}
+				title={() => t("Close  esc")}
+				aria={() => t("Close")}
+			/>
 		) : (
-			<row key={key} role="omp.btn" align="center" actions={actions} title="Close  esc">
+			<row key={key} role="omp.btn" align="center" actions={actions} title={() => t("Close  esc")}>
 				<kbd keys={["escape"]} />
 			</row>
 		);

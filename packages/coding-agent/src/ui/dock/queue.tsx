@@ -19,6 +19,7 @@ import { richTextToSpans } from "../../atoms";
 import "../styles/dock";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
 import { formatTooltipKey } from "../keys/hints";
+import { t } from "../../i18n";
 
 /** Queued messages under one heading. */
 export interface QueuedMessageGroup {
@@ -52,7 +53,7 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 		const lines = { singleLine: true };
 		const key = model.dequeueKey();
 		const count = groups.reduce((sum, group) => sum + group.messages.length, 0);
-		const title = `Edit  ${formatTooltipKey(key)}`;
+		const title = `${t("Edit")}  ${formatTooltipKey(key)}`;
 		let first = true;
 		const pills: JSXNode[] = [];
 		for (const group of groups) {
@@ -62,7 +63,7 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 				const lead = first && count > 1;
 				first = false;
 				pills.push(
-					<row key={`${label}/${index}`} role="omp.queue.item" align="center" gap="sm" title={label}>
+					<row key={`${label}/${index}`} role="omp.queue.item" align="center" gap="sm" title={() => t(label)}>
 						<icon
 							key="icon"
 							name={group.kind === "steering" ? "send" : "clock"}
@@ -80,8 +81,8 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 						{lead && (
 							<badge
 								key="count"
-								text={`${count} queued`}
-								title={`${count} messages queued`}
+								text={() => t("{count} queued", { count })}
+								title={() => t("{count} messages queued", { count })}
 								role="omp.queue.count"
 							/>
 						)}
@@ -94,7 +95,7 @@ export function QueuedMessages(props: { readonly model: QueueModel }): JSXNode {
 							actions={{ click: "queue.edit" }}
 						>
 							<kbd keys={kbdKeys(key)} />
-							<text text="Edit" />
+							<text text={() => t("Edit")} />
 						</row>
 					</row>,
 				);

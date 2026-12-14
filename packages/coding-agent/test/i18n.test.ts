@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { formatCompactQuota } from "../src/advisor/advisor-config-types";
 import { Settings } from "../src/config/settings";
 import { detectSystemLocale, setLocale, t } from "../src/i18n";
 import { zhCN } from "../src/i18n/locales/zh-CN";
@@ -69,6 +71,42 @@ describe("i18n t()", () => {
 		cfgDisplayLanguage.set(Settings.instance, "zh-CN");
 		setLocale(null);
 		expect(t("Hello")).toBe("你好");
+	});
+});
+
+describe("localized advisor quotas", () => {
+	it("localizes fixed quota text while preserving upstream window, identity and reset labels", () => {
+		const now = Date.parse("2026-01-01T00:00:00Z");
+		const reports: UsageReport[] = [
+			{
+				provider: "quota-provider",
+				fetchedAt: now,
+				limits: [
+					{
+						id: "quota",
+						label: "External quota",
+						scope: { provider: "quota-provider", windowId: "window" },
+						amount: { unit: "percent", usedFraction: 0.25 },
+						window: {
+							id: "window",
+							label: "External window",
+							resetsAt: now + 60_000,
+							resetLabel: "Refresh marker",
+						},
+					},
+				],
+			},
+		];
+		setLocale("en");
+		const english = formatCompactQuota("quota-provider", reports, now);
+		setLocale("zh-CN");
+		const chinese = formatCompactQuota("quota-provider", reports, now);
+		for (const label of ["External window", "External quota", "Refresh marker", "25%"])
+			expect(chinese).toContain(label);
+		expect(chinese).not.toBe(english);
+		expect(chinese).not.toContain("Quota:");
+		expect(chinese).not.toContain("% used");
+		expect(chinese).not.toContain(" in ");
 	});
 });
 

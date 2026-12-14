@@ -15,6 +15,7 @@ import { formatFullOutputReference, type OutputMeta } from "../../tools/output-m
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { NoteText } from "./run";
+import { t } from "../../i18n";
 
 /** Read-of-URL result details. */
 export interface ReadUrlDetails {
@@ -213,26 +214,29 @@ export const readUrlPresenter: ToolPresenter<ReadUrlArgs, ReadUrlDetails> = {
 		const hidden = lines.length - shown.length;
 		const redirected = details.url !== details.finalUrl;
 		const stats = [
-			plain(details.contentType || "unknown"),
+			plain(details.contentType || t("unknown")),
 			details.method ? plain(details.method) : "",
-			`${lines.length} line${lines.length === 1 ? "" : "s"}`,
-			`${body.trim().length} chars`,
-			hidden > 0 ? `… ${hidden} more ${hidden === 1 ? "line" : "lines"}` : "",
+			t(lines.length === 1 ? "{count} line" : "{count} lines", { count: lines.length }),
+			t("{count} chars", { count: body.trim().length }),
+			hidden > 0 ? t(hidden === 1 ? "… {count} more line" : "… {count} more lines", { count: hidden }) : "",
 			...details.notes.map(note => plain(note)),
 		].filter(Boolean);
 		const notice: TspText | undefined = truncated
 			? truncation?.artifactId
-				? `Output truncated · ${formatFullOutputReference(truncation.artifactId)}`
-				: "Output truncated"
+				? `${t("Output truncated")} · ${formatFullOutputReference(truncation.artifactId)}`
+				: t("Output truncated")
 			: undefined;
 		return {
-			head: urlHead(details.finalUrl, redirected ? [`from ${plain(urlDomain(details.url))}`] : []),
+			head: urlHead(
+				details.finalUrl,
+				redirected ? [t("from {domain}", { domain: plain(urlDomain(details.url)) })] : [],
+			),
 			...(truncated ? { tone: "warning" as const } : {}),
 			body: [
 				shown.length > 0 ? (
 					<text spans={[{ t: plain(shown.map(line => line.trimEnd()).join("\n")), s: "dim" }]} wrap="word" />
 				) : (
-					<NoteText text="(no content)" />
+					<NoteText text={t("(no content)")} />
 				),
 				stats.length > 0 && (
 					<text spans={[{ t: stats.join(" · "), s: "muted" }]} wrap="word" role="omp.tool.stats" />

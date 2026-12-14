@@ -659,8 +659,8 @@ export class ModelBrowserState {
 			if (model.isBeta) facts.push(t("beta"));
 			if (model.isRecommended) facts.push(t("recommended"));
 		}
-		if (model.contextWindow) facts.push(`${tokenCount(model.contextWindow)} ctx`);
-		if (model.maxTokens) facts.push(`${tokenCount(model.maxTokens)} out`);
+		if (model.contextWindow) facts.push(`${tokenCount(model.contextWindow)} ${t("ctx")}`);
+		if (model.maxTokens) facts.push(`${tokenCount(model.maxTokens)} ${t("out")}`);
 		facts.push(formatCostDetail(model));
 		if (model.reasoning) facts.push(t("reasoning"));
 		if (model.input.includes("image")) facts.push(t("vision"));
@@ -991,7 +991,10 @@ export class ModelBrowserState {
 		return {
 			query: this.query,
 			cursor: this.cursor,
-			columns: MODEL_PICKER_COLUMNS,
+			columns: MODEL_PICKER_COLUMNS.map(column => ({
+				...column,
+				head: typeof column.head === "string" ? t(column.head) : column.head,
+			})),
 			...catalogue,
 			order: view.order,
 			...(view.hits ? { hits: view.hits } : {}),

@@ -11,6 +11,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { bold } from "@oh-my-pi/pi-tui/theme/theme";
 import { formatStartupChangelogSummary, type StartupChangelogSelection } from "../../../utils/changelog";
 import { AnsiText } from "../ansi-text";
+import { t } from "../../../i18n";
 
 /** The category an expanded changelog keeps folded beside others. */
 const TAIL_CATEGORY = "Fixed";
@@ -36,10 +37,15 @@ export function StartupChangelog(props: {
 		<card
 			role="omp.changelog"
 			icon="newspaper"
-			head="What's New"
-			meta={[selection.latestVersion && `v${selection.latestVersion}`, releases > 1 && `${releases} releases`]
-				.filter(Boolean)
-				.join(" · ")}
+			head={() => t("What's New")}
+			meta={() =>
+				[
+					selection.latestVersion && `v${selection.latestVersion}`,
+					releases > 1 && t("{count} releases", { count: releases }),
+				]
+					.filter(Boolean)
+					.join(" · ")
+			}
 			term={{ notes }}
 		>
 			{groups.length > 0 ? (

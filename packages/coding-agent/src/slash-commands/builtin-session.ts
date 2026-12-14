@@ -86,7 +86,7 @@ function scheduleCancelReply(target: string, scheduler: PromptScheduler): string
 		const count = scheduler.cancelAll();
 		return count === 0
 			? t("No scheduled prompts to cancel.")
-			: t("Cancelled {count} scheduled prompt{s}.", { count, s: count === 1 ? "" : "s" });
+			: t(count === 1 ? "Cancelled {count} scheduled prompt." : "Cancelled {count} scheduled prompts.", { count });
 	}
 	const id = Number(target.replace(/^#/, ""));
 	if (!target || !Number.isSafeInteger(id)) return t("Usage: /schedule cancel <id>|all");
@@ -192,7 +192,9 @@ function jobsKillReply(arg: string, session: AgentSession): SessionCommandReply 
 			message:
 				cancelled === 0
 					? t("No running background jobs to cancel.")
-					: t("Cancelled {count} background job{s}.", { count: cancelled, s: cancelled === 1 ? "" : "s" }),
+					: t(cancelled === 1 ? "Cancelled {count} background job." : "Cancelled {count} background jobs.", {
+							count: cancelled,
+						}),
 		};
 	}
 	const safeTarget = truncateToWidth(sanitizeText(target).replace(/\s+/g, " ").trim(), 60);

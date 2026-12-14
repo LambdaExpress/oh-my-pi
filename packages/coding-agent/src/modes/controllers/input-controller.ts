@@ -438,7 +438,7 @@ export class InputController {
 			if (event.type === "agent_end") turnEnded.abort();
 		});
 		this.ctx
-			.showHookConfirm("Stop current turn?", "This interrupts the agent's running turn.", {
+			.showHookConfirm(t("Stop current turn?"), t("This interrupts the agent's running turn."), {
 				signal: turnEnded.signal,
 			})
 			.then(
@@ -500,7 +500,7 @@ export class InputController {
 		try {
 			return await operation();
 		} catch {
-			this.ctx.showWarning("The paste could not be protected and was not inserted");
+			this.ctx.showWarning(t("The paste could not be protected and was not inserted"));
 			return undefined;
 		} finally {
 			if (--this.#secretPastes === 0) this.#replayHeldInput();
@@ -516,6 +516,8 @@ export class InputController {
 		const decided = new Map<string, Extract<RichTextAtom, { type: "secret" }> | undefined>();
 		const activeIds = new Set(session.obfuscator?.getNamedSecrets().map(entry => entry.id));
 		const total = new Set(spans.map(span => span.value)).size;
+		const saveOption = t(PASTED_SECRET_SAVE);
+		const plainOption = t(PASTED_SECRET_PLAIN);
 		const parts: RichTextPart[] = [];
 		let end = 0;
 		for (const span of spans) {
@@ -529,32 +531,43 @@ export class InputController {
 					if (!info) await session.registerNamedSecret(existingId, span.value);
 					atom = { type: "secret", id: existingId, n: info?.n, ephemeral: info?.ephemeral };
 					this.ctx.showStatus(
-						`Reused secret ${numberedChipLabel(lock, info?.ephemeral ? (info.n ?? 1) : existingId)}`,
+						t("Reused secret {secret}", {
+							secret: numberedChipLabel(lock, info?.ephemeral ? (info.n ?? 1) : existingId),
+						}),
 					);
 				} else {
 					const progress = total > 1 ? ` (${decided.size + 1}/${total})` : "";
 					const choice = await this.ctx.showHookSelector(
-						`Secret detected (${span.label}, ${span.value.length} chars)${progress}`,
+						t("Secret detected ({label}, {count} chars){progress}", {
+							label: span.label,
+							count: span.value.length,
+							progress,
+						}),
 						[
-							{ label: PASTED_SECRET_SESSION, description: "Hide it from the model until this session ends" },
-							{ label: PASTED_SECRET_SAVE, description: "Store it as @s:<name> for later sessions too" },
-							{ label: PASTED_SECRET_PLAIN, description: "Paste it as ordinary text the model can read" },
+							{
+								label: t(PASTED_SECRET_SESSION),
+								description: t("Hide it from the model until this session ends"),
+							},
+							{ label: saveOption, description: t("Store it as @s:<name> for later sessions too") },
+							{ label: plainOption, description: t("Paste it as ordinary text the model can read") },
 						],
 						{
-							helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to protect for this session`,
+							helpText: t("{key} to protect for this session", {
+								key: actionKey("tui.select.cancel", this.ctx.keybindings),
+							}),
 						},
 						{ kind: "user" },
 					);
 					if (session.sessionId !== sessionId) return [];
-					if (choice === PASTED_SECRET_PLAIN) {
+					if (choice === plainOption) {
 						decided.set(span.value, undefined);
 						continue;
 					}
 					const name =
-						choice === PASTED_SECRET_SAVE
+						choice === saveOption
 							? await this.ctx.showHookInput(
-									"Name to save for @s:<name>, or Esc / blank for session-only",
-									span.suggestedName ?? "e.g. stripe-api-key",
+									t("Name to save for @s:<name>, or Esc / blank for session-only"),
+									span.suggestedName ?? t("e.g. stripe-api-key"),
 									undefined,
 									{ kind: "user" },
 								)
@@ -562,17 +575,17 @@ export class InputController {
 					if (session.sessionId !== sessionId) return [];
 					let id = name?.trim() ? normalizeSecretId(name) : undefined;
 					if (name?.trim() && (!id || isUnsafeSecretName(name, span.value))) {
-						this.ctx.showWarning("Invalid or unsafe secret name — using a session-only secret");
+						this.ctx.showWarning(t("Invalid or unsafe secret name — using a session-only secret"));
 						id = undefined;
 					}
 					if (id && !store) {
-						this.ctx.showWarning("Saved secret storage is unavailable — using a session-only secret");
+						this.ctx.showWarning(t("Saved secret storage is unavailable — using a session-only secret"));
 						id = undefined;
 					}
 					if (id && store?.has(id) && store.get(id) !== span.value) {
 						const overwrite = await this.ctx.showHookConfirm(
-							"Overwrite secret?",
-							`Secret "@s:${id}" already exists. Replace its stored value?`,
+							t("Overwrite secret?"),
+							t('Secret "@s:{id}" already exists. Replace its stored value?', { id }),
 						);
 						if (session.sessionId !== sessionId) return [];
 						if (!overwrite) id = undefined;
@@ -582,7 +595,7 @@ export class InputController {
 						await session.registerNamedSecret(id, span.value);
 						this.invalidateSecretsAutocomplete();
 						atom = { type: "secret", id };
-						this.ctx.showStatus(`Saved secret @s:${id}`);
+						this.ctx.showStatus(t("Saved secret @s:{id}", { id }));
 					} else {
 						let ephemeralId = generateEphemeralSecretId(activeIds);
 						while (store?.has(ephemeralId)) {
@@ -592,7 +605,11 @@ export class InputController {
 						const { n } = await session.registerNamedSecret(ephemeralId, span.value, { ephemeral: true });
 						activeIds.add(ephemeralId);
 						atom = { type: "secret", id: ephemeralId, n, ephemeral: true };
-						this.ctx.showStatus(`Protected as ephemeral ${numberedChipLabel(lock, n ?? 1)} (this session only)`);
+						this.ctx.showStatus(
+							t("Protected as ephemeral {secret} (this session only)", {
+								secret: numberedChipLabel(lock, n ?? 1),
+							}),
+						);
 					}
 				}
 				decided.set(span.value, atom);
@@ -908,6 +925,7 @@ export class InputController {
 			// A modifier chord, not a bare letter: it sends text into the main session, mid-run if it is working.
 			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
 			["app.agents.hub", () => this.ctx.showAgentHub({ trayFirst: true })],
+			["app.jobs.show", () => this.ctx.showJobsSheet()],
 			["app.session.observe", () => this.ctx.showAgentHub()],
 		];
 		for (const [action, handler] of actions) if (km.matches(key, action)) return handler;
@@ -973,6 +991,10 @@ export class InputController {
 			return true;
 		}
 		if (this.ctx.shell.overlays.open()) return false;
+		if (km.matches(key, "app.jobs.show")) {
+			this.ctx.showJobsSheet();
+			return true;
+		}
 		if (km.matches(key, "app.thinking.toggle")) {
 			this.toggleThinkingBlockVisibility();
 			return true;
@@ -1410,7 +1432,7 @@ export class InputController {
 		}
 		if (this.ctx.keybindings.matches(key, "app.links.hint") || key.id === "pageUp") {
 			// Leaves link-hint mode whether or not the browser opens.
-			if (!this.ctx.openLinkBrowser()) this.ctx.showStatus("No extension links in the transcript");
+			if (!this.ctx.openLinkBrowser()) this.ctx.showStatus(t("No extension links in the transcript"));
 			return true;
 		}
 		if (/^[a-z]$/.test(key.id)) this.ctx.typeLinkHint(key.id);
@@ -1465,7 +1487,9 @@ export class InputController {
 				write: data => this.ctx.shell.host?.driver.writeRaw(data),
 				pasteText: text => this.#pasteTextIntoFocus(text),
 				pasteImage: (image, mimeType) =>
-					this.#pasteImageIntoFocus(sink => sink.attach(image, `Unsupported pasted image format: ${mimeType}`)),
+					this.#pasteImageIntoFocus(sink =>
+						sink.attach(image, t("Unsupported pasted image format: {mime}", { mime: mimeType })),
+					),
 				// Styled text goes where images do: the composer, or a prompt that takes them.
 				acceptsHtml: () => this.#composerTakesPaste() || this.#focusedPromptPasteTarget() !== undefined,
 				pasteHtml: html => this.#pasteHtml(html),
@@ -1736,7 +1760,10 @@ export class InputController {
 				this.#armedBareCommand = { text, sessionId: this.ctx.sessionManager.getSessionId() };
 				this.ctx.composer.setText(text);
 				this.ctx.showStatus(
-					`Press Enter again to run ${bareSlashCommand.command}; add a leading space to send "${text}" as a message`,
+					t('Press Enter again to run {command}; add a leading space to send "{text}" as a message', {
+						command: bareSlashCommand.command,
+						text,
+					}),
 				);
 				return;
 			}
@@ -1848,7 +1875,9 @@ export class InputController {
 				if (command) {
 					if (this.ctx.session.isBashRunning) {
 						this.ctx.showWarning(
-							`A bash command is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
+							t("A bash command is already running. Press {key} to cancel it first.", {
+								key: actionKey("app.interrupt", this.ctx.keybindings),
+							}),
 						);
 						this.ctx.composer.setText(text);
 						return;
@@ -1869,7 +1898,9 @@ export class InputController {
 				if (code) {
 					if (this.ctx.session.isEvalRunning) {
 						this.ctx.showWarning(
-							`A Python execution is already running. Press ${actionKey("app.interrupt", this.ctx.keybindings)} to cancel it first.`,
+							t("A Python execution is already running. Press {key} to cancel it first.", {
+								key: actionKey("app.interrupt", this.ctx.keybindings),
+							}),
 						);
 						this.ctx.composer.setText(text);
 						return;
@@ -2194,7 +2225,7 @@ export class InputController {
 		}
 		if (text && (text.startsWith("/") || text.startsWith("!") || parsePythonCommandInput(text))) {
 			this.ctx.showStatus(
-				`That command runs in the main session — press ${formatDoubleTap("left")} to return first`,
+				t("That command runs in the main session — press {key} to return first", { key: formatDoubleTap("left") }),
 			);
 			// Enter took the draft; give it back so the user can return to main and send it there.
 			restore();
@@ -2289,11 +2320,13 @@ export class InputController {
 				this.ctx.clearEditor();
 			} else {
 				this.#lastClearTapTime = now;
-				this.ctx.showStatus(`Press ${actionKey("app.clear", this.ctx.keybindings)} again to clear the prompt`);
+				this.ctx.showStatus(
+					t("Press {key} again to clear the prompt", { key: actionKey("app.clear", this.ctx.keybindings) }),
+				);
 			}
 			return true;
 		}
-		this.ctx.showHookConfirm("Clear the prompt?", "This discards the current draft.").then(
+		this.ctx.showHookConfirm(t("Clear the prompt?"), t("This discards the current draft.")).then(
 			yes => {
 				if (yes) this.ctx.clearEditor();
 			},
@@ -2329,10 +2362,10 @@ export class InputController {
 				return false;
 			}
 			this.#lastExitTapTime = now;
-			this.ctx.showStatus(`Press ${actionKey("app.exit", this.ctx.keybindings)} again to exit`);
+			this.ctx.showStatus(t("Press {key} again to exit", { key: actionKey("app.exit", this.ctx.keybindings) }));
 			return true;
 		}
-		this.ctx.showHookConfirm("Exit omp?", "This ends the session and its running work.").then(
+		this.ctx.showHookConfirm(t("Exit omp?"), t("This ends the session and its running work.")).then(
 			confirmed => {
 				if (confirmed) void this.ctx.shutdown();
 			},
@@ -2348,7 +2381,9 @@ export class InputController {
 		// shape for SIGSTOP). No-op on platforms that cannot suspend.
 		if (process.platform === "win32") {
 			this.ctx.showStatus(
-				`Suspend (${actionKey("app.suspend", this.ctx.keybindings)}) is not supported on this platform`,
+				t("Suspend ({key}) is not supported on this platform", {
+					key: actionKey("app.suspend", this.ctx.keybindings),
+				}),
 			);
 			return;
 		}
@@ -2561,13 +2596,13 @@ export class InputController {
 	 */
 	restartRequest(): void {
 		if (this.ctx.collabGuest) {
-			this.ctx.showStatus("Restarting a request is host-only during a collab session");
+			this.ctx.showStatus(t("Restarting a request is host-only during a collab session"));
 			return;
 		}
 		const live = this.ctx.viewSession.requests?.live;
-		if (!live) this.ctx.showStatus("No request in flight");
-		else if (live.restart()) this.ctx.showStatus("Aborting the request to retry it");
-		else this.ctx.showStatus("The request is already being aborted");
+		if (!live) this.ctx.showStatus(t("No request in flight"));
+		else if (live.restart()) this.ctx.showStatus(t("Aborting the request to retry it"));
+		else this.ctx.showStatus(t("The request is already being aborted"));
 	}
 
 	/**
@@ -2607,7 +2642,7 @@ export class InputController {
 		const composer = this.ctx.composer;
 		const original = options.original ?? { text: options.historyText ?? text, richText: options.richText };
 		if (this.ctx.collabGuest) {
-			this.ctx.showStatus("/queue is host-only during a collab session");
+			this.ctx.showStatus(t("/queue is host-only during a collab session"));
 			restoreDetachedDraft(composer, original.richText ?? original.text, options.images, options.imageLinks);
 			return;
 		}
@@ -3254,7 +3289,7 @@ export class InputController {
 			load.progress(0.6);
 			const preview = await this.#normalizePastedImage(
 				{ type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType },
-				"Unsupported pasted video preview format",
+				t("Unsupported pasted video preview format"),
 			);
 			if (!preview) {
 				load.fail();
@@ -3296,7 +3331,7 @@ export class InputController {
 			return;
 		}
 		if (!parts) {
-			this.ctx.showStatus("Clipboard paste was empty");
+			this.ctx.showStatus(t("Clipboard paste was empty"));
 			return;
 		}
 		if (parts.every(part => typeof part === "string")) {
@@ -3308,7 +3343,8 @@ export class InputController {
 			const attached: Promise<boolean>[] = [];
 			for (const part of parts) {
 				if (typeof part === "string") sink.pasteText(part);
-				else attached.push(sink.attach(part, `Unsupported pasted image format: ${part.mimeType}`));
+				else
+					attached.push(sink.attach(part, t("Unsupported pasted image format: {mime}", { mime: part.mimeType })));
 			}
 			return Promise.all(attached);
 		});
@@ -3344,7 +3380,7 @@ export class InputController {
 		}
 		const target = this.#focusedPromptPasteTarget();
 		if (!target) {
-			this.ctx.showStatus("Image paste is not supported in this prompt");
+			this.ctx.showStatus(t("Image paste is not supported in this prompt"));
 			return;
 		}
 		const promptPaste = this.#beginPromptImagePaste(target);
@@ -3397,7 +3433,7 @@ export class InputController {
 			if (!image) return false;
 			await sink.attach(
 				{ type: "image", data: image.data.toBase64(), mimeType: image.mimeType },
-				`Unsupported clipboard image format: ${image.mimeType}`,
+				t("Unsupported clipboard image format: {mime}", { mime: image.mimeType }),
 			);
 			return true;
 		} catch {
@@ -3430,7 +3466,7 @@ export class InputController {
 				}
 				// Image-only prompts keep the path as text, like other unattachable pastes.
 				sink.pasteText(path);
-				this.ctx.showStatus("Video paste is not supported in this prompt");
+				this.ctx.showStatus(t("Video paste is not supported in this prompt"));
 				return;
 			}
 			const image = await loadImageInput({ path, cwd: this.ctx.sessionManager.getCwd(), autoResize: false });
@@ -3502,7 +3538,7 @@ export class InputController {
 
 	async #pasteClipboard(hold: PasteHold): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) {
-			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
+			this.ctx.showStatus(t(REMOTE_CLIPBOARD_STATUS));
 			return false;
 		}
 		let promptPaste: PromptImagePaste | undefined;
@@ -3617,7 +3653,7 @@ export class InputController {
 
 	async handleClipboardTextRawPaste(): Promise<void> {
 		if (!this.#clipboardIsTerminalLocal()) {
-			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
+			this.ctx.showStatus(t(REMOTE_CLIPBOARD_STATUS));
 			return;
 		}
 		const owner = this.ctx.viewSession;
@@ -3848,7 +3884,7 @@ export class InputController {
 				if (active) {
 					parts.push({ type: "secret", id: active.id, n: active.n ?? part.n, ephemeral: true });
 				} else {
-					this.ctx.showWarning("Ephemeral secret belongs to another session and was not pasted");
+					this.ctx.showWarning(t("Ephemeral secret belongs to another session and was not pasted"));
 				}
 			} else if (part.type === "secret" && part.id && enabled) {
 				const atom = await session.activateNamedSecret(part.id);

@@ -4,6 +4,7 @@ import {
 	type ContextInjectionItem,
 	contextInjectionSignature,
 	mcpInjectionItems,
+	mergeContextInjectionItems,
 	normalizeContextInjectionItems,
 	type ContextInjectionDetails,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/context-injection";
@@ -173,5 +174,26 @@ describe("context injection records", () => {
 		expect(contextInjectionSignature(items)).toBe(contextInjectionSignature(reordered));
 		expect(items).toEqual(before);
 		expect(reordered).toEqual(reorderedBefore);
+	});
+
+	it("replaces resized and recounted sources in place when merging snapshots", () => {
+		const initial: ContextInjectionItem[] = [
+			{ kind: "context-file", label: "AGENTS.md", detail: "1.2KB · ~/project/AGENTS.md", preview: "v1" },
+			{ kind: "context-file", label: "AGENTS.md", detail: "500B · ~/project/app/AGENTS.md", preview: "app" },
+			{ kind: "skill", label: "Skills", count: 38 },
+			{ kind: "memory", label: "Memory", detail: "753B", preview: "old" },
+		];
+		const updated = mergeContextInjectionItems(initial, [
+			{ kind: "context-file", label: "AGENTS.md", detail: "1.5KB · ~/project/AGENTS.md", preview: "v2" },
+			{ kind: "skill", label: "Skills", count: 39 },
+			{ kind: "memory", label: "Memory", detail: "707B", preview: "new" },
+		]);
+
+		expect(updated).toEqual([
+			{ kind: "context-file", label: "AGENTS.md", detail: "1.5KB · ~/project/AGENTS.md", preview: "v2" },
+			{ kind: "context-file", label: "AGENTS.md", detail: "500B · ~/project/app/AGENTS.md", preview: "app" },
+			{ kind: "skill", label: "Skills", count: 39 },
+			{ kind: "memory", label: "Memory", detail: "707B", preview: "new" },
+		]);
 	});
 });

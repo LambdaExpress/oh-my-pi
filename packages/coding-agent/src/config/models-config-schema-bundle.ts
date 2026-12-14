@@ -508,7 +508,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		/**
 		 * Images one request may carry when no catalog rule and no model entry's
 		 * `imageCountBudget` names the host: a positive integer, or `"off"` to send
-		 * every image and let the endpoint enforce its own limit. Default 5.
+		 * every image and let the endpoint enforce its own limit. Default 200.
 		 */
 		"fallbackImageCountBudget?": '"off" | number',
 	}).narrow((value, ctx) => {

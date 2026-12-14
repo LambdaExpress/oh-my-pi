@@ -29,6 +29,7 @@ import { resultText } from "./default";
 import { type JobTile, JobTiles, type TileClick } from "./jobs/widget";
 import { registerToolPresenter } from "./registry";
 import { NoteText, RunBox, RunFoot, RunInput, RunOutput, type RunState } from "./run";
+import { t } from "../../i18n";
 
 /** Tiles a wait card shows before it counts the rest. */
 const TILES_SHOWN = 9;
@@ -152,7 +153,7 @@ function AgentRow(props: { readonly agent: AgentActivitySnapshot; readonly live:
 			role="omp.wait.agent"
 			gap="sm"
 			actions={{ click: `fleet.open=${agent.id}` }}
-			title="Open its chat"
+			title={() => t("Open its chat")}
 		>
 			<badge text={agent.live ? "agent" : "agent · no turn"} tone={agent.live ? "accent" : "warning"} />
 			<text spans={spans} truncate="end" grow={1} />

@@ -29,6 +29,7 @@ import { cardExpansion } from "../expansion";
 import { attachmentLinks } from "../image-links";
 import { ImageNode, type ImagePart } from "./image";
 import { turnHoldEntries } from "./turn-actions";
+import { t } from "../../../i18n";
 
 /** A sent prompt as its bubble's controls act on it (Copy copies its images too). */
 export interface SentPrompt {
@@ -97,16 +98,16 @@ function UserTools(props: { model: UserMessageModel }): JSXNode {
 				key="copy"
 				name="copy"
 				role="omp.user.tool"
-				title="Copy message"
-				aria="Copy message"
+				title={() => t("Copy message")}
+				aria={() => t("Copy message")}
 				actions={{ click: "copy-message" }}
 			/>
 			<icon
 				key="edit"
 				name="edit"
 				role="omp.user.tool"
-				title="Edit & resend: rewind to before this message and put it in the composer"
-				aria="Edit & resend"
+				title={() => t("Edit & resend: rewind to before this message and put it in the composer")}
+				aria={() => t("Edit & resend")}
 				actions={{ click: "edit-turn" }}
 			/>
 			{model.timestamp !== undefined && [
@@ -242,7 +243,7 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 					? {
 							hold: turnHoldEntries("user", {
 								id: "copy-message",
-								label: "Copy message",
+								label: t("Copy message"),
 								icon: "copy",
 							}),
 						}
@@ -289,7 +290,11 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 					<For each={badges}>
 						{badge =>
 							badge.steered ? (
-								<badge text="steered" tone="accent" title="Delivered into the response that was streaming" />
+								<badge
+									text={() => t("steered")}
+									tone="accent"
+									title={() => t("Delivered into the response that was streaming")}
+								/>
 							) : (
 								<badge text={badge.text} role="omp.reaction" />
 							)

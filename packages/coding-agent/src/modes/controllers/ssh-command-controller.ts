@@ -73,7 +73,9 @@ export class SSHCommandController {
 		const rest = prefixMatch?.[1]?.trim() ?? "";
 		if (!rest) {
 			this.ctx.showError(
-				"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--proxy-jump <spec>] [--password <password>] [--desc <description>] [--compat] [--scope project|user]",
+				t(
+					"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--proxy-jump <spec>] [--password <password>] [--desc <description>] [--compat] [--scope project|user]",
+				),
 			);
 			return;
 		}
@@ -81,7 +83,9 @@ export class SSHCommandController {
 		const tokens = parseCommandArgs(rest);
 		if (tokens.length === 0) {
 			this.ctx.showError(
-				"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--proxy-jump <spec>] [--password <password>] [--desc <description>] [--compat] [--scope project|user]",
+				t(
+					"Usage: /ssh add <name> --host <host> [--user <user>] [--port <port>] [--key <keyPath>] [--proxy-jump <spec>] [--password <password>] [--desc <description>] [--compat] [--scope project|user]",
+				),
 			);
 			return;
 		}
@@ -308,7 +312,8 @@ export class SSHCommandController {
 			// Show user-level hosts
 			if (userHosts.length > 0) {
 				lines.push(
-					currentTheme().fg("accent", "User level") + currentTheme().fg("muted", ` (${shortenPath(userPath)}):`),
+					currentTheme().fg("accent", t("User level")) +
+						currentTheme().fg("muted", ` (${shortenPath(userPath)}):`),
 				);
 				for (const name of userHosts) {
 					const config = userConfig.hosts![name];
@@ -321,7 +326,7 @@ export class SSHCommandController {
 			// Show project-level hosts
 			if (projectHosts.length > 0) {
 				lines.push(
-					currentTheme().fg("accent", "Project level") +
+					currentTheme().fg("accent", t("Project level")) +
 						currentTheme().fg("muted", ` (${shortenPath(projectPath)}):`),
 				);
 				for (const name of projectHosts) {

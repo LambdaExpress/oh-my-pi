@@ -267,6 +267,7 @@ describe("createTerminalDriver terminal quirks", () => {
 		const cases: Record<string, [Partial<TerminalIdentity>, Record<string, string>]> = {
 			tmux: [{ multiplexer: "tmux" }, {}],
 			herdr: [{ multiplexer: "herdr" }, {}],
+			herdrConpty: [{ multiplexer: "herdr", conpty: true }, {}],
 			// herdr-core keeps history server-side; ED3 + replay would erase it (#21099).
 			herdrDesktop: [{}, { HC_TERMINAL_ID: "t7" }],
 			tmuxInsideHerdrDesktop: [{ multiplexer: "tmux" }, { HC_TERMINAL_ID: "t7" }],
@@ -274,7 +275,10 @@ describe("createTerminalDriver terminal quirks", () => {
 			herdrDesktopInOrca: [{ multiplexer: "orca" }, { HC_TERMINAL_ID: "t7" }],
 			// WSL counts as ConPTY, but there the core's Linux pty owns the history.
 			...(process.platform === "linux"
-				? { herdrDesktopWsl: [{ conpty: true }, { HC_TERMINAL_ID: "t7", WSL_DISTRO_NAME: "Ubuntu" }] }
+				? {
+						herdrWsl: [{ multiplexer: "herdr", conpty: true }, { WSL_DISTRO_NAME: "Ubuntu" }],
+						herdrDesktopWsl: [{ conpty: true }, { HC_TERMINAL_ID: "t7", WSL_DISTRO_NAME: "Ubuntu" }],
+					}
 				: {}),
 		};
 		const replays: Record<string, boolean | undefined> = {};
@@ -289,12 +293,37 @@ describe("createTerminalDriver terminal quirks", () => {
 		expect(replays).toEqual({
 			tmux: true,
 			herdr: false,
+			herdrConpty: true,
 			herdrDesktop: false,
 			tmuxInsideHerdrDesktop: true,
 			herdrDesktopConpty: true,
 			herdrDesktopInOrca: false,
-			...(process.platform === "linux" ? { herdrDesktopWsl: false } : {}),
+			...(process.platform === "linux" ? { herdrWsl: false, herdrDesktopWsl: false } : {}),
 		});
+	});
+
+	it("replays without entering the alternate screen on native ConPTY inside Herdr", async () => {
+		vi.useFakeTimers();
+		try {
+			let replayCount = 0;
+			const { driver, input, output } = await setup({ multiplexer: "herdr", conpty: true }, {}, {}, driver => {
+				driver.onReplay(() => {
+					replayCount++;
+				});
+			});
+			driver.present({ viewport: ["live"], cursor: null });
+			const before = output().length;
+			input.resize(30, 8);
+			driver.present({ viewport: ["live"], cursor: null });
+			expect(output().slice(before)).not.toContain("\x1b[?1049h");
+			vi.advanceTimersByTime(100);
+			await Promise.resolve();
+			expect(replayCount).toBe(1);
+			expect(output().slice(before)).not.toContain("\x1b[?1049h");
+			await driver.stop();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("hands the terminal back once when it goes away, and reports why", async () => {

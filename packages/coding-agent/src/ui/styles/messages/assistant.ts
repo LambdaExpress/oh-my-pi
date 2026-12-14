@@ -19,6 +19,8 @@
  * - The live connection line (`omp.assistant.request`): a spinner frame and
  *   its `term` head, then its details, each span in its theme color, after a
  *   blank row.
+ * - The settled request note (`omp.assistant.request.note`): a compact dim
+ *   metadata line with standard horizontal padding and no rule or warning icon.
  * - Markers draw as dividers; the rewound tag and usage line are native-only.
  * - While a block streams, the rows before it and its finished head are
  *   reported stable.
@@ -318,6 +320,11 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			const line = (row: RequestRow): string => row.map(span => theme.fg(span.s ?? "muted", span.t)).join("");
 			rows.push(...paddedText(`${theme.fg("accent", spinnerFrame(cx, "orbit"))} ${line(term.head)}`, cx.width));
 			for (const row of term.details ?? []) rows.push(...paddedText(line(row), cx.width));
+		} else if (role === "omp.assistant.request.note") {
+			pulse();
+			const note = termOf<{ label?: string }>(child).label;
+			if (!note) continue;
+			rows.push(...paddedText(theme.fg("dim", sanitizeText(note)), cx.width));
 		} else if (role === "omp.assistant.recovered") {
 			pulse();
 			const recovered = termOf<{ note?: string }>(child);

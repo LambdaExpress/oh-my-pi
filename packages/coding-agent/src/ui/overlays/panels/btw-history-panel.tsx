@@ -129,7 +129,7 @@ function Turn(props: {
 		index === 0
 			? [{ t: DATE_FORMAT.format(turn.createdAt) }]
 			: [
-					{ t: "Follow-up · " },
+					{ t: t("Follow-up · ") },
 					{
 						t: (sameLocalDay(turn.createdAt, props.topicCreatedAt) ? TIME_FORMAT : DATE_FORMAT).format(
 							turn.createdAt,
@@ -288,13 +288,13 @@ export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSX
 						</row>
 					) : (
 						<col key="empty" role="omp.btw.empty" align="center" gap="sm">
-							<text role="omp.btw.empty.title" text="No side questions yet" />
+							<text role="omp.btw.empty.title" text={() => t("No side questions yet")} />
 							<text
 								role="omp.btw.empty.hint"
-								spans={[
-									{ t: "Ask one with " },
+								spans={() => [
+									{ t: t("Ask one with ") },
 									{ s: "code", t: "/btw <question>" },
-									{ t: ". The answer stays out of the main conversation." },
+									{ t: t(". The answer stays out of the main conversation.") },
 								]}
 								wrap="word"
 							/>

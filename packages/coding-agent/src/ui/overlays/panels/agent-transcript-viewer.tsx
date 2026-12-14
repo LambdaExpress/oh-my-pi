@@ -58,7 +58,14 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 				/>
 			);
 		case "parentIrc":
-			return <ParentIrcMessage parentIrc={block.parentIrc} timestamp={block.timestamp} expanded={model.expanded} />;
+			return (
+				<ParentIrcMessage
+					parentIrc={block.parentIrc}
+					timestamp={block.timestamp}
+					expanded={model.expanded}
+					rowsFolded={() => model.deps.settings?.get("display.foldToolRows") === true}
+				/>
+			);
 		case "assistant":
 			return (
 				<AssistantMessageBlock

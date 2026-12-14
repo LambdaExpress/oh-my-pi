@@ -1483,7 +1483,7 @@ export const cfgProvidersCacheWarmingStrategy = register({
 			{ value: "keepalive", label: "Keep Alive", description: "Never compact; refresh until it stops paying" },
 			{
 				value: "compact",
-				label: "Compact",
+				label: "Compact Context",
 				description: "Compact at the first decision once the prompt reaches the bridge-compaction threshold",
 			},
 		],
@@ -1612,7 +1612,7 @@ export const cfgProvidersFetch = register({
 				description: "Priority: local > parallel > firecrawl > jina",
 			},
 			{ value: "local", label: "Local", description: "In-process reader engine (always available)" },
-			{ value: "parallel", label: "Parallel", description: "Requires PARALLEL_API_KEY" },
+			{ value: "parallel", label: "Parallel.ai", description: "Requires PARALLEL_API_KEY" },
 			{ value: "firecrawl", label: "Firecrawl", description: "Requires FIRECRAWL_API_KEY" },
 			{ value: "jina", label: "Jina", description: "Uses r.jina.ai reader (JINA_API_KEY optional)" },
 		],

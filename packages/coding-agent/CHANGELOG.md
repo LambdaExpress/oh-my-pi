@@ -13,8 +13,15 @@
 - Added an `Inject` notice that shows what the harness put into the model's context: instruction files (`AGENTS.md` and friends) with their sizes, always-apply rules, the rulebook, the skill index, memory instructions, and connected MCP servers' instructions, each with a preview of the injected body (`ctrl+o` expands). Injected skill prompts carry the same label, and under `display.foldToolRows` each notice collapses to one `Inject: AGENTS.md ×2 · Skills` row. Records are journaled, so the notice survives transcript rebuilds.
 - Added an opt-in `display.foldToolRows` transcript mode that draws each activity row — every tool call (full cards, grouped reads, subagent tasks, custom/extension/MCP tools), TTSR rule injections (`TTSR: ts-set-map — …`), todo reminders, and late LSP diagnostics — as one line: `Eval: raw point-by-point inspection`, `Edit: ~/project/README.md +6 -5`, `Write: src/app.ts +42`, `Bash: bun test`. A `write xd://<device>` dispatch folds as the device operation it ran (`ADB: shell logcat -d`, `ADB: pull /sdcard/shot.png`, `atlassian/downloadJiraAttachment: CEN21-7022`) instead of restating the device URL. File targets keep their accent color, edits show `+N -M` and writes `+N` in the diff-added/removed colors, and every other tool falls back to the call's target (command, path, pattern, query). Consecutive folded rows drop the blank row the transcript normally puts between blocks, so a long tool run reads as one compact list while model replies keep their spacing. Fold and unfold the whole transcript with `app.tools.foldRows` (`Alt+Shift+O` by default) or from `/settings`, and the state survives restarts.
 
+### Changed
+
+- Rendered settled request notes (provider retries, long stream silences, and slow first tokens) as compact dim footer text without divider rules or warning icons, and packed note-only tool turns inline under `display.foldToolRows`.
+
 ### Fixed
 
+- Fixed context injection notices appearing below model replies when a request starts before its prompt reaches the interface, including user-invoked skills.
+- Added missing Simplified Chinese translations for settings, model and agent pickers, command help, usage panels, and session notices.
+- Applied folded activity rows to IRC and background-job completion notices, restored Alt+J, and restored elapsed time while the model works.
 - Fixed local collaboration shutdown dropping the final goodbye before guest sockets close, while preserving borrowed desktop sessions.
 - Restored PowerShell source and output cards, including streamed previews, quoted environment values, expansion, and retained composer drafts.
 - Fixed HTML fallback reads returning headers or raw bytes from rejected alternate requests; accepted Markdown and feed representations retain their own response metadata.

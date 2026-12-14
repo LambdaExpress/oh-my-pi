@@ -16,6 +16,7 @@ import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import { ErrorText } from "./agent-common";
 import type { ToolPresenter, ToolResult, ToolView } from "./contract";
 import { type ReadArgs, registerReadScheme } from "./read";
+import { t } from "../../i18n";
 
 /** A background job as proc reads report it. */
 export interface ProcJob {
@@ -192,7 +193,7 @@ function resultView(result: ToolResult<{ proc?: ProcReadDetails }>, now: number,
 	const daemon = details?.daemon ? serviceView(details.daemon) : undefined;
 	const daemonText = daemon ? [daemon.state, ...serviceFacts(daemon, now)].join(" · ") : undefined;
 	if (result.isError) {
-		const message = firstText(result) || "Process read failed.";
+		const message = firstText(result) || t("Process read failed.");
 		return {
 			label: head(id, daemonText),
 			tone: "error",
@@ -258,8 +259,8 @@ function resultView(result: ToolResult<{ proc?: ProcReadDetails }>, now: number,
 	const jobs = details?.jobs ?? [];
 	const services = (details?.daemons ?? []).map(serviceView);
 	const agents = details?.agents ?? [];
-	const counts = [`${jobs.length} jobs`, `${services.length} services`];
-	if (agents.length) counts.push(`${agents.length} agents`);
+	const counts = [t("{count} jobs", { count: jobs.length }), t("{count} services", { count: services.length })];
+	if (agents.length) counts.push(t("{count} agents", { count: agents.length }));
 	const term: ProcReadTerm = {
 		look: "proc-read",
 		phase: "result",
@@ -277,7 +278,7 @@ function resultView(result: ToolResult<{ proc?: ProcReadDetails }>, now: number,
 	return {
 		label: head(id, counts.join(" · ")),
 		body: (
-			<list empty="No background jobs or services." role="omp.tool.proc.table">
+			<list empty={() => t("No background jobs or services.")} role="omp.tool.proc.table">
 				{jobs.map(job => (
 					<JobItem job={job} />
 				))}

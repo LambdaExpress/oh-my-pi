@@ -592,10 +592,10 @@ export class ModelHubState {
 	emptyStateMessage(): string | undefined {
 		if (this.#configError) return `  ${this.#configError}`;
 		const entry = this.activeEntry();
-		if (entry.kind === "recent") return "  No recently used models yet";
+		if (entry.kind === "recent") return `  ${t("No recently used models yet")}`;
 		if (entry.kind !== "provider" || entry.locked) return undefined;
 		if (this.browser.query.trim()) {
-			return `  No matching models in ${entry.label}. Switch to All models to search every provider.`;
+			return `  ${t("No matching models in {provider}. Switch to All models to search every provider.", { provider: entry.label })}`;
 		}
 		const state = this.registry.getProviderDiscoveryState(entry.providerId ?? "");
 		if (!state) return undefined;
@@ -603,22 +603,24 @@ export class ModelHubState {
 		switch (state.status) {
 			case "cached":
 				return age
-					? `  Using cached model list from ${age}. Live refresh is still pending.`
-					: "  Using cached model list. Live refresh is still pending.";
+					? `  ${t("Using cached model list from {age}. Live refresh is still pending.", { age })}`
+					: `  ${t("Using cached model list. Live refresh is still pending.")}`;
 			case "unavailable": {
 				const http = state.error?.match(/^HTTP (\d+) from (.+)$/);
 				if (http?.[1] === "404") {
-					return `  Discovery endpoint ${http[2]} returned 404. Point baseUrl at the host that serves /models (usually .../v1).`;
+					return `  ${t("Discovery endpoint {endpoint} returned 404. Point baseUrl at the host that serves /models (usually .../v1).", { endpoint: http[2] })}`;
 				}
-				if (state.error) return `  Discovery failed: ${state.error}`;
-				return age ? `  Provider unavailable. Using cached model list from ${age}.` : "  Provider unavailable.";
+				if (state.error) return `  ${t("Discovery failed: {error}", { error: state.error })}`;
+				return age
+					? `  ${t("Provider unavailable. Using cached model list from {age}.", { age })}`
+					: `  ${t("Provider unavailable.")}`;
 			}
 			case "unauthenticated":
-				return "  Provider requires authentication before models can be discovered.";
+				return `  ${t("Provider requires authentication before models can be discovered.")}`;
 			case "idle":
-				return "  Provider has not been refreshed yet.";
+				return `  ${t("Provider has not been refreshed yet.")}`;
 			case "empty":
-				return "  Discovery succeeded but returned 0 models. Check that /models returns { data: [{ id }] }.";
+				return `  ${t("Discovery succeeded but returned 0 models. Check that /models returns { data: [{ id }] }.")}`;
 			case "ok":
 				return undefined;
 		}
@@ -704,7 +706,7 @@ export class ModelHubState {
 					},
 				];
 			default:
-				return [{ s: "muted", t: chip.action === "fallback" ? "retry-fallback" : chip.label }];
+				return [{ s: "muted", t: chip.action === "fallback" ? t("retry-fallback") : chip.label }];
 		}
 	}
 

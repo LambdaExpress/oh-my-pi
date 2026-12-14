@@ -260,7 +260,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 	let promptCollapsed = true;
 
 	const browser = new ModelBrowserState(deps.browserSource, {
-		emptyText: () => "  No models available — configure a provider in /models first.",
+		emptyText: () => t("  No models available — configure a provider in /models first."),
 	});
 	browser.setShowProvider(true);
 
@@ -387,26 +387,35 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 	const describeProperty = (agent: HubAgent, property: PropertyKind): string => {
 		if (property === "model") {
 			const { patterns, resolved } = modelFor(agent);
-			const base = agent.overrideModel ?? (patterns || "session model");
-			return `${agent.name} model: ${base}${resolved ? ` → ${resolved}` : ""}`;
+			const base = agent.overrideModel ?? (patterns || t("session model"));
+			return t("{agent} model: {model}{resolved}", {
+				agent: agent.name,
+				model: base,
+				resolved: resolved ? ` → ${resolved}` : "",
+			});
 		}
 		const pattern =
 			property === "prewalk" ? deps.effectivePrewalkPattern(agent) : deps.effectiveAdvisorPattern(agent);
-		return `${agent.name} ${property}: ${pattern ? `on (${pattern})` : "off"}`;
+		return t("{agent} {property}: {value}", {
+			agent: agent.name,
+			property: t(property),
+			value: pattern ? `${t("on")} (${pattern})` : t("off"),
+		});
 	};
 
 	/** A property chip's short value. */
 	const propertySummary = (agent: HubAgent, property: PropertyKind): string => {
-		if (property === "model") return agent.overrideModel ?? "auto";
+		if (property === "model") return agent.overrideModel ?? t("auto");
 		return (
-			(property === "prewalk" ? deps.effectivePrewalkPattern(agent) : deps.effectiveAdvisorPattern(agent)) ?? "off"
+			(property === "prewalk" ? deps.effectivePrewalkPattern(agent) : deps.effectiveAdvisorPattern(agent)) ??
+			t("off")
 		);
 	};
 
 	const toggleAgent = (agent: HubAgent): void => {
 		agent.disabled = !agent.disabled;
 		deps.setAgentDisabled(agent.name, { disabled: agent.disabled });
-		notice = `${agent.name} ${agent.disabled ? "disabled" : "enabled"}`;
+		notice = t("{agent} {state}", { agent: agent.name, state: t(agent.disabled ? "disabled" : "enabled") });
 	};
 
 	const setOverride = (agent: HubAgent, property: PropertyKind, value: string | undefined): void => {
@@ -1098,7 +1107,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				<kv
 					items={[
 						{ k: [span(t("Identifier"), "muted")], v: [span(spec.identifier, "code")] },
-						{ k: [span(t("Scope"), "muted")], v: [span(createScope, "accent")] },
+						{ k: [span(t("Scope"), "muted")], v: [span(t(createScope), "accent")] },
 					]}
 				/>,
 				<section head={[span("whenToUse", "muted")]}>
@@ -1120,7 +1129,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				<text
 					spans={() => [
 						span(`${t("Describe what the agent should do; scope:")} `, "muted"),
-						span(createScope, "accent"),
+						span(t(createScope), "accent"),
 					]}
 					wrap="word"
 				/>,
@@ -1295,8 +1304,8 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				<text
 					key="search"
 					spans={[
-						span("search: ", "muted"),
-						search.text ? span(search.text, "accent") : span("type to filter", "dim"),
+						span(`${t("search:")} `, "muted"),
+						search.text ? span(search.text, "accent") : span(t("type to filter"), "dim"),
 					]}
 					truncate="end"
 				/>,

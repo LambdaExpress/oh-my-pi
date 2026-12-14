@@ -545,9 +545,10 @@ export function frameDataBytes(frames: readonly Pick<Frame, "data">[]): number {
 	return frames.reduce((sum, frame) => sum + frame.data.length, 0);
 }
 
-/** Safe floor for a deployment whose catalog rules set no `image-count-budget`
- *  (strictest mainstream measured: Groq ~5). */
-export const DEFAULT_PROVIDER_IMAGE_BUDGET = 5;
+/** Default per-request image cap for a deployment whose catalog rules set no
+ *  `image-count-budget` (matching typical mainstream vision hosts; stricter
+ *  hosts such as Groq declare their own `image-count-budget` in KDL). */
+export const DEFAULT_PROVIDER_IMAGE_BUDGET = 200;
 
 let fallbackProviderImageBudget = DEFAULT_PROVIDER_IMAGE_BUDGET;
 

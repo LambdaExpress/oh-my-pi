@@ -350,10 +350,10 @@ const ASYNC_WAIT_LISTED_IDS = 3;
 
 function describeWaitedIds(ids: readonly string[], noun: string): string | undefined {
 	if (ids.length === 0) return undefined;
-	if (ids.length === 1) return `${noun} ${ids[0]}`;
+	if (ids.length === 1) return t("{noun} {id}", { noun: t(noun), id: ids[0] });
 	const listed = ids.slice(0, ASYNC_WAIT_LISTED_IDS).join(", ");
 	const more = ids.length > ASYNC_WAIT_LISTED_IDS ? ` +${ids.length - ASYNC_WAIT_LISTED_IDS}` : "";
-	return `${ids.length} ${noun}s: ${listed}${more}`;
+	return t("{count} {noun}s: {ids}{more}", { count: ids.length, noun: t(noun), ids: listed, more });
 }
 
 /**
@@ -366,14 +366,14 @@ function formatAsyncWaitLabel(sources: WakeSources | undefined): string {
 		describeWaitedIds(sources?.jobs ?? [], "background job"),
 		describeWaitedIds(sources?.agents ?? [], "agent"),
 	].filter(part => part !== undefined);
-	if (parts.length > 0) return `Waiting for ${parts.join("; ")}`;
-	return sources?.queued ? "Delivering queued results" : "Waiting for background work";
+	if (parts.length > 0) return t("Waiting for {sources}", { sources: parts.join("; ") });
+	return sources?.queued ? t("Delivering queued results") : t("Waiting for background work");
 }
 
 /** Working-row text while the primary loop is parked until its advisors catch up on review. */
 function formatAdvisorWaitLabel(advisors: readonly string[]): string {
 	const named = describeWaitedIds(advisors, "advisor");
-	return named ? `Waiting for review by ${named}` : "Waiting for advisor review";
+	return named ? t("Waiting for review by {advisors}", { advisors: named }) : t("Waiting for advisor review");
 }
 
 /** Render args for a live card: the harness strips `i` from executed args, but the stored block keeps it. */
@@ -715,7 +715,10 @@ export class EventController {
 			retry_fallback_applied: e => this.#handleRetryFallbackApplied(e),
 			retry_fallback_succeeded: e => this.#handleRetryFallbackSucceeded(e),
 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
-			context_injected: async e => this.ctx.presentInjectNotice(e.items),
+			context_injected: async e => {
+				this.ctx.presentInjectNotice(e.items);
+				this.#repositionPendingReply();
+			},
 			async_job_update: e => this.#handleAsyncJobUpdate(e),
 			todo_reminder: e => this.#handleTodoReminder(e),
 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
@@ -1626,9 +1629,11 @@ export class EventController {
 		this.#presentPendingReply(live);
 	}
 
-	/** Keep a pending reply below a prompt whose event reached the UI after its request was sent. */
+	/** Keep a pending reply below prompts and injection notices that arrive after its request was sent. */
 	#repositionPendingReply(): void {
-		const trace = this.#pendingReply?.request.peek();
+		const pending = this.#pendingReply;
+		if (!pending || this.ctx.shell.transcript.blocks().at(-1) === pending.block) return;
+		const trace = pending.request.peek();
 		if (trace) this.#presentPendingReply(trace);
 	}
 
@@ -2324,14 +2329,12 @@ export class EventController {
 				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast);
 			} else if (!replayedRequest) {
 				this.ctx.addMessageToChat(event.message);
-				if (event.message.role !== "custom" || event.message.display) {
-					this.#repositionPendingReply();
-				}
 			}
 			if (request) {
 				this.#attachCompletedRunRequest(request);
 				this.ctx.flushDeferredInjectNotice();
 			}
+			if (request || event.message.role !== "custom" || event.message.display) this.#repositionPendingReply();
 			// Queued custom-message chips are derived from the agent queue; refresh the
 			// pending bar when the queued custom is consumed so the chip disappears
 			// immediately.
@@ -2378,7 +2381,6 @@ export class EventController {
 				// live-region block boundaries. addMessageToChat materializes clickable image
 				// links via the synchronous putBlobSync fallback, so no await is needed here.
 				this.ctx.addMessageToChat(event.message);
-				this.#repositionPendingReply();
 			}
 
 			// Never clear the editor here. A local submission (optimistic or
@@ -2394,6 +2396,7 @@ export class EventController {
 				this.ctx.flushDeferredInjectNotice();
 				this.ctx.updatePendingMessagesDisplay();
 			}
+			this.#repositionPendingReply();
 		} else if (event.message.role === "developer") {
 			// A run-initiating synthetic developer prompt (auto-continue, or a
 			// queued follow-up drained inside the current run — plan approval, /goal)

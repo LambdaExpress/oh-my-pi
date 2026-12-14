@@ -46,7 +46,7 @@ import {
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
-import { t, toolActivityLabel } from "../../i18n";
+import { t } from "../../i18n";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
 import { readImageHeaderDimensions } from "../../utils/image-resize";
@@ -710,7 +710,7 @@ export class ToolCall {
 			parts.push(...activitySpans(meta, "dim"));
 		}
 		return {
-			label: toolActivityLabel(sanitizeDisplaySingleLine(label)),
+			label: sanitizeDisplaySingleLine(label),
 			...(parts.length > 0 ? { detail: parts } : running ? { detail: t("running") } : {}),
 		};
 	};
@@ -960,7 +960,7 @@ function imagePlaceholderLinks(result: ToolCallResult | undefined): readonly Ima
 	return links.length > 0 ? links : undefined;
 }
 
-/** The `tool` node props for one call state (pure; the block and the tool tests share it). */
+/** The `tool` node props for one call state (the block and the tool tests share it). */
 export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 	const { view, status } = input;
 	const head = view?.head;

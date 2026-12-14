@@ -97,7 +97,7 @@ export function formatAdvisorTools(tools: readonly string[] | undefined): string
 export function formatReviewCadence(advisor: AdvisorConfig): string {
 	const interval = advisor.reviewInterval ?? 1;
 	return t("{mode} · every {interval} eligible update{s}", {
-		mode: advisor.reviewMode ?? "turn",
+		mode: t(advisor.reviewMode ?? "turn"),
 		interval,
 		s: interval === 1 ? "" : "s",
 	});

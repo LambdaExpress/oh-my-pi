@@ -14,6 +14,7 @@ import { formatCost } from "../../../modes/view-model/overlays/agent-hub-rendere
 import { type AgentRecordLike, type AgentStatus, MAIN_AGENT_ID } from "../../../registry/agent-hub-types";
 import type { ObservableSession } from "../../../task/session-observer-registry";
 import { parseThinkingLevel } from "../../../thinking/levels";
+import { t } from "../../../i18n";
 
 /** The roster's lifecycle order: live first, killed last. */
 export const STATUS_ORDER: Readonly<Record<AgentStatus, number>> = { running: 0, idle: 1, parked: 2, aborted: 3 };
@@ -147,17 +148,17 @@ export function formatMetricDuration(metrics: AgentMetrics): string | undefined 
 	const ms = Number.isFinite(metrics.durationMs) ? metrics.durationMs : 0;
 	if (ms <= 0) return undefined;
 	const kind = metrics.durationKind === "active" ? "active" : metrics.durationKind === "span" ? "span" : "duration";
-	return `${formatDuration(ms)} ${kind}`;
+	return `${formatDuration(ms)} ${t(kind)}`;
 }
 
 /** `$0.042 · 1m5s active · 4 req · 9 tools · 12K tok`. */
 export function metricsText(metrics: AgentMetrics, sep: string): string {
 	return [
 		formatCost(metrics.cost),
-		formatMetricDuration(metrics) ?? "time —",
-		`${formatNumber(metrics.requests)} req`,
-		`${formatNumber(metrics.tools)} tools`,
-		`${formatNumber(metrics.tokens)} tok`,
+		formatMetricDuration(metrics) ?? t("time —"),
+		t("{count} req", { count: formatNumber(metrics.requests) }),
+		t("{count} tools", { count: formatNumber(metrics.tools) }),
+		t("{count} tok", { count: formatNumber(metrics.tokens) }),
 	].join(sep);
 }
 

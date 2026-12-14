@@ -23,6 +23,7 @@ import type { SetupScene } from "../types";
 import { keyLabel } from "./choice";
 import { pickerAction } from "../../overlays/pickers/select-sheet";
 import { actionKeyId, cancelKbd, confirmKbd } from "../../keys/hints";
+import { t } from "../../../i18n";
 
 /** Rows of the browser around its list: search, blank, blank, two detail rows. */
 const BROWSER_CHROME_ROWS = 5;
@@ -129,29 +130,31 @@ export const modelScene: SetupScene = {
 		const retrying = (): boolean => items().length === 0 && discovery().kind === "failed";
 		const head = (): string => {
 			const target = saving();
-			if (target !== undefined) return `Saving ${target} as the default model…`;
+			if (target !== undefined) return t("Saving {model} as the default model…", { model: target });
 			const state = discovery();
-			if (state.kind === "running") return "Discovering available models…";
+			if (state.kind === "running") return t("Discovering available models…");
 			if (state.kind === "failed") return state.message;
 			return (
 				saveError() ??
-				`Type to search. ${keyLabel(actionKeyId("tui.select.confirm", "enter"))} saves the highlighted model as your default.`
+				t("Type to search. {key} saves the highlighted model as your default.", {
+					key: keyLabel(actionKeyId("tui.select.confirm", "enter")),
+				})
 			);
 		};
 		const actions = (): TspPickerAction[] => {
-			const skipAction = pickerAction("skip", "Skip", cancelKbd(), { end: true });
-			if (retrying()) return [skipAction, pickerAction("retry", "Retry", confirmKbd(), { primary: true })];
-			const save = pickerAction("save", "Set as default", confirmKbd(), { primary: true });
+			const skipAction = pickerAction("skip", t("Skip"), cancelKbd(), { end: true });
+			if (retrying()) return [skipAction, pickerAction("retry", t("Retry"), confirmKbd(), { primary: true })];
+			const save = pickerAction("save", t("Set as default"), confirmKbd(), { primary: true });
 			if (saving() !== undefined)
-				return [skipAction, { ...save, label: "Saving…", disabled: "Saving the default model" }];
-			return [skipAction, browser.selected() ? save : { ...save, disabled: "No model highlighted" }];
+				return [skipAction, { ...save, label: t("Saving…"), disabled: t("Saving the default model") }];
+			return [skipAction, browser.selected() ? save : { ...save, disabled: t("No model highlighted") }];
 		};
 		// Provider groups while browsing; one ranked "Matches" block while searching.
 		const rows = computed(() => {
 			const filtering = browser.query.trim().length > 0;
 			return browser.pickerRows(
 				browser.pickerItems(items()),
-				{ providers: !filtering, rest: filtering ? "Matches" : "All models" },
+				{ providers: !filtering, rest: t(filtering ? "Matches" : "All models") },
 				current(),
 			);
 		});
@@ -174,13 +177,13 @@ export const modelScene: SetupScene = {
 		const subtitle = (): TspText => {
 			const target = saving();
 			if (target !== undefined)
-				return [{ t: "Saving " }, { s: "mono", t: target }, { t: " as your default model…" }];
+				return [{ t: t("Saving ") }, { s: "mono", t: target }, { t: t(" as your default model…") }];
 			const error = saveError();
-			if (error !== undefined) return [{ s: "error", t: `Couldn't save the default model: ${error}` }];
+			if (error !== undefined) return [{ s: "error", t: t("Couldn't save the default model: {error}", { error }) }];
 			const state = discovery();
-			if (items().length > 0 && state.kind === "running") return "Looking for more models…";
+			if (items().length > 0 && state.kind === "running") return t("Looking for more models…");
 			if (items().length > 0 && state.kind === "failed") return [{ s: "error", t: state.message }];
-			return "Used by new sessions. Change it with /model.";
+			return t("Used by new sessions. Change it with /model.");
 		};
 		return {
 			body: (
@@ -188,15 +191,15 @@ export const modelScene: SetupScene = {
 					<picker
 						key="picker"
 						role="omp.setup.sheet"
-						title="Choose your default model"
+						title={() => t("Choose your default model")}
 						subtitle={subtitle}
 						icon="cpu"
-						noun="models"
+						noun={() => t("models")}
 						size="lg"
 						layout="rows"
 						preview="side"
-						placeholder="Search models…"
-						empty="No models yet. Skip this step and run /login to sign in to a provider."
+						placeholder={() => t("Search models…")}
+						empty={() => t("No models yet. Skip this step and run /login to sign in to a provider.")}
 						state={pickerState}
 						message={() => {
 							const state = discovery();

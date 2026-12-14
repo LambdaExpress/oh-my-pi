@@ -10,6 +10,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatKey } from "@oh-my-pi/pi-tui/theme/keys";
 import type { SceneContext } from "../types";
 import { listKeyId } from "../../../config/keybindings/matchers";
+import { t } from "../../../i18n";
 
 /** One choice of a list scene. */
 export interface Choice<T extends string> {
@@ -123,7 +124,7 @@ export function ChoiceList<T extends string>(props: { readonly model: ChoiceMode
 		<col role="omp.select" term={{ pointer: listPointer() }}>
 			<list
 				key="list"
-				empty="No items"
+				empty={() => t("No items")}
 				max={{ lines: model.choices.length }}
 				selected={model.selected}
 				onSelect={item => model.highlight(item as T)}
@@ -134,7 +135,11 @@ export function ChoiceList<T extends string>(props: { readonly model: ChoiceMode
 			>
 				<For each={() => model.choices}>
 					{choice => (
-						<item key={choice.value} label={[{ t: choice.label }]} detail={[{ s: "muted", t: choice.detail }]} />
+						<item
+							key={choice.value}
+							label={() => [{ t: t(choice.label) }]}
+							detail={() => [{ s: "muted", t: t(choice.detail) }]}
+						/>
 					)}
 				</For>
 			</list>

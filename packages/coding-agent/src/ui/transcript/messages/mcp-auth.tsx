@@ -10,19 +10,20 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import "../../styles/messages/mcp-auth";
+import { t } from "../../../i18n";
 
 /** A labelled URL that copies on click and wraps anywhere, so no parameter is hidden. */
 function UrlCopyRow(props: { readonly label: string; readonly url: string }): JSXNode {
 	return (
 		<text
-			spans={[
-				{ t: `${props.label} `, s: "muted" },
+			spans={() => [
+				{ t: `${t(props.label)} `, s: "muted" },
 				{ t: props.url, s: "mono", href: props.url },
 			]}
 			wrap="char"
 			href={props.url}
 			actions={{ click: "copy", menu: ["copy", "open"] }}
-			title="Copy URL"
+			title={() => t("Copy URL")}
 		/>
 	);
 }
@@ -31,9 +32,9 @@ export function McpAuthorizationLink(props: { readonly url: string; readonly lau
 	const launchUrl = props.launchUrl && props.launchUrl !== props.url ? props.launchUrl : undefined;
 	return (
 		<col role="omp.mcp.auth-link" gap="xs" term={{ url: props.url, launchUrl }}>
-			<text spans={[{ t: "Open authorization URL:", s: "success" }]} />
+			<text spans={() => [{ t: t("Open authorization URL:"), s: "success" }]} />
 			<text
-				spans={[{ t: "Click here to authorize", s: "link", href: props.url }]}
+				spans={() => [{ t: t("Click here to authorize"), s: "link", href: props.url }]}
 				href={props.url}
 				actions={{ click: "open", menu: ["open", "copy"] }}
 			/>

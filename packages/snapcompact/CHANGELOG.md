@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Raised `DEFAULT_PROVIDER_IMAGE_BUDGET` from 5 to 200 for deployments without an explicit catalog `image-count-budget` rule, while keeping Groq's 5-image cap in its provider rules.
+
 ## [19.4.5] - 2026-12-05
 
 ### Added

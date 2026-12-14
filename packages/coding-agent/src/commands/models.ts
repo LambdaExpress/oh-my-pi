@@ -7,6 +7,7 @@ import { APP_NAME } from "@oh-my-pi/pi-utils";
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { modelsHelp as commandHelp } from "../cli/command-help";
 import { resolveModelsArgs, runModelsCommand } from "../cli/models-cli";
+import { t } from "../i18n";
 
 const MODEL_KIND_OPTIONS: readonly (ModelKind | "all")[] = [...MODEL_KINDS, "all"];
 
@@ -45,12 +46,12 @@ export default class Models extends Command {
 	};
 
 	static examples = [
-		`# List available chat models, grouped by provider\n  ${APP_NAME} models`,
-		`# List models of every catalog kind\n  ${APP_NAME} models --kind all`,
-		`# List one provider's models (any provider name works)\n  ${APP_NAME} models openai-codex`,
-		`# Find models by substring\n  ${APP_NAME} models find minimax`,
-		`# Force a fresh catalog fetch (replaces rm -rf ~/.omp/models.db)\n  ${APP_NAME} models refresh`,
-		`# Machine-readable output\n  ${APP_NAME} models --json`,
+		`${t("# List available chat models, grouped by provider")}\n  ${APP_NAME} models`,
+		`${t("# List models of every catalog kind")}\n  ${APP_NAME} models --kind all`,
+		`${t("# List one provider's models (any provider name works)")}\n  ${APP_NAME} models openai-codex`,
+		`${t("# Find models by substring")}\n  ${APP_NAME} models find minimax`,
+		`${t("# Force a fresh catalog fetch (replaces rm -rf ~/.omp/models.db)")}\n  ${APP_NAME} models refresh`,
+		`${t("# Machine-readable output")}\n  ${APP_NAME} models --json`,
 	];
 
 	async run(): Promise<void> {

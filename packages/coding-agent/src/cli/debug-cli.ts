@@ -16,6 +16,7 @@ import {
 	parseDebugResult,
 	validateProfileSeconds,
 } from "../debug/debug-request";
+import { t } from "../i18n";
 import { writeFileAtomically } from "../utils/atomic-file";
 
 /** Wait for a non-profile action, and beyond the window for `profile`, when `--timeout` is not given. */
@@ -40,8 +41,11 @@ export async function runDebugCommand(args: DebugCommandArgs): Promise<void> {
 			if (!result.ok) process.exitCode = 1;
 			return;
 		}
-		if (!result.ok) throw new Error(`omp debug ${result.action} failed in the target: ${result.error}`);
-		process.stdout.write(`${chalk.green(`${result.action} saved:`)} ${result.path}\n`);
+		if (!result.ok)
+			throw new Error(
+				t("omp debug {action} failed in the target: {error}", { action: result.action, error: result.error }),
+			);
+		process.stdout.write(`${chalk.green(t("{action} saved:", { action: result.action }))} ${result.path}\n`);
 		if (result.summary) process.stdout.write(`${result.summary}\n`);
 	} catch (error) {
 		console.error(chalk.red(error instanceof Error ? error.message : String(error)));

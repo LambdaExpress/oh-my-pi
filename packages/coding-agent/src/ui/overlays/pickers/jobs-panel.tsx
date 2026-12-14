@@ -388,10 +388,12 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 				view().rows.length === 0 ? (
 					<col key="empty" role="omp.jobs.empty" align="center">
 						<icon name="jobs" />
-						<text role="omp.jobs.empty.title" text="No background jobs" />
+						<text role="omp.jobs.empty.title" text={() => t("No background jobs")} />
 						<text
 							role="omp.jobs.empty.note"
-							text="Commands and subagent tasks started in the background show up here while they run."
+							text={() =>
+								t("Commands and subagent tasks started in the background show up here while they run.")
+							}
 							wrap="word"
 						/>
 					</col>

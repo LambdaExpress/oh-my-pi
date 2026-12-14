@@ -132,10 +132,10 @@ export function groupHeaderSpans(group: ContextThinkingGroup, category: ContextC
 export function previewHintSpans(confirm?: string): TspSpan[] {
 	return confirm
 		? [
-				{ s: "dim", t: "  … more · " },
-				{ s: "accent", t: `${confirm} View Content` },
+				{ s: "dim", t: t("  … more · ") },
+				{ s: "accent", t: `${confirm} ${t("View Content")}` },
 			]
-		: [{ s: "dim", t: "  … more" }];
+		: [{ s: "dim", t: t("  … more") }];
 }
 
 const TIMESTAMP_FORMAT = {

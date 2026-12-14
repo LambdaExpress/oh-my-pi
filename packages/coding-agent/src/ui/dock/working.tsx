@@ -9,7 +9,7 @@
  *   (`kbd` + Stop/Cancel) whose click sends `interrupt`.
  * - In a text terminal (`src/ui/styles/dock/working.ts`): a blank row, then
  *   the interrupt key where a spinner would stand (the status line already
- *   spins) and the label shimmering; maintenance runs (compaction, a retry
+ *   spins), the dim elapsed time and the label shimmering; maintenance runs (compaction, a retry
  *   countdown) show a spinner and a muted line ending in `(⎋ to cancel)`. A
  *   right-docked trailer (tok/s, a title) follows when there is room.
  *
@@ -31,6 +31,7 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import "../styles/dock";
 import type { WorkingTerm } from "../styles/dock/working";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
+import { t } from "../../i18n";
 import { formatTooltipKey } from "../keys/hints";
 
 /** A maintenance run in the working row's place: a retry waiting out its delay, or context compaction. */
@@ -98,7 +99,7 @@ function oneRow(text: string): string {
 export function workingLabel(spec: WorkingSpec): string {
 	const variant = spec.variant;
 	if (variant?.kind === "retry") {
-		const attempt = `Retrying · attempt ${variant.attempt} of ${variant.max}`;
+		const attempt = t("Retrying · attempt {attempt} of {max}", { attempt: variant.attempt, max: variant.max });
 		return variant.reason ? `${attempt} · ${variant.reason}` : attempt;
 	}
 	return oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
@@ -109,10 +110,16 @@ export function workingMessage(spec: WorkingSpec, now: number, keyLabel: (key: s
 	const variant = spec.variant;
 	// Only a maintenance line names the cancel key; the working look draws the key as its glyph.
 	const cancel =
-		variant === undefined || spec.interruptKey === undefined ? "" : ` (${keyLabel(spec.interruptKey)} to cancel)`;
+		variant === undefined || spec.interruptKey === undefined
+			? ""
+			: ` ${t("({key} to cancel)", { key: keyLabel(spec.interruptKey) })}`;
 	if (variant?.kind === "retry") {
 		const remaining = Math.max(0, variant.delayMs - (now - spec.startedAt));
-		const wait = `Retrying (${variant.attempt}/${variant.max}) in ${formatDuration(remaining)}`;
+		const wait = t("Retrying ({attempt}/{max}) in {time}", {
+			attempt: variant.attempt,
+			max: variant.max,
+			time: formatDuration(remaining),
+		});
 		return `${variant.reason ? `${wait} · ${variant.reason}` : `${wait}…`}${cancel}`;
 	}
 	const label = oneRow(typeof spec.label === "function" ? spec.label() : spec.label);
@@ -147,9 +154,10 @@ export function WorkingRow(props: WorkingRowProps): JSXNode {
 	const accent = computed(() => read(spec.accent));
 	const palette = computed(() => (accent() ? ACCENT_PALETTE : DEFAULT_PALETTE));
 	const spans = (): TspSpan[] => (label() === "" ? [] : [{ t: label(), s: palette().mid }]);
-	const verb = variant?.kind === "retry" ? "Cancel" : "Stop";
+	const verb = variant?.kind === "retry" ? t("Cancel") : t("Stop");
 	const term = (): WorkingTerm => ({
 		look: variant ? "maintenance" : "working",
+		startedAt: spec.startedAt,
 		key: spec.interruptKey,
 		tone: variant?.kind === "retry" ? "warning" : "accent",
 		message: (time, keyLabel) => workingMessage(spec, time, keyLabel),
@@ -207,7 +215,7 @@ export function RetryHint(props: { readonly retryKey: string; readonly nodeKey?:
 		<row key={props.nodeKey} role="omp.hint.retry" gap="sm" align="center" term={{ key: props.retryKey }}>
 			<icon name="loop" tone="muted" />
 			<kbd key="key" keys={kbdKeys(props.retryKey)} />
-			<text spans={[{ t: "to retry", s: "muted" }]} />
+			<text spans={() => [{ t: t("to retry"), s: "muted" }]} />
 		</row>
 	);
 }

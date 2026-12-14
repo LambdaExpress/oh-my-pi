@@ -270,14 +270,18 @@ export function createTerminalDriver(
 	const emitResize = (): void => {
 		for (const listener of resizeListeners) listener(terminal.columns, terminal.rows);
 	};
+	const nativeConpty = (): boolean => terminal.identity.conpty && !isWsl(env, process.platform);
+	const herdr = (): boolean => terminal.identity.multiplexer === "herdr";
 	const writer = new FrameWriter({
 		sink,
 		columns: terminal.columns,
 		rows: terminal.rows,
 		synchronizedOutput: () => terminal.capabilities.synchronizedOutput,
 		multiplexer: multiplexed,
-		// Inside a multiplexer the mux, not conhost, owns the grid and answers the cursor report.
-		hostOwnsGrid: () => terminal.identity.conpty && !multiplexed(),
+		// Inside a POSIX multiplexer (tmux/screen/zellij/herdr on Unix or WSL) the mux, not conhost,
+		// owns the grid and answers the cursor report. On native Windows ConPTY, conhost still sits
+		// directly in front of the process inside Herdr panes and re-emits the viewport on resize.
+		hostOwnsGrid: () => terminal.identity.conpty && (!multiplexed() || (herdr() && nativeConpty())),
 		warp,
 		// Herdr: an alt-screen switch toggles its scrollbar gutter (#8433), changing pane width by one
 		// column and looping resize -> ?1049h/l -> SIGWINCH. Repaint in place like Warp outside muxes.
@@ -289,15 +293,14 @@ export function createTerminalDriver(
 		inPlaceResize: () =>
 			forcedInPlace ??
 			((warp() && !multiplexed() && !terminal.identity.conpty) ||
-				terminal.identity.multiplexer === "herdr" ||
+				(herdr() && !nativeConpty()) ||
 				(isHerdrDesktopTerminal(env) &&
 					(terminal.identity.multiplexer === null || terminal.identity.multiplexer === "orca") &&
-					!(terminal.identity.conpty && !isWsl(env, process.platform)))),
+					!nativeConpty())),
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
-			resizeScrollback === "rebuild" &&
-			terminal.capabilities.synchronizedOutput &&
-			tmux(),
+			((herdr() && nativeConpty()) ||
+				(resizeScrollback === "rebuild" && terminal.capabilities.synchronizedOutput && tmux())),
 		renewsSynchronizedOutput: tmux,
 		growsBeforeResize: tmux,
 		resizeScrollback,

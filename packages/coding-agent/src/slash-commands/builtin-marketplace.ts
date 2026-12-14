@@ -50,25 +50,25 @@ export async function reloadTuiPluginState(ctx: InteractiveModeContext): Promise
 const QUICK_START = "/marketplace add anthropics/claude-plugins-official";
 
 function marketplaceHelp(tui: boolean): string {
-	return t(
-		[
-			"Marketplace commands:",
-			`  /marketplace                              ${tui ? "Browse and install plugins" : "List configured marketplaces"}`,
-			"  /marketplace add <source>                  Add a marketplace (e.g. owner/repo)",
-			"  /marketplace remove <name>                 Remove a marketplace",
-			"  /marketplace update [name]                 Re-fetch catalog(s)",
-			"  /marketplace list                          List configured marketplaces",
-			"  /marketplace discover [marketplace]        Browse available plugins",
-			"  /marketplace install <name@marketplace>    Install a plugin",
-			"  /marketplace uninstall <name@marketplace>  Uninstall a plugin",
-			"  /marketplace installed                     List installed plugins",
-			"  /marketplace upgrade [name@marketplace]    Upgrade plugin(s)",
-			"",
-			"Quick start:",
-			`  ${QUICK_START}`,
-			...(tui ? ["  /marketplace                               (opens interactive browser)"] : []),
-		].join("\n"),
-	);
+	return [
+		"Marketplace commands:",
+		`  /marketplace                              ${tui ? "Browse and install plugins" : "List configured marketplaces"}`,
+		"  /marketplace add <source>                  Add a marketplace (e.g. owner/repo)",
+		"  /marketplace remove <name>                 Remove a marketplace",
+		"  /marketplace update [name]                 Re-fetch catalog(s)",
+		"  /marketplace list                          List configured marketplaces",
+		"  /marketplace discover [marketplace]        Browse available plugins",
+		"  /marketplace install <name@marketplace>    Install a plugin",
+		"  /marketplace uninstall <name@marketplace>  Uninstall a plugin",
+		"  /marketplace installed                     List installed plugins",
+		"  /marketplace upgrade [name@marketplace]    Upgrade plugin(s)",
+		"",
+		"Quick start:",
+		`  ${QUICK_START}`,
+		...(tui ? ["  /marketplace                               (opens interactive browser)"] : []),
+	]
+		.map(line => t(line))
+		.join("\n");
 }
 
 /** Where a `/marketplace` subcommand reports, and how its output differs between the TUI and ACP. */

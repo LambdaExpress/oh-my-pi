@@ -38,7 +38,7 @@ import type {
 	TspPickerScope,
 	TspSpan,
 } from "@oh-my-pi/pi-wire";
-import { t } from "../../../i18n";
+import { getLocale, t } from "../../../i18n";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import {
 	type AgentActivityKind,
@@ -921,12 +921,12 @@ export function AgentHub<T extends AgentRecordLike>(
 		const badges: NonNullable<TspPickerItem["badges"]>[number][] = [];
 		const role = session?.progress?.modelRole ?? ref.history?.modelRole;
 		if (role && props.getRoleInfo)
-			badges.push({ text: roleBadge(role, props.getRoleInfo(role)).text, title: "Model role" });
-		if (ref.kind === "advisor") badges.push({ text: "read-only", tone: "warning" });
+			badges.push({ text: roleBadge(role, props.getRoleInfo(role)).text, title: t("Model role") });
+		if (ref.kind === "advisor") badges.push({ text: t("read-only"), tone: "warning" });
 		const unread = props.irc.unreadCount(ref.id);
-		if (unread > 0) badges.push({ text: `${unread} unread`, tone: "warning" });
+		if (unread > 0) badges.push({ text: t("{count} unread", { count: unread }), tone: "warning" });
 		if (viewMode === "roster" && ref.parentId && ref.parentId !== MAIN_AGENT_ID)
-			badges.push({ text: `↳ ${sanitizeDisplaySingleLine(ref.parentId)}`, tone: "muted", title: "Spawned by" });
+			badges.push({ text: `↳ ${sanitizeDisplaySingleLine(ref.parentId)}`, tone: "muted", title: t("Spawned by") });
 		const model = hubModel(ref, session);
 		let item: TspPickerItem = {
 			id: ref.id,
@@ -935,7 +935,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			dot: STATUS_DOT[ref.status],
 			detail: task ? taskSummary(task) : undefined,
 			chips: model
-				? [{ text: model.fallback ? `fallback → ${model.text}` : model.text, dot: model.levelColor }]
+				? [{ text: model.fallback ? `${t("fallback")} → ${model.text}` : model.text, dot: model.levelColor }]
 				: undefined,
 			badges: badges.length > 0 ? badges.slice(0, 3) : undefined,
 		};
@@ -953,7 +953,7 @@ export function AgentHub<T extends AgentRecordLike>(
 			cost: formatCost(metrics.cost),
 			time: clocked
 				? metrics.durationMs + (progressAt === undefined ? 0 : Math.max(0, at - progressAt))
-				: (formatMetricDuration(metrics)?.replace(/ \w+$/, "") ?? "0ms"),
+				: (formatMetricDuration(metrics)?.replace(/ \S+$/, "") ?? "0ms"),
 			req: metrics.requests,
 			tools: metrics.tools,
 			tok: metrics.tokens,
@@ -961,16 +961,20 @@ export function AgentHub<T extends AgentRecordLike>(
 		let title: string | undefined;
 		if (metrics.contextTokens !== undefined && metrics.contextWindow) {
 			facts.ctx = Math.max(0, Math.min(1, metrics.contextTokens / metrics.contextWindow));
-			title = `Context ${formatNumber(metrics.contextTokens)} / ${formatNumber(metrics.contextWindow)}`;
+			title = t("Context {tokens} / {window}", {
+				tokens: formatNumber(metrics.contextTokens),
+				window: formatNumber(metrics.contextWindow),
+			});
 		}
 		return { ...item, facts, title };
 	};
 
 	/** The roster's picker items, kept across selection moves (a 10k roster rebuilds them only when it changes). */
-	let agentItems: { rows: readonly T[]; epoch: number; items: TspPickerItem[] } | undefined;
+	let agentItems: { rows: readonly T[]; epoch: number; locale: string; items: TspPickerItem[] } | undefined;
 	const rosterItems = (at: number): TspPickerItem[] => {
-		if (agentItems?.rows !== rows || agentItems.epoch !== rosterEpoch)
-			agentItems = { rows, epoch: rosterEpoch, items: rows.map(ref => agentItem(ref, at)) };
+		const locale = getLocale();
+		if (agentItems?.rows !== rows || agentItems.epoch !== rosterEpoch || agentItems.locale !== locale)
+			agentItems = { rows, epoch: rosterEpoch, locale, items: rows.map(ref => agentItem(ref, at)) };
 		return agentItems.items;
 	};
 
@@ -979,34 +983,39 @@ export function AgentHub<T extends AgentRecordLike>(
 		const children = childrenByParent.get(ref.id) ?? [];
 		const facts: { k: string; v: TspSpan[] | string }[] = [];
 		const task = agentTask(ref, session);
-		if (task) facts.push({ k: "Task", v: taskSummary(task) });
+		if (task) facts.push({ k: t("Task"), v: taskSummary(task) });
 		const current = agentCurrent(ref, session, SEP);
 		if (current) {
 			const value = [span(sanitizeDisplaySingleLine(current))];
 			if (progress?.retryState)
 				value.push(
-					span(`${SEP}retry ${progress.retryState.attempt}/${progress.retryState.maxAttempts}`, "warning"),
+					span(
+						`${SEP}${t("retry {attempt}/{maxAttempts}", { attempt: progress.retryState.attempt, maxAttempts: progress.retryState.maxAttempts })}`,
+						"warning",
+					),
 				);
-			facts.push({ k: "Current", v: value });
+			facts.push({ k: t("Current"), v: value });
 		}
-		facts.push({ k: "Usage", v: metrics ? metricsText(metrics, SEP) : [span("usage —", "dim")] });
+		facts.push({ k: t("Usage"), v: metrics ? metricsText(metrics, SEP) : [span(t("usage —"), "dim")] });
 		facts.push({
-			k: "Lineage",
-			v: `Spawned by ${sanitizeDisplaySingleLine(ref.parentId ?? MAIN_AGENT_ID)}${children.length > 0 ? `${SEP}${children.length} ${children.length === 1 ? "child" : "children"}` : ""}`,
+			k: t("Lineage"),
+			v: `${t("Spawned by {parent}", { parent: sanitizeDisplaySingleLine(ref.parentId ?? MAIN_AGENT_ID) })}${children.length > 0 ? `${SEP}${t(children.length === 1 ? "{count} child" : "{count} children", { count: children.length })}` : ""}`,
 		});
 		if (children.length > 0) {
 			const named = children.slice(0, NATIVE_CHILD_IDS).map(child => sanitizeDisplaySingleLine(child.id));
 			const more = children.length - named.length;
-			facts.push({ k: "Children", v: [span(`${named.join(", ")}${more > 0 ? `, … +${more}` : ""}`, "dim")] });
+			facts.push({ k: t("Children"), v: [span(`${named.join(", ")}${more > 0 ? `, … +${more}` : ""}`, "dim")] });
 		}
-		facts.push({ k: "Registered", v: [span(localDateTime(ref.createdAt), "dim")] });
+		facts.push({ k: t("Registered"), v: [span(localDateTime(ref.createdAt), "dim")] });
 		facts.push({
-			k: "Changes",
+			k: t("Changes"),
 			v: [
 				span(
-					ref.kind === "advisor" || ref.history?.readOnly
-						? "Read-only · 0 LoC"
-						: "Shared workspace · per-agent LoC not attributable",
+					t(
+						ref.kind === "advisor" || ref.history?.readOnly
+							? "Read-only · 0 LoC"
+							: "Shared workspace · per-agent LoC not attributable",
+					),
 					"dim",
 				),
 			],
@@ -1014,13 +1023,13 @@ export function AgentHub<T extends AgentRecordLike>(
 		const artifacts = ref.history;
 		if (artifacts?.outputPath)
 			facts.push({
-				k: "Output",
+				k: t("Output"),
 				v: [{ t: shortenPath(artifacts.outputPath), s: "path", href: `file://${artifacts.outputPath}` }],
 			});
-		if (artifacts?.patchPath) facts.push({ k: "Patch", v: [span(shortenPath(artifacts.patchPath), "path")] });
+		if (artifacts?.patchPath) facts.push({ k: t("Patch"), v: [span(shortenPath(artifacts.patchPath), "path")] });
 		for (const nested of artifacts?.nestedPatchPaths ?? [])
-			facts.push({ k: "Nested patch", v: [span(shortenPath(nested), "path")] });
-		if (artifacts?.branchName) facts.push({ k: "Worktree branch", v: [span(artifacts.branchName, "code")] });
+			facts.push({ k: t("Nested patch"), v: [span(shortenPath(nested), "path")] });
+		if (artifacts?.branchName) facts.push({ k: t("Worktree branch"), v: [span(artifacts.branchName, "code")] });
 		return facts;
 	};
 
@@ -1033,20 +1042,20 @@ export function AgentHub<T extends AgentRecordLike>(
 		const model = hubModel(ref, session);
 		if (model) {
 			const value: TspSpan[] = [];
-			if (model.fallback) value.push(span("fallback → ", "warning"));
+			if (model.fallback) value.push(span(`${t("fallback")} → `, "warning"));
 			value.push(span(model.text, "mono"));
-			if (model.level && model.levelColor) value.push(span(SEP, "dim"), span(model.level, model.levelColor));
+			if (model.level && model.levelColor) value.push(span(SEP, "dim"), span(t(model.level), model.levelColor));
 			const role = session?.progress?.modelRole ?? ref.history?.modelRole;
 			if (role && props.getRoleInfo) {
 				const badge = roleBadge(role, props.getRoleInfo(role));
 				value.push(span(SEP, "dim"), span(badge.text, badge.color));
 			}
-			facts.splice(facts[0]?.k === "Task" ? 1 : 0, 0, { k: "Model", v: value });
+			facts.splice(facts[0]?.k === t("Task") ? 1 : 0, 0, { k: t("Model"), v: value });
 		}
 		const out: JSXNode[] = [
 			<row key="title" role="omp.hub.title" gap="sm" align="center">
 				<text role="omp.picker.title" text={sanitizeDisplaySingleLine(ref.displayName || ref.id)} truncate="end" />
-				<badge text={ref.status} tone={STATUS_DOT[ref.status]} />
+				<badge text={() => t(ref.status)} tone={STATUS_DOT[ref.status]} />
 			</row>,
 		];
 		if (notice) out.push(<text key="notice" text={notice} tone="error" wrap="word" />);
@@ -1075,7 +1084,7 @@ export function AgentHub<T extends AgentRecordLike>(
 					gap="sm"
 					align="baseline"
 					actions={{ click: "transcript" }}
-					title="Open in transcript"
+					title={() => t("Open in transcript")}
 				>
 					<text spans={[span(activityClock(row.timestamp), "mono dim")]} />
 					<text
@@ -1087,8 +1096,8 @@ export function AgentHub<T extends AgentRecordLike>(
 			);
 		});
 		out.push(
-			<section key="recentActivity" head="Recent activity" role="omp.hub.activity">
-				{recent.length > 0 ? recent : <text spans={[span("No response or tool activity yet", "dim")]} />}
+			<section key="recentActivity" head={() => t("Recent activity")} role="omp.hub.activity">
+				{recent.length > 0 ? recent : <text spans={[span(t("No response or tool activity yet"), "dim")]} />}
 			</section>,
 		);
 		return out;
@@ -1123,7 +1132,7 @@ export function AgentHub<T extends AgentRecordLike>(
 					? t("No usage reported yet")
 					: [
 							formatCost(aggregate.cost),
-							...(aggregate.durationMs > 0 ? [formatMetricDuration(aggregate)!.replace(/ \w+$/, "")] : []),
+							...(aggregate.durationMs > 0 ? [formatMetricDuration(aggregate)!.replace(/ \S+$/, "")] : []),
 							t("{count} req", { count: formatNumber(aggregate.requests) }),
 							t("{count} tok", { count: formatNumber(aggregate.tokens) }),
 						].join(SEP),

@@ -44,6 +44,39 @@ describe("libkitty end-to-end", () => {
 		expect(hits.length).toBe(1);
 	});
 
+	it("paints deferred injection between the prompt and a reply mounted before the prompt event", async () => {
+		const { mode, session, term } = fixture;
+		await mode.init({ suppressWelcomeIntro: true });
+		mode.foldToolRows = true;
+		mode.presentInjectNotice([{ kind: "context-file", label: "AGENTS.md", preview: "Project rules" }]);
+		await term.settle();
+		expect(buffer().join("\n")).not.toContain("AGENTS.md");
+		if (!session.model) throw new Error("Expected a fixture model");
+		session.requests.begin(session.model);
+		try {
+			await mode.eventController.runSerialized(async () => {});
+			await mode.eventController.dispatchSessionEvent({
+				type: "message_start",
+				message: {
+					role: "user",
+					content: [{ type: "text", text: "INJECTION_ORDER_REQUEST" }],
+					attribution: "user",
+					timestamp: Date.now(),
+				},
+			});
+			const reply = createAssistantMessage("INJECTION_ORDER_ANSWER");
+			await mode.eventController.dispatchSessionEvent({ type: "message_start", message: reply });
+			await mode.eventController.dispatchSessionEvent({ type: "message_end", message: reply });
+			await term.waitFor(() => buffer().some(row => row.includes("INJECTION_ORDER_ANSWER")));
+			const text = buffer().join("\n");
+			expect(text.indexOf("AGENTS.md")).toBeGreaterThan(text.indexOf("INJECTION_ORDER_REQUEST"));
+			expect(text.indexOf("AGENTS.md")).toBeLessThan(text.indexOf("INJECTION_ORDER_ANSWER"));
+			expect(text.match(/AGENTS\.md/g)).toHaveLength(1);
+		} finally {
+			session.requests.release();
+		}
+	});
+
 	it("keeps the whole buffer clean across non-overflowing width resizes", async () => {
 		fixture.term.resize(140, 40);
 		await draft("MARKER_DRAFT");

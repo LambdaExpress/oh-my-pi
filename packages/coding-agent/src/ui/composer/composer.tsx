@@ -129,6 +129,7 @@ import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
 import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
+import { t } from "../../i18n";
 
 /**
  * Action prefix of the viewing header's links: `focus:<agent id>` views that agent, the main
@@ -2774,17 +2775,17 @@ export class Composer {
 						tone="warning"
 						align="center"
 						gap="xs"
-						title="Sending this message skips the questions above"
+						title={() => t("Sending this message skips the questions above")}
 					>
-						<text key="label" spans={[{ s: "warning", t: "skips ask" }]} wrap="none" />
+						<text key="label" spans={() => [{ s: "warning", t: t("skips ask") }]} wrap="none" />
 					</row>
 				);
 			}
 			if (!s) return null;
-			const title = s.excluded ? `${SHELL_TITLES[s.kind]} · not sent to the model` : SHELL_TITLES[s.kind];
+			const title = s.excluded ? `${SHELL_TITLES[s.kind]} · ${t("not sent to the model")}` : SHELL_TITLES[s.kind];
 			return (
 				<row key="mode" role="omp.composer.mode" align="center" gap="xs" title={title}>
-					{s.excluded && <icon key="excluded" name="eye-off" title="Not sent to the model" />}
+					{s.excluded && <icon key="excluded" name="eye-off" title={() => t("Not sent to the model")} />}
 					<text key="label" spans={[{ s: `${s.kind}Mode`, t: s.kind }]} wrap="none" />
 				</row>
 			);
@@ -2804,10 +2805,10 @@ export class Composer {
 					role="omp.composer.focus"
 					align="center"
 					gap="xs"
-					title={`Viewing subagent ${agent}: what you send goes to it`}
+					title={() => t("Viewing subagent {agent}: what you send goes to it", { agent })}
 				>
 					<icon key="icon" name="eye" />
-					<text key="label" text="Viewing" wrap="none" />
+					<text key="label" text={() => t("Viewing")} wrap="none" />
 					{viewing.slice(0, -1).map(id => (
 						<text
 							key={`crumb:${id}`}
@@ -2855,7 +2856,7 @@ export class Composer {
 					)}
 					<button
 						key="clear"
-						text="Main"
+						text={() => t("Main")}
 						size="sm"
 						variant="quiet"
 						keys={actionKbd("app.interrupt", "escape")}
@@ -2871,8 +2872,8 @@ export class Composer {
 					key="skip"
 					actions={{ click: "submit" }}
 					role="omp.composer.skip"
-					text="Skip & send"
-					title="Send this message instead of answering the questions  ⏎"
+					text={() => t("Skip & send")}
+					title={() => t("Send this message instead of answering the questions  ⏎")}
 					tone="warning"
 				/>
 			) : this.#state().running ? (
@@ -2880,8 +2881,8 @@ export class Composer {
 					key="stop"
 					actions={{ click: "interrupt" }}
 					role="omp.composer.stop"
-					text="Stop"
-					title="Stop  esc"
+					text={() => t("Stop")}
+					title={() => t("Stop  esc")}
 					tone="error"
 				/>
 			) : (
@@ -2980,7 +2981,7 @@ export class Composer {
 						selected={selectedItem?.pickerItem.id ?? null}
 						level={level}
 						state={mentionItems.length === 0 && palette.loading ? "loading" : undefined}
-						empty="No matching mentions"
+						empty={() => t("No matching mentions")}
 						term={mentionTerm}
 						onSelect={id => {
 							const idx = indexOfId(id);
@@ -3034,7 +3035,7 @@ export class Composer {
 					<col role="omp.select">
 						<list
 							key="list"
-							empty="No items"
+							empty={() => t("No items")}
 							max={{ lines: this.#autocompleteMaxVisible() }}
 							selected={open.items[open.selected]?.value}
 							onSelect={pick}

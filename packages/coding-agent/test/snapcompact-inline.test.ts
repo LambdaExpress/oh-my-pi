@@ -701,7 +701,7 @@ describe("SnapcompactInlineTransformer", () => {
 				{ role: "user", content: [{ type: "text", text: "see this" }, screenshot], timestamp: 0 },
 			],
 		];
-		// Anthropic's 90-image cap never binds; the 5-image fallback cap makes prompt and results compete.
+		// Anthropic's 90-image cap never binds; Groq's 5-image cap makes prompt and results compete.
 		for (const model of [makeModel(), makeModel({ provider: "groq" })]) {
 			const stable = new SnapcompactInlineTransformer(options);
 			const history: Message[] = [userMessage("start")];

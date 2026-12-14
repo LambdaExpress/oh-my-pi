@@ -9,13 +9,14 @@ import { actionKbd, actionKeyId, cancelKbd } from "../../keys/hints";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { keyTitle } from "../../styles/panels/common";
 import { rowsRole, type SheetAttributes } from "../sheet";
+import { t } from "../../../i18n";
 
 /** Tern's sheet: a small one at the bottom edge, where the plan review's dock is. */
 export const PLAN_SAVE_SHEET: SheetAttributes = {
 	role: "omp.overlay.planSave",
 	anchor: "bottom",
 	size: "sm",
-	head: "Save plan",
+	head: () => t("Save plan"),
 };
 
 export interface PlanSaveProps {
@@ -45,7 +46,7 @@ export function PlanSave(props: PlanSaveProps): JSXNode {
 			}}
 		>
 			<input
-				prompt="Path: "
+				prompt={() => t("Path: ")}
 				text={() => line().text}
 				cursor={() => line().cursor}
 				sendable={false}
@@ -59,8 +60,8 @@ export function PlanSave(props: PlanSaveProps): JSXNode {
 					<text
 						key="default"
 						truncate="middle"
-						spans={[
-							{ s: "dim", t: "Empty saves to " },
+						spans={() => [
+							{ s: "dim", t: t("Empty saves to ") },
 							{ s: "path", t: props.suggestedPath() },
 						]}
 					/>
@@ -70,14 +71,14 @@ export function PlanSave(props: PlanSaveProps): JSXNode {
 				<spacer grow={1} />
 				<ActionButton
 					id="cancel"
-					label="Cancel"
-					title={`Cancel  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
+					label={() => t("Cancel")}
+					title={() => `${t("Cancel")}  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
 					keys={cancelKbd()}
 				/>
 				<ActionButton
 					id="save"
-					label="Save"
-					title={`Save  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
+					label={() => t("Save")}
+					title={() => `${t("Save")}  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
 					tone="accent"
 					keys={actionKbd("tui.input.submit", "enter")}
 				/>

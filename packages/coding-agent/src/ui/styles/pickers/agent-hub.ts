@@ -591,7 +591,7 @@ function detailPanel(
 	);
 	if (detail.name && detail.name !== detail.id) add(theme.fg("dim", sanitizeDisplaySingleLine(detail.id)));
 	const lifecycle = [detail.duration, t("active {age}", { age: detail.active })].filter(Boolean).join(pen.sep);
-	add(`${theme.fg(STATUS_COLOR[detail.status], detail.status)}${theme.fg("dim", `${pen.sep}${lifecycle}`)}`);
+	add(`${theme.fg(STATUS_COLOR[detail.status], t(detail.status))}${theme.fg("dim", `${pen.sep}${lifecycle}`)}`);
 	const model = modelLine(pen, detail.role, detail.model);
 	if (model) add(model);
 	if (detail.task) {

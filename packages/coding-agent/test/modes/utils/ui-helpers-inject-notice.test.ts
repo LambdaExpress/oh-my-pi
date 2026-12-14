@@ -8,6 +8,7 @@ import {
 	type ContextInjectionItem,
 	createContextInjectionMessage,
 } from "../../../src/session/transcript/context-injection";
+import { createAssistantMessage } from "../../helpers/agent-session-setup";
 import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 
 const contexts: InteractiveModeContext[] = [];
@@ -134,11 +135,14 @@ describe("injection notices around the first user message", () => {
 		const { ctx, helpers } = makeHarness();
 		const injection = createContextInjectionMessage([AGENTS_MD], 0);
 		const request = userMessage("hello");
-		const messages = [injection, request];
+		const reply = createAssistantMessage("ORDER_RESPONSE");
+		const messages = [injection, request, reply];
 		helpers.renderSessionContext(context(messages));
-		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
+		expect(blockKinds(ctx)).toEqual(["user", "inject", "assistant"]);
+		const text = renderTranscript(ctx).join("\n");
+		expect(text.indexOf("AGENTS.md")).toBeLessThan(text.indexOf("ORDER_RESPONSE"));
 		expect(ctx.viewSession.messages).toEqual([]);
-		expect(messages).toEqual([injection, request]);
+		expect(messages).toEqual([injection, request, reply]);
 	});
 
 	it("omits startup context when replay has no user request", () => {
@@ -229,5 +233,49 @@ describe("injection notices around the first user message", () => {
 		expect(renderTranscript(ctx).join("\n")).toContain("Project rules");
 		ctx.toolActivity = "hidden";
 		expect(renderTranscript(ctx).join("\n")).not.toContain("AGENTS.md");
+	});
+
+	it("merges resumed notices across an empty interrupted reply without multiplying resized memory items", () => {
+		const { ctx, helpers } = makeHarness();
+		ctx.foldToolRows = true;
+		const interrupted = createAssistantMessage("");
+		interrupted.content = [];
+		interrupted.stopReason = "aborted";
+		interrupted.errorMessage = "Interrupted by user";
+		helpers.renderSessionContext(
+			context([
+				createContextInjectionMessage(
+					[
+						AGENTS_MD,
+						{ kind: "skill", label: "Skills", count: 38 },
+						{ kind: "memory", label: "Memory", detail: "753B" },
+					],
+					0,
+				),
+				userMessage("hello"),
+				interrupted,
+				createContextInjectionMessage(
+					[
+						AGENTS_MD,
+						{ kind: "skill", label: "Skills", count: 38 },
+						{ kind: "memory", label: "Memory", detail: "738B" },
+					],
+					2,
+				),
+				createContextInjectionMessage(
+					[
+						AGENTS_MD,
+						{ kind: "skill", label: "Skills", count: 39 },
+						{ kind: "memory", label: "Memory", detail: "707B" },
+					],
+					3,
+				),
+			]),
+		);
+		const rows = renderTranscript(ctx, 120).filter(row => row.includes("Inject:"));
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toContain("Skills ×39");
+		expect(rows[0]).toContain("Memory");
+		expect(rows[0]).not.toContain("Memory ×");
 	});
 });

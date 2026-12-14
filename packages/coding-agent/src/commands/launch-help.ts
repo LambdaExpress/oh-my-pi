@@ -4,6 +4,7 @@ import { formatKey, keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { SERVICE_TIER_OPENAI_VALUES } from "../config/service-tier";
 import { PREPAINT_MODES } from "../cli/prepaint";
+import { t } from "../i18n";
 
 export const launchHelp = {
 	description: "AI coding assistant",
@@ -84,7 +85,9 @@ export const launchHelp = {
 		}),
 		"no-session": Flags.boolean({ description: "Don't save session (ephemeral)" }),
 		models: Flags.string({
-			description: `Comma-separated model patterns for ${formatKey("ctrl+p", { preset: "ascii", platform: keyHintPlatform() })} cycling`,
+			description: t("Comma-separated model patterns for {key} cycling", {
+				key: formatKey("ctrl+p", { preset: "ascii", platform: keyHintPlatform() }),
+			}),
 		}),
 		"no-tools": Flags.boolean({
 			description:
@@ -102,7 +105,7 @@ export const launchHelp = {
 				"Comma-separated built-in or extension tool names to enable (default: tools enabled in settings; see Built-in Tools)",
 		}),
 		thinking: Flags.string({
-			description: `Set thinking level: ${CLI_THINKING_LEVELS.join(", ")}`,
+			description: t("Set thinking level: {levels}", { levels: CLI_THINKING_LEVELS.join(", ") }),
 			options: [...CLI_THINKING_LEVELS],
 		}),
 		"service-tier": Flags.string({
@@ -184,17 +187,17 @@ export const launchHelp = {
 		}),
 	},
 	examples: [
-		`# Interactive mode\n  ${APP_NAME}`,
-		`# Interactive mode with initial prompt\n  ${APP_NAME} "List all .ts files in src/"`,
-		`# Start working on a goal immediately\n  ${APP_NAME} --goal "Investigate the importer"`,
-		`# Include files in initial message\n  ${APP_NAME} @prompt.md @image.png "What color is the sky?"`,
-		`# Non-interactive mode (process and exit)\n  ${APP_NAME} -p "List all .ts files in src/"`,
-		`# Continue previous session\n  ${APP_NAME} --continue "What did we discuss?"`,
-		`# Pick a session back up after a crash, subagents included\n  ${APP_NAME} --restore ~/.omp/agent/sessions/--path--/session.jsonl`,
-		`# Create a shell shortcut for a work profile\n  ${APP_NAME} --profile work --alias omp-work`,
-		`# Use different model (fuzzy matching)\n  ${APP_NAME} --model opus "Help me refactor this code"`,
-		`# Start on a saved model preset\n  ${APP_NAME} --preset deep "Help me refactor this code"`,
-		`# Limit model cycling to specific models\n  ${APP_NAME} --models claude-sonnet,claude-haiku,gpt-4o`,
-		`# Export a session file to HTML\n  ${APP_NAME} --export ~/.omp/agent/sessions/--path--/session.jsonl`,
+		`${t("# Interactive mode")}\n  ${APP_NAME}`,
+		`${t("# Interactive mode with initial prompt")}\n  ${APP_NAME} "List all .ts files in src/"`,
+		`${t("# Start working on a goal immediately")}\n  ${APP_NAME} --goal "Investigate the importer"`,
+		`${t("# Include files in initial message")}\n  ${APP_NAME} @prompt.md @image.png "What color is the sky?"`,
+		`${t("# Non-interactive mode (process and exit)")}\n  ${APP_NAME} -p "List all .ts files in src/"`,
+		`${t("# Continue previous session")}\n  ${APP_NAME} --continue "What did we discuss?"`,
+		`${t("# Pick a session back up after a crash, subagents included")}\n  ${APP_NAME} --restore ~/.omp/agent/sessions/--path--/session.jsonl`,
+		`${t("# Create a shell shortcut for a work profile")}\n  ${APP_NAME} --profile work --alias omp-work`,
+		`${t("# Use different model (fuzzy matching)")}\n  ${APP_NAME} --model opus "Help me refactor this code"`,
+		`${t("# Start on a saved model preset")}\n  ${APP_NAME} --preset deep "Help me refactor this code"`,
+		`${t("# Limit model cycling to specific models")}\n  ${APP_NAME} --models claude-sonnet,claude-haiku,gpt-4o`,
+		`${t("# Export a session file to HTML")}\n  ${APP_NAME} --export ~/.omp/agent/sessions/--path--/session.jsonl`,
 	],
 } satisfies CommandMetadata;

@@ -68,7 +68,14 @@ function showCollabLink(ctx: InteractiveModeContext, host: CollabHost, heading: 
 /** `/collab list` rows: registry strings come from other processes, so each is sanitized and width-bounded. */
 function formatCollabHosts(hosts: CollabHostSnapshot[]): string {
 	const theme = currentTheme();
-	const lines = [theme.fg("success", `${hosts.length} active local Collab host${hosts.length === 1 ? "" : "s"}`)];
+	const lines = [
+		theme.fg(
+			"success",
+			t(hosts.length === 1 ? "{count} active local Collab host" : "{count} active local Collab hosts", {
+				count: hosts.length,
+			}),
+		),
+	];
 	for (const host of hosts) {
 		const name = host.sessionName ? sanitizeDisplayLine(host.sessionName) : "";
 		const sessionId = sanitizeDisplayLine(host.sessionId);
@@ -76,16 +83,16 @@ function formatCollabHosts(hosts: CollabHostSnapshot[]): string {
 		const guests = host.participants - 1;
 		const room = [
 			`gen ${host.generation}`,
-			host.model ? sanitizeDisplayLine(`${host.model.provider}/${host.model.id}`) : "no model",
-			`started ${formatAge(Math.round((Date.now() - host.startedAt) / 1000)) || "just now"}`,
+			host.model ? sanitizeDisplayLine(`${host.model.provider}/${host.model.id}`) : t("no model"),
+			t("started {age}", { age: formatAge(Math.round((Date.now() - host.startedAt) / 1000)) || t("just now") }),
 		].join(", ");
 		const detail = [
 			`pid ${host.pid}`,
-			`${guests} guest${guests === 1 ? "" : "s"}`,
-			host.access,
-			host.relayConnected ? "relay connected" : "relay reconnecting",
-			...(host.inputRequired ? ["input required"] : []),
-			...(host.busy === null ? [] : [host.busy ? "working" : "idle"]),
+			t(guests === 1 ? "{count} guest" : "{count} guests", { count: guests }),
+			t(host.access),
+			host.relayConnected ? t("relay connected") : t("relay reconnecting"),
+			...(host.inputRequired ? [t("input required")] : []),
+			...(host.busy === null ? [] : [host.busy ? t("working") : t("idle")]),
 			truncateToWidth(sanitizeDisplayLine(shortenPath(host.cwd)), TRUNCATE_LENGTHS.TITLE),
 		].join(", ");
 		lines.push(
@@ -381,18 +388,22 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				// link is a deliberate per-host act (`omp collab link <id> [--view]`),
 				// so a listing can be shown or logged without granting anything.
 				if (rest.trim()) {
-					ctx.showError(`Usage: /collab list — for links or JSON use \`${APP_NAME} collab link|list\``);
+					ctx.showError(
+						t("Usage: /collab list — for links or JSON use `{app} collab link|list`", { app: APP_NAME }),
+					);
 					return;
 				}
 				let hosts: CollabHostSnapshot[];
 				try {
 					hosts = await listCollabHosts();
 				} catch (err) {
-					const message = sanitizeDisplayLine(`Failed to list collab hosts: ${errorMessage(err)}`);
+					const message = sanitizeDisplayLine(
+						t("Failed to list collab hosts: {error}", { error: errorMessage(err) }),
+					);
 					ctx.showError(truncateToWidth(message, TRUNCATE_LENGTHS.LINE));
 					return;
 				}
-				if (hosts.length === 0) ctx.showStatus("No active Collab hosts");
+				if (hosts.length === 0) ctx.showStatus(t("No active Collab hosts"));
 				else ctx.showStatus(formatCollabHosts(hosts), { dim: false });
 				return;
 			}

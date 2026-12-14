@@ -56,4 +56,13 @@ describe("async-result rows (#21357)", () => {
 			["Background job cancelled", "warning", "warning"],
 		]);
 	});
+
+	it.each([
+		["failed", "error", "Background job failed"],
+		["cancelled", "warning", "Background job cancelled"],
+	] as const)("preserves the outcome of an older inline %s delivery", (status, tone, label) => {
+		const rows = asyncResultRows({ jobId: "bg_old", type: "bash", status });
+		expect(rows[0]?.native.tone).toBe(tone);
+		expect(rows[0]?.parts[0]?.text).toContain(label);
+	});
 });

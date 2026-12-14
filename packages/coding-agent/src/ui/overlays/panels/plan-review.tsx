@@ -18,6 +18,7 @@ import { feedNoteEditor, type KeycapHint, KeycapHints } from "./common";
 import { annotationWhere } from "./plan-review-frame";
 import type { PlanReviewModel } from "./plan-review-model";
 import type { SheetAttributes } from "../sheet";
+import { t } from "../../../i18n";
 
 const UP_DOWN = [["up"], ["down"]];
 
@@ -32,7 +33,7 @@ export function planReviewSheet(model: PlanReviewModel): SheetAttributes {
 		head: () => {
 			model.rev();
 			const heading = model.sections[model.titleIndex]?.title;
-			return heading ? sanitizeStatusText(heading) : "Plan review";
+			return heading ? sanitizeStatusText(heading) : t("Plan review");
 		},
 	};
 }
@@ -95,7 +96,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 					return (
 						<item
 							key={`h${index}`}
-							label={section.title || "(untitled)"}
+							label={section.title || t("(untitled)")}
 							value={count > 0 ? [{ s: "warning", t: `✎${count}` }] : undefined}
 							role={`omp.plan.toc.depth${section.level - model.tocBaseLevel}`}
 						/>
@@ -110,7 +111,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 			<buttons key="approve" role="omp.plan.approve" variant="split">
 				<button
 					key="main"
-					text={() => (rev(), model.hasFeedback && model.refine ? "Refine" : "Approve")}
+					text={() => (rev(), t(model.hasFeedback && model.refine ? "Refine" : "Approve"))}
 					variant="primary"
 					keys={["enter"]}
 					actions={() => (rev(), { click: model.hasFeedback && model.refine ? "refine" : "approve" })}
@@ -119,7 +120,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 					key="more"
 					trigger="primary"
 					icon="chev"
-					title="Approve options"
+					title={() => t("Approve options")}
 					align="start"
 					items={() => {
 						rev();
@@ -145,7 +146,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 						return active.detail ?? active.label;
 					}}
 					caret
-					title="Model that executes the plan"
+					title={() => t("Model that executes the plan")}
 					items={() => {
 						rev();
 						return model.slider!.segments.map((segment, i): TspMenuItem => ({
@@ -159,11 +160,13 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 				/>
 			)}
 			<spacer grow={1} />
-			{model.callbacks.onSave && <button key="save" role="omp.btn" text="Save" actions={{ click: "save" }} />}
+			{model.callbacks.onSave && (
+				<button key="save" role="omp.btn" text={() => t("Save")} actions={{ click: "save" }} />
+			)}
 			<button
 				key="cancel"
 				role="omp.btn"
-				text="Cancel"
+				text={() => t("Cancel")}
 				keys={keysOf(model.cancelKey)}
 				actions={{ click: "cancel" }}
 			/>
@@ -173,19 +176,19 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 	const hints = (): KeycapHint[] => {
 		rev();
 		const out: KeycapHint[] = [];
-		if (model.slider) out.push({ keys: [["left"], ["right"]], label: "model" });
+		if (model.slider) out.push({ keys: [["left"], ["right"]], label: t("model") });
 		if (model.sidebarShown()) {
-			out.push({ keys: UP_DOWN, label: "section" }, { keys: [["d"]], label: "delete section" });
-			if (!model.nativeDoc) out.push({ keys: [["a"]], label: "annotate" }, { keys: [["e"]], label: "edit" });
+			out.push({ keys: UP_DOWN, label: t("section") }, { keys: [["d"]], label: t("delete section") });
+			if (!model.nativeDoc) out.push({ keys: [["a"]], label: t("annotate") }, { keys: [["e"]], label: t("edit") });
 		}
-		out.push({ keys: [["u"]], label: "undo" });
+		out.push({ keys: [["u"]], label: t("undo") });
 		if (model.nativeDoc)
-			out.push({ keys: [], label: "double-click to edit" }, { keys: [], label: "select text to comment" });
+			out.push({ keys: [], label: t("double-click to edit") }, { keys: [], label: t("select text to comment") });
 		return out;
 	};
 
 	const chooser = () => [
-		<text key="chooserHead" spans={[{ s: "accent strong", t: "Edit annotation" }]} />,
+		<text key="chooserHead" spans={() => [{ s: "accent strong", t: t("Edit annotation") }]} />,
 		<list
 			key="chooser"
 			actions={{ click: "select", dblclick: "activate" }}
@@ -200,7 +203,9 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 						<item
 							key={`c${i}`}
 							label={sanitizeStatusText(annotation?.note ?? "")}
-							detail={`${sanitizeStatusText(section?.title || "Plan preamble")} · ${annotation ? annotationWhere(annotation.target) : "section"}`}
+							detail={() =>
+								`${sanitizeStatusText(section?.title || t("Plan preamble"))} · ${annotation ? annotationWhere(annotation.target) : t("section")}`
+							}
 						/>
 					);
 				});
@@ -209,9 +214,9 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 		<KeycapHints
 			nodeKey="chooserHints"
 			hints={() => [
-				{ keys: UP_DOWN, label: "choose" },
-				{ keys: [["enter"]], label: "edit" },
-				{ keys: [keysOf(model.cancelKey)], label: "cancel" },
+				{ keys: UP_DOWN, label: t("choose") },
+				{ keys: [["enter"]], label: t("edit") },
+				{ keys: [keysOf(model.cancelKey)], label: t("cancel") },
 			]}
 		/>,
 	];
@@ -225,11 +230,11 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 					rev();
 					const target = model.target;
 					const title = sanitizeStatusText(
-						(target && model.sections[target.sectionIndex]?.title) || "Plan preamble",
+						(target && model.sections[target.sectionIndex]?.title) || t("Plan preamble"),
 					);
 					const location = !target || target.row === null ? `‹${title}›` : `‹${title}› · ${target.context}`;
 					return [
-						{ s: "muted", t: "Note on " },
+						{ s: "muted", t: t("Note on ") },
 						{ s: "accent", t: location },
 					];
 				}}
@@ -248,12 +253,13 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 				hints={() => {
 					rev();
 					const out: KeycapHint[] = [
-						{ keys: [["enter"]], label: "save" },
-						{ keys: [["shift", "enter"]], label: "newline" },
-						{ keys: [keysOf(model.cancelKey)], label: "cancel" },
+						{ keys: [["enter"]], label: t("save") },
+						{ keys: [["shift", "enter"]], label: t("newline") },
+						{ keys: [keysOf(model.cancelKey)], label: t("cancel") },
 					];
-					if (model.editing) out.push({ keys: [], label: "empty deletes" });
-					if (model.externalEditorLabel) out.push({ keys: [], label: `${model.externalEditorLabel} editor` });
+					if (model.editing) out.push({ keys: [], label: t("empty deletes") });
+					if (model.externalEditorLabel)
+						out.push({ keys: [], label: t("{key} editor", { key: model.externalEditorLabel }) });
 					return out;
 				}}
 			/>

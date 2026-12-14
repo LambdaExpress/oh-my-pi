@@ -414,7 +414,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 				key="list"
 				selected={listSelected}
 				filter={() => search().text.trim() || undefined}
-				empty="No matching options"
+				empty={() => t("No matching options")}
 				max={{ lines: maxVisible }}
 				// A pointer pick on the card's list does what highlighting the option and pressing Enter does.
 				onSelect={id => focus(id, true)}

@@ -7,6 +7,7 @@ import "../src/ui/tools";
 import "../src/ui/styles/tools";
 import "../src/ui/styles/transcript/read-group";
 import { printRows } from "../src/ui/print-rows";
+import { FoldedActivity } from "../src/ui/transcript/messages/notices";
 import { ReadGroup, ReadGroupBlock } from "../src/ui/transcript/read-group";
 import { ToolBlock, ToolCall, type ToolCallResult } from "../src/ui/transcript/tool-block";
 import type { SingleResult, TaskToolDetails } from "../src/task/task-details";
@@ -329,19 +330,40 @@ describe("folded tool rows", () => {
 	});
 
 	it.each([
-		["read", { path: "src/translated-target.ts" }, "Read"],
+		["read", { path: "src/translated-target.ts" }, "Read", true],
+		["edit", { path: "src/translated-target.ts" }, "Edit", true],
+		["write", { path: "src/translated-target.ts", content: "ok" }, "Write", true],
+		["todo", { op: "done", task: "Ship" }, "Todo", true],
+		["bash", { command: "bun test" }, "Bash", false],
 		[
 			"ssh_transfer",
 			{ op: "upload", host: "build-host", local_path: "local.ts", remote_path: "/tmp/remote.ts" },
 			"SSH Transfer",
+			true,
 		],
-	] as const)("keeps %s labels English in a Chinese interface", (name, args, label) => {
+	] as const)("keeps %s labels English in a Chinese interface", (name, args, label, showsLabelExpanded) => {
 		setLocale("zh-CN");
 		try {
-			const call = settle(toolCard(name, args));
+			const call = settle(toolCard(name, args, label));
 			call.setRowsFolded(true);
 			expect(rows(call)).toHaveLength(1);
 			expect(rows(call)[0]).toContain(`${label}:`);
+			call.setExpanded(true);
+			if (showsLabelExpanded) expect(rows(call).join("\n")).toContain(label);
+		} finally {
+			setLocale(null);
+		}
+	});
+
+	it("keeps FoldedActivity notice labels English in a Chinese interface", () => {
+		setLocale("zh-CN");
+		try {
+			for (const label of ["Inject", "Reminder", "Late diagnostics"] as const) {
+				const rendered = printRows(() => FoldedActivity({ label, detail: "sample" }), 80)
+					.map(Bun.stripANSI)
+					.join("\n");
+				expect(rendered).toContain(`${label}:`);
+			}
 		} finally {
 			setLocale(null);
 		}

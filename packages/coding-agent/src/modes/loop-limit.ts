@@ -124,16 +124,21 @@ function takeLoopCondition(input: string): { condition?: LoopConditionConfig; re
 		const name = /^(--[a-z][a-z-]*)(?=[\s=]|$)/.exec(rest)?.[1];
 		const until = name === undefined ? undefined : CONDITION_FLAGS[name];
 		if (name === undefined || until === undefined) {
-			return `Unknown /loop flag ${name ?? rest.split(/\s+/, 1)[0]}. ${t(LOOP_USAGE)}`;
+			return t("Unknown /loop flag {flag}. {usage}", {
+				flag: name ?? rest.split(/\s+/, 1)[0],
+				usage: t(LOOP_USAGE),
+			});
 		}
-		if (condition) return "Use only one of --while or --until.";
+		if (condition) return t("Use only one of --while or --until.");
 
 		const afterName = rest.slice(name.length);
 		const valueText = afterName.startsWith("=") ? afterName.slice(1) : afterName;
 		const value = readShellWord(valueText);
-		if (value === "unterminated") return `${name} has an unterminated quote.`;
+		if (value === "unterminated") return t("{flag} has an unterminated quote.", { flag: name });
 		if (value === undefined || !value.value.trim() || valueText.trim().startsWith("-")) {
-			return `${name} needs a shell command. Quote it when it contains spaces: /loop ${name} 'bun test'.`;
+			return t("{flag} needs a shell command. Quote it when it contains spaces: /loop {flag} 'bun test'.", {
+				flag: name,
+			});
 		}
 		condition = { command: value.value.trim(), until };
 		rest = value.rest;

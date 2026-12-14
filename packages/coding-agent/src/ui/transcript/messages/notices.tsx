@@ -19,7 +19,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import type { TspChecklistItem, TspPreview, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
-import { t, toolActivityLabel } from "../../../i18n";
+import { t } from "../../../i18n";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import type { BackgroundTanDispatchDetails, TanResultDetails } from "../../../session/transcript/messages";
 import type { NotificationRule } from "../../../session/transcript/ttsr-notification";
@@ -42,7 +42,7 @@ export function FoldedActivity(props: {
 			spans={() => {
 				const detail = read(props.detail);
 				return [
-					{ t: `${toolActivityLabel(props.label)}: `, s: props.tone ?? "toolTitle" },
+					{ t: `${props.label}: `, s: props.tone ?? "toolTitle" },
 					...(typeof detail === "string"
 						? [{ t: sanitizeDisplaySingleLine(detail), s: "muted" }]
 						: detail.map(span => ({ ...span, t: sanitizeDisplaySingleLine(span.t) }))),
@@ -213,7 +213,13 @@ export function StatusNotice(props: {
 /** The idle recap: where the session stands, written while the user was away. */
 export function Recap(props: { recap: string }): JSXNode {
 	return (
-		<row gap="sm" align="start" role="omp.recap" title="Recap while you were away" term={{ recap: props.recap }}>
+		<row
+			gap="sm"
+			align="start"
+			role="omp.recap"
+			title={() => t("Recap while you were away")}
+			term={{ recap: props.recap }}
+		>
 			<icon key="icon" name="history" />
 			<text text={props.recap} wrap="word" />
 		</row>

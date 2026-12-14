@@ -4,6 +4,7 @@
 import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { BROWSER_RELAY_ACTIONS, runBrowserRelayCommand } from "../cli/browser-relay-cli";
 import { browserRelayHelp } from "../cli/command-help";
+import { t } from "../i18n";
 
 /** Install or sync the omp Chrome extension; Chrome launches its native host. */
 export default class BrowserRelay extends Command {
@@ -11,7 +12,9 @@ export default class BrowserRelay extends Command {
 
 	static args = {
 		action: Args.string({
-			description: `Action: ${BROWSER_RELAY_ACTIONS.join(" | ")} (native-host is launched by Chrome)`,
+			description: t("Action: {actions} (native-host is launched by Chrome)", {
+				actions: BROWSER_RELAY_ACTIONS.join(" | "),
+			}),
 			options: [...BROWSER_RELAY_ACTIONS],
 			required: true,
 		}),

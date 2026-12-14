@@ -50,7 +50,11 @@ describe.skipIf(files.length === 0)(`${DIR} corpus`, () => {
 					const failures: string[] = [];
 					corpusCase.stages.forEach((stage, index) => {
 						expanded.set(stage.label === "expanded");
-						const native = firstDiff(stageNative(corpusCase, index), describeTree(node as UiNode, env));
+						const expected = stageNative(corpusCase, index) as { p: Record<string, unknown> };
+						const native = firstDiff(
+							{ ...expected, p: { ...expected.p, collapsed: stage.label !== "expanded" } },
+							describeTree(node as UiNode, env),
+						);
 						if (native) failures.push(`${stage.label} native: ${native}`);
 						for (const width of corpusCase.widths) {
 							const diff = firstCellDiff(

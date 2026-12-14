@@ -350,6 +350,7 @@ export class TranscriptPresenter {
 			request: signal<RequestTrace | undefined>(undefined),
 		};
 		const thinkingRate = signal(0);
+		const packed = signal(false);
 		const sessionManager = this.#host.viewSession.sessionManager;
 		const model: AssistantMessageModel = {
 			message: signals.message,
@@ -380,6 +381,7 @@ export class TranscriptPresenter {
 			request: signals.request,
 			requestExpanded: display.toolOutputExpanded,
 			thinkingRate,
+			packed,
 			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,
 			textRenderers: () => {
@@ -431,7 +433,10 @@ export class TranscriptPresenter {
 			});
 			return <AssistantMessageBlock model={model} />;
 		};
-		const block = this.#mount(factory, { before: options?.before });
+		const block = this.#mount(factory, {
+			before: options?.before,
+			compact: () => packed() && display.foldToolRows() && !display.toolOutputExpanded(),
+		});
 		const view: AssistantView = {
 			block,
 			model,

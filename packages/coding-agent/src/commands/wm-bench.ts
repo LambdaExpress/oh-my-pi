@@ -2,6 +2,7 @@ import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { wmBenchHelp as commandHelp } from "../cli/command-help";
 import { runWmBenchCommand } from "../wm-bench";
 import { MAX_NAMES } from "../wm-bench/case";
+import { t } from "../i18n";
 
 /** Estimate models' reliable working-memory span on progressively longer shuffled name lists. */
 export default class WmBench extends Command {
@@ -16,7 +17,7 @@ export default class WmBench extends Command {
 
 	static flags = {
 		start: Flags.integer({ description: "Starting list size (default: 8)" }),
-		max: Flags.integer({ description: `Largest list size (default and limit: ${MAX_NAMES})` }),
+		max: Flags.integer({ description: t("Largest list size (default and limit: {max})", { max: MAX_NAMES }) }),
 		refine: Flags.integer({ description: "Bisection steps between pass and failure, 0-10 (default: 2)" }),
 		seed: Flags.integer({ description: "Fixture seed, an unsigned 32-bit integer (default: 1)" }),
 		"max-tokens": Flags.integer({ description: "Max output tokens per request (default: 32768)" }),

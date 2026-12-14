@@ -54,6 +54,7 @@ interface AppKeybindings {
 	"app.transcript.top": true;
 	"app.transcript.bottom": true;
 	"app.agents.hub": true;
+	"app.jobs.show": true;
 	"app.session.new": true;
 	"app.session.tree": true;
 	"app.session.fork": true;
@@ -314,6 +315,10 @@ export const KEYBINDINGS = {
 	"app.agents.hub": {
 		defaultKeys: "alt+a",
 		description: "Open the agent hub",
+	},
+	"app.jobs.show": {
+		defaultKeys: "alt+j",
+		description: "Open background jobs inspector",
 	},
 	"app.session.observe": {
 		defaultKeys: "ctrl+s",

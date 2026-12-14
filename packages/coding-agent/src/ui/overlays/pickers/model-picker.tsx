@@ -570,7 +570,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 				roleMode()
 					? null
 					: [
-							<text key="frontier-head" text="Frontier" role="omp.picker.title" />,
+							<text key="frontier-head" text={() => t("Frontier")} role="omp.picker.title" />,
 							<chart
 								key="frontier"
 								kind="scatter"
@@ -578,7 +578,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 								xLog
 								xUnit="$"
 								xLabel="$/M"
-								yLabel="Int"
+								yLabel={() => t("Int")}
 								points={() => frontierChart().points}
 								selected={() => {
 									const row = rows().selected;

@@ -157,7 +157,11 @@ export function inspectorPreview(
 				{expanded || list.length <= INLINE_ARGS ? (
 					paramsNode(list)
 				) : (
-					<text spans={[{ s: "dim", t: `${list.length} args (${expandGlyph} to expand)` }]} />
+					<text
+						spans={() => [
+							{ s: "dim", t: t("{count} args ({key} to expand)", { count: list.length, key: expandGlyph }) },
+						]}
+					/>
 				)}
 			</col>
 		);
@@ -178,7 +182,10 @@ export function inspectorPreview(
 		const shown = items.slice(0, expanded ? items.length : LIST_ITEMS).map(item => sanitizeDisplayText(item));
 		const spans: TspSpan[] = [{ s: "accent", t: shown.join("\n") }];
 		if (items.length > shown.length)
-			spans.push({ s: "dim", t: `\n… ${items.length - shown.length} more (${expandGlyph} to expand)` });
+			spans.push({
+				s: "dim",
+				t: `\n${t("… {count} more ({key} to expand)", { count: items.length - shown.length, key: expandGlyph })}`,
+			});
 		return spans;
 	};
 
@@ -199,7 +206,7 @@ export function inspectorPreview(
 					isDiscoveredMcpServer(ext.raw) && ext.raw.command
 						? shortenPath(sanitizeDisplayText(ext.raw.command), os.homedir())
 						: undefined;
-				config = [["Command", command ? [{ s: "mono", t: command }] : undefined]];
+				config = [[t("Command"), command ? [{ s: "mono", t: command }] : undefined]];
 				break;
 			}
 			const snap = isDiscoveredMcpServer(ext.raw)
@@ -208,7 +215,7 @@ export function inspectorPreview(
 			const state: MCPConnectionHealth = snap?.health ?? "disconnected";
 			runtime = [
 				[
-					"Health",
+					t("Health"),
 					[
 						{ s: MCP_HEALTH_STYLE[state], t: `${glyph(MCP_HEALTH_GLYPH[state])} ${mcpHealthLabel(state)}` },
 						{ s: "muted", t: `  ${snap?.transport ?? "stdio"}` },
@@ -217,7 +224,7 @@ export function inspectorPreview(
 			];
 			if (snap?.implementationName) {
 				runtime.push([
-					"Server",
+					t("Server"),
 					[
 						{
 							s: "dim",
@@ -225,7 +232,8 @@ export function inspectorPreview(
 						},
 					],
 				]);
-				if (snap.websiteUrl) runtime.push(["Website", [{ s: "dim", t: snap.websiteUrl, href: snap.websiteUrl }]]);
+				if (snap.websiteUrl)
+					runtime.push([t("Website"), [{ s: "dim", t: snap.websiteUrl, href: snap.websiteUrl }]]);
 			}
 			health = true;
 			title = snap?.title;
@@ -243,10 +251,15 @@ export function inspectorPreview(
 			if (snap && snap.resources.length > 0) sections.push(nameList("Resources", snap.resources));
 			if (snap && snap.prompts.length > 0) sections.push(nameList("Prompts", snap.prompts));
 			config = [
-				["Command", snap?.command ? [{ s: "mono", t: shortenPath(snap.command, os.homedir()) }] : undefined],
-				["URL", snap?.url ? [{ s: "mono", t: snap.url, href: snap.url }] : undefined],
-				["Args", snap?.args?.length ? [{ s: "mono dim", t: snap.args.join(" ") }] : undefined],
-				["Env vars", snap && snap.envCount > 0 ? [{ s: "dim", t: `${snap.envCount} defined` }] : undefined],
+				[t("Command"), snap?.command ? [{ s: "mono", t: shortenPath(snap.command, os.homedir()) }] : undefined],
+				[t("URL"), snap?.url ? [{ s: "mono", t: snap.url, href: snap.url }] : undefined],
+				[t("Args"), snap?.args?.length ? [{ s: "mono dim", t: snap.args.join(" ") }] : undefined],
+				[
+					t("Env vars"),
+					snap && snap.envCount > 0
+						? [{ s: "dim", t: t("{count} defined", { count: snap.envCount }) }]
+						: undefined,
+				],
 			];
 			break;
 		}
@@ -283,7 +296,7 @@ export function inspectorPreview(
 					{hasFacts(applies) ? (
 						<Facts pairs={applies} />
 					) : (
-						<text spans={[{ s: "dim", t: "(no apply conditions)" }]} />
+						<text spans={() => [{ s: "dim", t: t("(no apply conditions)") }]} />
 					)}
 				</Section>,
 			];
@@ -295,7 +308,10 @@ export function inspectorPreview(
 			description = data.description;
 			if (data.hidden)
 				runtime = [
-					["Visibility", [{ s: "warning", t: "hidden" }, { t: "  omitted from the system-prompt skill list" }]],
+					[
+						"Visibility",
+						[{ s: "warning", t: t("hidden") }, { t: t("  omitted from the system-prompt skill list") }],
+					],
 				];
 			const surface: Pair[] = [
 				["apply", data.alwaysApply ? [{ s: "accent", t: "always apply" }] : undefined],
@@ -315,7 +331,7 @@ export function inspectorPreview(
 				<Section head="Invocation">
 					<text spans={[{ s: "accent mono", t: `/${sanitizeDisplayText(ext.name)}` }]} />
 					{hasFacts(hint) && <Facts pairs={hint} />}
-					{data.usesArguments && <text spans={[{ s: "dim", t: "accepts $ARGUMENTS" }]} />}
+					{data.usesArguments && <text spans={() => [{ s: "dim", t: t("accepts $ARGUMENTS") }]} />}
 				</Section>,
 			];
 			preview = { heading: "Template", text: data.body };
@@ -356,14 +372,14 @@ export function inspectorPreview(
 
 	const name = sanitizeDisplayLine(ext.displayName);
 	const subtitle = sanitizeDisplayLineField(title);
-	const level = ext.source.level === "user" ? "User" : ext.source.level === "project" ? "Project" : "Native";
+	const level = t(ext.source.level === "user" ? "User" : ext.source.level === "project" ? "Project" : "Native");
 	const filePath = sanitizeDisplayText(ext.path);
 	const facts: Pair[] = [
 		...runtime,
-		["Status", health && ext.state === "active" ? undefined : status(ext, glyph)],
-		["Origin", `via ${sanitizeDisplayLine(ext.source.providerName)} (${level})`],
+		[t("Status"), health && ext.state === "active" ? undefined : status(ext, glyph)],
+		[t("Origin"), t("via {provider} ({level})", { provider: sanitizeDisplayLine(ext.source.providerName), level })],
 		[
-			"Path",
+			t("Path"),
 			[
 				{
 					s: "path dim",

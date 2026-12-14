@@ -18,9 +18,9 @@
  *   abort label, or the recovered-retry note).
  * - While the reply shows no progress, the connection line follows its
  *   provider request (`request-line.tsx`); a settled reply whose request
- *   retried or stalled keeps a request note among its markers.
- * - Markers (served model, cache miss, request), the `↺ rewound` tag and the
- *   turn's usage line close the turn; the usage line's hover adds the
+ *   retried or stalled keeps a dim footer request note.
+ * - Markers (served model, cache miss), the request note, the `↺ rewound` tag
+ *   and the turn's usage line close the turn; the usage line's hover adds the
  *   request's first-token time, duration and request id.
  * - A reply that opens with an emoji reacts on the prompt before it: the
  *   emoji leaves the prose (`onReaction`).
@@ -38,6 +38,7 @@ import {
 	onCleanup,
 	type Reactive,
 	read,
+	type Signal,
 	signal,
 	untrack,
 } from "@oh-my-pi/pi-tui";
@@ -78,6 +79,7 @@ import type { RequestTrace } from "../../../session/request-trace";
 import { cardExpansion } from "../expansion";
 import { turnHoldEntries } from "./turn-actions";
 import type { FleetView } from "../../fleet/types";
+import { t } from "../../../i18n";
 
 /** Wrapped rows an error keeps while collapsed. */
 export const ERROR_PREVIEW_ROWS = 8;
@@ -161,6 +163,8 @@ export interface AssistantMessageModel {
 	readonly contentOffset?: number;
 	/** The session's fleet: names of its agents and jobs in the prose are live chips (`md` marks). */
 	readonly fleet?: FleetView;
+	/** Set while the finalized reply draws only its dim request note, so it packs against compact neighbours. */
+	readonly packed?: Signal<boolean>;
 }
 
 /** Renderers that threw once: reported once, then their input is drawn. */
@@ -597,6 +601,20 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 	const rewound = (): boolean => flag(model.rewound, false);
 	const actions = (): boolean => flag(model.actions, false);
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
+	const packed = model.packed;
+	if (packed) {
+		effect(() => {
+			const noteOnly =
+				flag(model.finalized, false) &&
+				note() !== undefined &&
+				parts().size === 0 &&
+				read(model.servedModelMismatch) === undefined &&
+				read(model.cacheInvalidation) === undefined &&
+				usage() === undefined &&
+				!rewound();
+			untrack(() => packed.set(noteOnly));
+		});
+	}
 	const slots = computed(() => [...parts().keys()], { equals: sameSlots });
 	const thinkingDots = (): { tokens: number; rate: number } | undefined => {
 		const current = reply();
@@ -623,7 +641,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 					? {
 							hold: turnHoldEntries("assistant", {
 								id: "copy-answer",
-								label: "Copy reply",
+								label: t("Copy reply"),
 								icon: "copy",
 							}),
 						}
@@ -701,7 +719,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				const label = note();
 				return label && <RequestNote label={label} />;
 			}}
-			{() => rewound() && <badge key="rewound" text="↺ rewound" tone="muted" role="omp.assistant.rewound-tag" />}
+			{() =>
+				rewound() && (
+					<badge key="rewound" text={() => t("↺ rewound")} tone="muted" role="omp.assistant.rewound-tag" />
+				)
+			}
 			{() => {
 				const summary = usage();
 				if (!summary) return undefined;
@@ -722,8 +744,8 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 									key="copy"
 									name="copy"
 									role="omp.turn.copy"
-									title="Copy answer"
-									aria="Copy answer"
+									title={() => t("Copy answer")}
+									aria={() => t("Copy answer")}
 									actions={{ click: "copy-answer" }}
 								/>,
 								<text key="dot" text="·" />,

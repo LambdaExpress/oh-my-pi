@@ -247,8 +247,8 @@ export function PtyConsole(props: { readonly model: PtyConsoleModel }): JSXNode 
 					<text
 						lines={1}
 						truncate="end"
-						spans={[
-							{ s: "accent", t: "Console " },
+						spans={() => [
+							{ s: "accent", t: `${t("Console")} ` },
 							{ s: "muted", t: model.command.replace(/\t/g, " ") },
 						]}
 					/>

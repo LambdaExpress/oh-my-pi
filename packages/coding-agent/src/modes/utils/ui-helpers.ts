@@ -14,6 +14,7 @@ import {
 	type ContextInjectionItem,
 	CONTEXT_INJECTION_MESSAGE_TYPE,
 	contextInjectionItemsFromMessage,
+	mergeContextInjectionItems,
 	normalizeContextInjectionItems,
 } from "../../session/transcript/context-injection";
 import { InjectNotice } from "../../ui/transcript/messages/inject-notice";
@@ -57,7 +58,7 @@ import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../sla
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { stepSummariesFromUsage } from "../../step-summary/step-summarizer";
 import type { QueuedMessageGroup } from "../../ui/dock/queue";
-import type { Shell, TranscriptBlock } from "../../ui/shell";
+import { type Shell, showsAnything, type TranscriptBlock } from "../../ui/shell";
 import { NoticeLine, StatusBlock, StatusNotice, StrippedToolCalls } from "../../ui/transcript/messages/notices";
 import { ToolActivity } from "../../ui/transcript/messages/panel";
 import { normalizeBlobExtension } from "../../utils/image-format";
@@ -277,7 +278,7 @@ export class UiHelpers {
 	presentInjectNotice(items: readonly ContextInjectionItem[]): void {
 		if (items.length === 0) return;
 		if (!this.#userSubmittedHere || this.#deferredInjectItems) {
-			this.#deferredInjectItems = normalizeContextInjectionItems([...(this.#deferredInjectItems ?? []), ...items]);
+			this.#deferredInjectItems = mergeContextInjectionItems(this.#deferredInjectItems ?? [], items);
 			return;
 		}
 		this.#publishInjectNotice(items);
@@ -286,12 +287,22 @@ export class UiHelpers {
 	#publishInjectNotice(items: readonly ContextInjectionItem[]): void {
 		const previous = this.#lastInjectNotice;
 		const transcript = this.ctx.shell.transcript;
-		if (previous && transcript.blocks().at(-1) === previous.block && !transcript.retired(previous.block)) {
-			previous.items.set(normalizeContextInjectionItems([...previous.items.peek(), ...items]));
+		if (previous && this.#isTailInjectNotice(previous.block) && !transcript.retired(previous.block)) {
+			previous.items.set(mergeContextInjectionItems(previous.items.peek(), items));
 			this.ctx.shell.host?.redescribe(previous.block.node);
 			return;
 		}
 		this.#mountInjectNotice(items);
+	}
+
+	#isTailInjectNotice(block: TranscriptBlock): boolean {
+		const blocks = this.ctx.shell.transcript.blocks();
+		const index = blocks.lastIndexOf(block);
+		if (index < 0) return false;
+		for (let i = index + 1; i < blocks.length; i++) {
+			if (showsAnything(blocks[i]!.node)) return false;
+		}
+		return true;
 	}
 
 	#mountInjectNotice(items: readonly ContextInjectionItem[]): void {

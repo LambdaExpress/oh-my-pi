@@ -240,7 +240,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		});
 	};
 	const fail = (err: unknown): void =>
-		cb.notify(`Advisor config: ${err instanceof Error ? err.message : String(err)}`);
+		cb.notify(t("Advisor config: {error}", { error: err instanceof Error ? err.message : String(err) }));
 
 	const ensureRosterVisible = (): void => {
 		if (untrack(doc).advisors.length === 0) edit(current => current.advisors.push({ name: "default" }), false);
@@ -256,7 +256,9 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const modelLabel = (advisor: AdvisorConfig): string =>
 		modelChoice(advisor)?.warning ?? (advisor.model?.trim() || deps.defaultModelLabel || t("advisor role default"));
 	const syncBacklogLabel = (advisor: AdvisorConfig): string =>
-		advisor.syncBacklog ?? t("{policy} (inherited)", { policy: deps.syncBacklog ?? "off" });
+		advisor.syncBacklog === undefined
+			? t("{policy} (inherited)", { policy: t(deps.syncBacklog ?? "off") })
+			: t(advisor.syncBacklog);
 
 	// ─── Lists ──────────────────────────────────────────────────────────────
 
@@ -264,7 +266,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const items: Item[] = advisors().map((advisor, index) => ({
 			value: `advisor:${index}`,
 			label: `${advisor.enabled === false ? "○" : "●"} ${advisor.name || t("(unnamed)")}`,
-			description: `${modelLabel(advisor)} · ${formatAdvisorTools(advisor.tools)} · ${t("review {mode}/{interval}", { mode: advisor.reviewMode ?? "turn", interval: advisor.reviewInterval ?? 1 })}`,
+			description: `${modelLabel(advisor)} · ${formatAdvisorTools(advisor.tools)} · ${t("review {mode}/{interval}", { mode: t(advisor.reviewMode ?? "turn"), interval: advisor.reviewInterval ?? 1 })}`,
 		}));
 		items.push(
 			{ value: "add", label: `+ ${t("Add advisor")}` },
@@ -285,7 +287,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				description: advisor.enabled === false ? `○ ${t("off")}` : `● ${t("on")}`,
 			},
 			{ value: "model", label: t("Model"), description: modelLabel(advisor) },
-			{ value: "reviewMode", label: t("Review mode"), description: advisor.reviewMode ?? "turn" },
+			{ value: "reviewMode", label: t("Review mode"), description: t(advisor.reviewMode ?? "turn") },
 			{ value: "reviewInterval", label: t("Review interval"), description: String(advisor.reviewInterval ?? 1) },
 			{ value: "syncBacklog", label: t("Sync backlog"), description: syncBacklogLabel(advisor) },
 		];
@@ -318,7 +320,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				value: SYNC_BACKLOG_INHERIT,
 				label: current === undefined ? `${t("inherit")} (${t("current")})` : t("inherit"),
 				description: t('Follow the global advisor.syncBacklog setting (currently "{policy}").', {
-					policy: deps.syncBacklog ?? "off",
+					policy: t(deps.syncBacklog ?? "off"),
 				}),
 			},
 			...ADVISOR_SYNC_BACKLOG_MODES.map(mode => ({
@@ -472,7 +474,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				return;
 			case "scope": {
 				if (untrack(dirty)) {
-					cb.notify('Unsaved changes — "Save & apply" or Close before switching scope.');
+					cb.notify(t('Unsaved changes — "Save & apply" or Close before switching scope.'));
 					return;
 				}
 				const next = untrack(otherScope);
@@ -672,7 +674,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 	const submitInterval = (current: Extract<Screen, { k: "review-interval" }>): void => {
 		const interval = Number(current.line.text.trim());
 		if (!Number.isSafeInteger(interval) || interval < 1) {
-			cb.notify("Review interval must be a positive integer.");
+			cb.notify(t("Review interval must be a positive integer."));
 			return;
 		}
 		edit(doc => {
@@ -1090,7 +1092,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					id: "syncBacklog",
 					label: t("Sync backlog"),
 					hint: t("Catch-up policy; inherit follows advisor.syncBacklog (currently {policy}).", {
-						policy: deps.syncBacklog ?? "off",
+						policy: t(deps.syncBacklog ?? "off"),
 					}),
 					changed: advisor.syncBacklog !== undefined ? true : undefined,
 					control: {
@@ -1193,7 +1195,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		// The fullscreen overlay hides the host's warning toasts: the file's load problems stay pinned on top.
 		if (current.warnings?.length) {
 			lines.push({
-				text: `${currentTheme().symbols.symbol("status.warning")} Config problems — dropped while loading:`,
+				text: `${currentTheme().symbols.symbol("status.warning")} ${t("Config problems — dropped while loading:")}`,
 				style: "warning",
 			});
 			for (const warning of sanitizeDisplayWarnings(current.warnings))
@@ -1252,8 +1254,12 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		];
 		const stat = cb.stats?.().find(s => s.name === (advisor.name || "default"));
 		if (stat && (stat.status === "running" || stat.status === "quota_exhausted")) {
-			const spend = [`${stat.tokens.input.toLocaleString()} in`, `${stat.tokens.output.toLocaleString()} out`];
-			if (stat.tokens.cacheRead > 0) spend.push(`${stat.tokens.cacheRead.toLocaleString()} cache`);
+			const spend = [
+				t("{count} in", { count: stat.tokens.input.toLocaleString() }),
+				t("{count} out", { count: stat.tokens.output.toLocaleString() }),
+			];
+			if (stat.tokens.cacheRead > 0)
+				spend.push(t("{count} cache", { count: stat.tokens.cacheRead.toLocaleString() }));
 			lines.push(
 				{ text: "" },
 				{ text: t("Usage:"), style: "dim" },
@@ -1438,7 +1444,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 						return {
 							id: item.value,
 							label: item.label,
-							detail: parsed ? getThinkingLevelMetadata(parsed).description : undefined,
+							detail: parsed ? t(getThinkingLevelMetadata(parsed).description) : undefined,
 							chips: [{ text: "", dot: `thinking${item.value.charAt(0).toUpperCase()}${item.value.slice(1)}` }],
 						};
 					}),
@@ -1520,10 +1526,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 		const recent = visible.filter(entry => entry.recent);
 		const rest = visible.filter(entry => !entry.recent);
 		if (recent.length > 0)
-			order.push({ count: recent.length, group: "recent", label: "Recent" }, ...recent.map(e => e.selector));
+			order.push({ count: recent.length, group: "recent", label: t("Recent") }, ...recent.map(e => e.selector));
 		if (rest.length > 0)
 			order.push(
-				{ count: rest.length, group: "rest", label: query.trim() ? "Matches" : "All" },
+				{ count: rest.length, group: "rest", label: t(query.trim() ? "Matches" : "All") },
 				...rest.map(e => e.selector),
 			);
 		let hits: Record<string, [number, number][]> | undefined;
@@ -1589,10 +1595,10 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 					<kv
 						layout="inline"
 						items={[
-							{ k: "ctx", v: formatCompactCount(selected.model.contextWindow ?? 0) },
-							{ k: "out", v: formatCompactCount(selected.model.maxTokens ?? 0) },
-							{ k: "price", v: `${modelPrice(selected.model, "/")} per M` },
-							{ k: "reasoning", v: selected.model.reasoning ? "yes" : "no" },
+							{ k: t("ctx"), v: formatCompactCount(selected.model.contextWindow ?? 0) },
+							{ k: t("out"), v: formatCompactCount(selected.model.maxTokens ?? 0) },
+							{ k: t("price"), v: `${modelPrice(selected.model, "/")} ${t("per M")}` },
+							{ k: t("reasoning"), v: t(selected.model.reasoning ? "yes" : "no") },
 						]}
 					/>
 				) : null}

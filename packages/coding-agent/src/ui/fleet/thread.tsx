@@ -15,6 +15,7 @@ import { formatDuration } from "@oh-my-pi/pi-utils";
 import { formatCost } from "../../modes/view-model/overlays/agent-hub-renderer";
 import { TRAY_GLYPHS } from "../dock/tray";
 import type { AgentThread, FleetSentDetails, Receipt } from "./types";
+import { t } from "../../i18n";
 
 /** A fleet row's button: `act` is `<act>=<ref>`. */
 export interface FleetButton {
@@ -33,7 +34,7 @@ export function FleetButtons(props: { readonly buttons: readonly FleetButton[]; 
 				{props.buttons.map(button => (
 					<button
 						key={button.key}
-						text={button.text}
+						text={() => t(button.text)}
 						size="sm"
 						variant={button.variant}
 						keys={button.keys}
@@ -149,7 +150,7 @@ export function FleetReceipt(props: { readonly details: Receipt }): JSXNode {
 			<row key="head" role="omp.fleet.receipt.head" gap="xs" align="baseline">
 				<text key="glyph" role="omp.fleet.receipt.glyph" text={TRAY_GLYPHS[details.status]} wrap="none" />
 				<text key="name" role="omp.fleet.receipt.name" text={details.name} wrap="none" />
-				<text key="verb" role="omp.fleet.receipt.verb" text={RECEIPT_VERBS[details.status]} wrap="none" />
+				<text key="verb" role="omp.fleet.receipt.verb" text={() => t(RECEIPT_VERBS[details.status])} wrap="none" />
 				{meta !== "" && (
 					<text key="meta" role="omp.fleet.receipt.meta" spans={[{ s: "dim", t: meta }]} wrap="none" />
 				)}

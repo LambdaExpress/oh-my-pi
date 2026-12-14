@@ -1992,7 +1992,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 		// Broker-backed reads (`clients`, `--history`) fail on an unreachable or
 		// pre-endpoint broker; report one line instead of a stack dump.
 		if (!(error instanceof AuthBrokerError)) throw error;
-		process.stderr.write(`${chalk.red(`Error: auth broker request failed: ${error.message}`)}\n`);
+		process.stderr.write(`${chalk.red(t("Error: auth broker request failed: {error}", { error: error.message }))}\n`);
 		process.exitCode = 1;
 	} finally {
 		authStorage.close();

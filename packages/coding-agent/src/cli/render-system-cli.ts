@@ -11,6 +11,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { initializeWithSettings } from "../discovery";
+import { t } from "../i18n";
 import { buildSessionOptions, disposeSessionQuietly, resolveScopedModels, writeStartupWarning } from "../main";
 import { createAgentSession, discoverAuthStorage } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
@@ -102,7 +103,9 @@ function toolPrompts(session: AgentSession, names: readonly string[]): string[] 
 	const unknown = names.filter(name => !tools.some(tool => tool.name === name));
 	if (unknown.length > 0) {
 		const active = tools.map(tool => tool.name).join(", ");
-		process.stderr.write(`${chalk.red(`Error: no active tool named ${unknown.join(", ")}`)} (active: ${active})\n`);
+		process.stderr.write(
+			`${chalk.red(t("Error: no active tool named {names}", { names: unknown.join(", ") }))} ${t("(active: {names})", { names: active })}\n`,
+		);
 		return undefined;
 	}
 	// When the tool catalog rides in the system prompt, the wire carries descriptions stripped; show what is sent.

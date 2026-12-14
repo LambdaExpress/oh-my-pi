@@ -18,6 +18,7 @@ import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-com
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import { createTools, type Tool, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
+import { setLocale, t } from "../../src/i18n";
 import { initTheme } from "../../src/ui/theme/service";
 import { createAssistantMessage, createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { createModeTerminal } from "../helpers/mode-terminal";
@@ -552,17 +553,23 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(await toolNames()).toContain("goal");
 	});
 
-	it("drops the goal via the bare /goal menu, keeping late-registered tools", async () => {
-		await startGoal();
-		await enableLateTool();
-		vi.spyOn(mode, "showHookSelector").mockResolvedValue("Drop");
-		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
-
-		await mode.handleGoalModeCommand();
-
-		expect(session.getGoalModeState()).toBeUndefined();
-		await expectOnlyGoalToolRemoved();
-	});
+	it.each(["en", "zh-CN"] as const)(
+		"drops the goal from the %s menu while keeping late-registered tools",
+		async locale => {
+			await startGoal();
+			await enableLateTool();
+			setLocale(locale);
+			try {
+				vi.spyOn(mode, "showHookSelector").mockResolvedValue(t("Drop"));
+				vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
+				await mode.handleGoalModeCommand();
+				expect(session.getGoalModeState()).toBeUndefined();
+				await expectOnlyGoalToolRemoved();
+			} finally {
+				setLocale(null);
+			}
+		},
+	);
 
 	it("mutates the goal token budget via /goal budget without resetting accumulated usage", async () => {
 		await startGoal();

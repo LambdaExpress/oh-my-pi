@@ -37,6 +37,7 @@ import {
 	SubagentHud,
 	SubagentHudModel,
 	subagentEntries,
+	TodoHud,
 	TodoHudModel,
 	WorkingRow,
 	workingMessage,
@@ -423,7 +424,93 @@ describe("job lines", () => {
 	});
 });
 
+describe("todo HUD", () => {
+	test.each([false, true])("the expanded=%s plan closes its spine with the elbow tail", expanded => {
+		const model = new TodoHudModel();
+		model.expanded.set(expanded);
+		model.phases.set([
+			{ name: "Investigate", tasks: [{ content: "Read code", status: "in_progress" }] },
+			{ name: "Ship", tasks: [{ content: "Write notes", status: "pending" }] },
+		]);
+		const rows = paint(() => <TodoHud model={model} />, 40).rows;
+		expect(rows.at(-2)).toContain(expanded ? "Write notes" : "Ship");
+		expect(rows.at(-1)).toMatch(/^\s*└─────\s*$/);
+		for (const row of rows) expect(visibleWidth(row)).toBeLessThanOrEqual(40);
+	});
+});
+
 describe("status row", () => {
+	test.each([
+		["disabled", false],
+		["classic", true],
+		["kitt", true],
+	] as const)("a static working label keeps time with shimmer=%s and reduced motion=%s", (shimmer, reduceMotion) => {
+		createRoot(dispose => {
+			try {
+				const clock = staticEnvironment(loadThemeSync("dark"), { now: NOW, reduceMotion, spinnerInterval: 0 });
+				const [root] = resolveChildren(
+					<WorkingRow
+						spec={{ label: "Working…", startedAt: NOW, interruptKey: "escape", shimmer }}
+						now={() => NOW}
+					/>,
+				)();
+				const row = () => stripEscapes(paintNode(clock, root!, 80).rows[1]!).trimEnd();
+				expect(row()).toBe("  ⎋ 0ms · Working…");
+				clock.setNow(NOW + 1500);
+				expect(row()).toBe("  ⎋ 1.5s · Working…");
+				clock.setNow(NOW + 65_000);
+				expect(row()).toBe("  ⎋ 1m 5s · Working…");
+			} finally {
+				dispose();
+			}
+		});
+	});
+
+	test("a working clock ends with the row and starts fresh on the next run", () => {
+		createRoot(dispose => {
+			try {
+				const clock = staticEnvironment(loadThemeSync("dark"), { now: NOW });
+				const model = new StatusHudModel();
+				const [root] = resolveChildren(<StatusHud model={model} now={() => NOW} />)();
+				const rows = () => paintNode(clock, root!, 80).rows.map(row => stripEscapes(row).trimEnd());
+				model.row.set({ kind: "working", spec: { label: "Working…", startedAt: NOW, shimmer: "disabled" } });
+				clock.setNow(NOW + 4700);
+				expect(rows().join("\n")).toContain("4.7s · Working…");
+				model.row.set(undefined);
+				expect(rows()).toEqual([]);
+				model.row.set({
+					kind: "working",
+					spec: { label: "Next run…", startedAt: NOW + 4700, shimmer: "disabled" },
+				});
+				expect(rows().join("\n")).toContain("0ms · Next run…");
+				clock.setNow(NOW + 5900);
+				expect(rows().join("\n")).toContain("1.2s · Next run…");
+			} finally {
+				dispose();
+			}
+		});
+	});
+
+	test("a narrow working row keeps elapsed time before the label and optional trailer", () => {
+		const { rows } = paint(
+			() => (
+				<WorkingRow
+					spec={{
+						label: "Inspecting a very long request",
+						startedAt: NOW - 47_300,
+						interruptKey: "escape",
+						shimmer: "disabled",
+						trailer: () => "⚡ 41.2 tok/s · Long session title",
+					}}
+				/>
+			),
+			20,
+		);
+		expect(rows[1]).toContain("⎋ 47.3s · Inspect");
+		expect(rows[1]).not.toContain("tok/s");
+		expect(visibleWidth(rows[1]!)).toBeLessThanOrEqual(20);
+	});
+
 	test("maintenance rows: spinner, muted line, cancel hint; retry counts down", () => {
 		const compaction = paint(() => (
 			<WorkingRow
@@ -448,6 +535,37 @@ describe("status row", () => {
 		);
 	});
 
+	test("a still retry row follows the clock without adding an elapsed counter", () => {
+		createRoot(dispose => {
+			try {
+				const clock = staticEnvironment(loadThemeSync("dark"), {
+					now: NOW,
+					reduceMotion: true,
+					spinnerInterval: 0,
+				});
+				const [root] = resolveChildren(
+					<WorkingRow
+						spec={{
+							label: "",
+							startedAt: NOW,
+							variant: { kind: "retry", attempt: 1, max: 3, delayMs: 4000 },
+							interruptKey: "escape",
+						}}
+						now={() => NOW}
+					/>,
+				)();
+				const row = () => stripEscapes(paintNode(clock, root!, 80).rows[1]!).trimEnd();
+				expect(row()).toMatch(/Retrying \(1\/3\) in 4\.0s… \(⎋ to cancel\)$/);
+				clock.setNow(NOW + 2000);
+				expect(row()).toMatch(/Retrying \(1\/3\) in 2\.0s… \(⎋ to cancel\)$/);
+				clock.setNow(NOW + 5000);
+				expect(row()).toMatch(/Retrying \(1\/3\) in 0ms… \(⎋ to cancel\)$/);
+			} finally {
+				dispose();
+			}
+		});
+	});
+
 	test("a trailer docks right; a live label is re-read", () => {
 		let n = 0;
 		const rows = paint(() => (
@@ -461,7 +579,7 @@ describe("status row", () => {
 				}}
 			/>
 		)).rows;
-		expect(rows[1]).toMatch(/^ {2}⎋ Step \d+ +⚡ 41\.2 tok\/s$/);
+		expect(rows[1]).toMatch(/^ {2}⎋ 0ms · Step \d+ +⚡ 41\.2 tok\/s$/);
 		expect(visibleWidth(rows[1]!)).toBe(80);
 	});
 

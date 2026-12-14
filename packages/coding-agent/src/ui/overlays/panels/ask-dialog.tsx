@@ -839,7 +839,7 @@ export function AskDialog(props: AskDialogProps): JSXNode {
 				const answered = model.states.filter(isAnswered).length;
 				return (
 					<row key="head" motionKey="head" role="omp.ask.card.head" gap="sm" align="baseline" justify="between">
-						<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
+						<text role="omp.ask.card.tag" spans={() => [{ s: "accent", t: t("ask") }]} />
 						{total > 1 && (
 							<text
 								role="omp.ask.card.progress"

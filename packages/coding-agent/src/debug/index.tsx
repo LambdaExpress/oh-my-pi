@@ -503,10 +503,13 @@ export class DebugTools {
 			return;
 		}
 		const sizeStr = formatBytes(stats.totalSize);
-		const oldestStr = stats.oldestDate ? stats.oldestDate.toLocaleDateString() : "unknown";
+		const oldestStr = stats.oldestDate ? stats.oldestDate.toLocaleDateString() : t("unknown");
 		const confirmed = await this.#host.showHookConfirm(
 			t("Clear Artifact Cache"),
-			`Found ${stats.count} saved tool outputs (${sizeStr})\nOldest session use: ${oldestStr}\n\nRemove saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days? Transcripts and other session files stay.`,
+			t(
+				"Found {count} saved tool outputs ({size})\nOldest session use: {oldest}\n\nRemove saved tool outputs from sessions unused for {days} days? Transcripts and other session files stay.",
+				{ count: stats.count, size: sizeStr, oldest: oldestStr, days: ARTIFACT_CACHE_MAX_AGE_DAYS },
+			),
 		);
 		if (!confirmed) {
 			this.#host.showStatus(t("Cache clear cancelled."));
@@ -519,7 +522,10 @@ export class DebugTools {
 			const line: TspSpan[] = [
 				{
 					s: "success",
-					t: `- Removed ${result.removed} saved tool outputs from sessions unused for ${ARTIFACT_CACHE_MAX_AGE_DAYS} days; transcripts and other session files stay`,
+					t: t(
+						"- Removed {count} saved tool outputs from sessions unused for {days} days; transcripts and other session files stay",
+						{ count: result.removed, days: ARTIFACT_CACHE_MAX_AGE_DAYS },
+					),
 				},
 			];
 			// A terminal separates blocks by a blank row; Tern gets the line's own spacer over a wrapped text.

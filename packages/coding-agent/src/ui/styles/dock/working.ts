@@ -2,7 +2,7 @@
  * Terminal looks of the dock's status rows.
  *
  * - `row` `omp.working`: a blank row, then the inset interrupt key
- *   (muted, or the accent's dim hue) and the label shimmering — or, for a
+ *   (muted, or the accent's dim hue), a dim elapsed time and the label shimmering — or, for a
  *   maintenance run, a spinner frame (accent; warning for a retry) and the
  *   muted line. A trailer docks right when two cells stay free.
  * - `row` `omp.hint.retry`: a blank row, then `F5` (dim) ` to retry`
@@ -10,6 +10,7 @@
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { formatDuration } from "@oh-my-pi/pi-tui/term/painters/elapsed";
 import { shimmerTiers } from "@oh-my-pi/pi-tui/term/painters/shimmer";
 import { spinnerIndex } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { type ShimmerMode, type ShimmerTiers, shimmerText } from "@oh-my-pi/pi-tui/text/shimmer";
@@ -17,12 +18,15 @@ import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { keyHintPlatform } from "@oh-my-pi/pi-tui/theme/keys";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { terminalPaddingX } from "../terminal-padding";
+import { t } from "../../../i18n";
 import { keyLabel } from "../../keys/hints";
 import { termOf } from "../messages/fill";
 
 /** What the working row's terminal look reads (`term` of the `omp.working` row). */
 export type WorkingTerm = {
 	readonly look: "working" | "maintenance";
+	/** Epoch ms the work started; independent of the label's animation. */
+	readonly startedAt: number;
 	/** The interrupt key: the working row's glyph. */
 	readonly key: string | undefined;
 	/** The maintenance spinner's color. */
@@ -133,11 +137,15 @@ function paintWorking(node: UiNode, cx: PaintContext): Block {
 	const label = (key: string): string => keyLabel(theme, key);
 	const animated =
 		term.look === "maintenance" ? cx.spinnerInterval > 0 || term.countdown === true : term.shimmer !== undefined;
-	// Reading the clock repaints the row every frame; a still row reads it only for a live label.
-	const now = animated || term.live || term.countdown ? cx.now(term.shimmer !== undefined && !cx.reduceMotion) : 0;
+	// Elapsed time uses the existing clock even when the label and spinner are still.
+	const now =
+		term.look === "working" || animated || term.live || term.countdown
+			? cx.now(term.shimmer !== undefined && !cx.reduceMotion)
+			: 0;
 	const message = term.message(now, label);
 	let lead: string;
 	let text: string;
+	let elapsed = "";
 	if (term.look === "maintenance") {
 		const frames = theme.symbols.spinnerFrames;
 		const frame = frames.length === 0 ? "" : frames[spinnerIndex(cx, frames.length)]!;
@@ -147,9 +155,10 @@ function paintWorking(node: UiNode, cx: PaintContext): Block {
 		lead = workingLead(theme, term.key, term.accent?.dim);
 		const looks = tiers(theme, term.accent);
 		text = term.shimmer && !cx.reduceMotion ? shimmerText(message, now, term.shimmer, looks) : looks.mid(message);
+		elapsed = theme.fg("dim", `${formatDuration(now - term.startedAt)} · `);
 	}
 	const pad = " ".repeat(terminalPaddingX());
-	const row = cut(`${cx.width}\0${pad}\0${lead}\0${message}`, `${pad}${lead} ${text}`, cx.width);
+	const row = cut(`${cx.width}\0${pad}\0${lead}\0${elapsed}\0${message}`, `${pad}${lead} ${elapsed}${text}`, cx.width);
 	return { rows: ["", docked(row.body, row.width, term.trailer?.(), cx.width)] };
 }
 
@@ -158,7 +167,10 @@ function paintRetryHint(node: UiNode, cx: PaintContext): Block {
 	const theme = cx.theme;
 	const pad = " ".repeat(terminalPaddingX() + 1);
 	return {
-		rows: ["", truncate(`${pad}${theme.fg("dim", keyLabel(theme, key))}${theme.fg("muted", " to retry")}`, cx.width)],
+		rows: [
+			"",
+			truncate(`${pad}${theme.fg("dim", keyLabel(theme, key))}${theme.fg("muted", ` ${t("to retry")}`)}`, cx.width),
+		],
 	};
 }
 

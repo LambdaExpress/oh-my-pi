@@ -15,6 +15,7 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sessionHelp as commandHelp } from "../cli/command-help";
 import { resolveSessionFileArg } from "../cli/session-arg";
+import { t } from "../i18n";
 import { ClaudeSessionStore } from "../session/claude-session-store";
 import { SessionMoveRefusedError } from "../session/session-manager";
 import { probeSessionLeases } from "../session/session-storage";
@@ -98,67 +99,70 @@ export default class Session extends Command {
 	async run(): Promise<void> {
 		const { args, flags, argv } = await this.parse(Session);
 		const action = args.action ?? "";
-		if (!isSessionAction(action)) throw new CliUsageError(`Unknown action: ${action}`);
+		if (!isSessionAction(action)) throw new CliUsageError(t("Unknown action: {action}", { action }));
 		const usage = USAGE[action];
 		if (action === "lease") {
 			if (flags.cwd !== undefined || flags.to !== undefined) {
-				throw new CliUsageError(`--cwd and --to do not apply to lease. Usage: ${usage}`);
+				throw new CliUsageError(t("--cwd and --to do not apply to lease. Usage: {usage}", { usage }));
 			}
 			const sessionIds = argv.slice(1);
-			if (sessionIds.length === 0) throw new CliUsageError(`Missing session id. Usage: ${usage}`);
+			if (sessionIds.length === 0) throw new CliUsageError(t("Missing session id. Usage: {usage}", { usage }));
 			printSessionLeases(sessionIds, flags.json === true);
 			return;
 		}
-		if (flags.json) throw new CliUsageError(`--json only applies to lease. Usage: ${usage}`);
+		if (flags.json) throw new CliUsageError(t("--json only applies to lease. Usage: {usage}", { usage }));
 		if (argv.length > (action === "pack" ? 3 : 2)) {
-			throw new CliUsageError(`Unexpected argument "${argv.at(-1)}". Usage: ${usage}`);
+			throw new CliUsageError(
+				t('Unexpected argument "{argument}". Usage: {usage}', { argument: argv.at(-1), usage }),
+			);
 		}
 		const source = args.source;
 		if (!source) {
 			const noun = action === "unpack" ? "archive" : action === "import-claude" ? "transcript" : "session";
-			throw new CliUsageError(`Missing ${noun}. Usage: ${usage}`);
+			throw new CliUsageError(t("Missing {noun}. Usage: {usage}", { noun: t(noun), usage }));
 		}
 		if (action !== "unpack" && action !== "import-claude" && flags.cwd !== undefined) {
-			throw new CliUsageError(`--cwd only applies to unpack and import-claude. Usage: ${usage}`);
+			throw new CliUsageError(t("--cwd only applies to unpack and import-claude. Usage: {usage}", { usage }));
 		}
 		if (action !== "moved" && flags.to !== undefined) {
-			throw new CliUsageError(`--to only applies to moved. Usage: ${usage}`);
+			throw new CliUsageError(t("--to only applies to moved. Usage: {usage}", { usage }));
 		}
 
 		try {
 			switch (action) {
 				case "pack": {
-					if (!args.output) throw new CliUsageError(`Missing output archive path. Usage: ${usage}`);
+					if (!args.output) throw new CliUsageError(t("Missing output archive path. Usage: {usage}", { usage }));
 					const result = await packSession(await this.#resolveSession(source), args.output);
 					if (result.missingBlobs.length > 0) {
 						process.stderr.write(
-							`${chalk.yellow(`warning: ${result.missingBlobs.length} referenced blob(s) are missing from the local blob store and were not packed; those images will not load after unpacking.`)}\n`,
+							`${chalk.yellow(t("warning: {count} referenced blob(s) are missing from the local blob store and were not packed; those images will not load after unpacking.", { count: result.missingBlobs.length }))}\n`,
 						);
 					}
 					process.stdout.write(`${result.archivePath}\n`);
 					return;
 				}
 				case "unpack": {
-					if (!flags.cwd) throw new CliUsageError(`Missing --cwd <dir>. Usage: ${usage}`);
+					if (!flags.cwd) throw new CliUsageError(t("Missing --cwd <dir>. Usage: {usage}", { usage }));
 					const result = await unpackSession(source, { cwd: flags.cwd });
-					process.stderr.write(`${chalk.dim(`${UNPACK_NOTE[result.mode]} (${result.id}).`)}\n`);
+					process.stderr.write(`${chalk.dim(`${t(UNPACK_NOTE[result.mode])} (${result.id}).`)}\n`);
 					process.stdout.write(`${result.sessionFile}\n`);
 					return;
 				}
 				case "moved": {
-					if (flags.to === undefined) throw new CliUsageError(`Missing --to <label>. Usage: ${usage}`);
+					if (flags.to === undefined)
+						throw new CliUsageError(t("Missing --to <label>. Usage: {usage}", { usage }));
 					await markSessionMoved(await this.#resolveSession(source), flags.to);
 					return;
 				}
 				case "import-claude": {
-					if (!flags.cwd) throw new CliUsageError(`Missing --cwd <dir>. Usage: ${usage}`);
+					if (!flags.cwd) throw new CliUsageError(t("Missing --cwd <dir>. Usage: {usage}", { usage }));
 					try {
 						const manager = await new ClaudeSessionStore().importTranscript(source, flags.cwd, {
 							suppressBreadcrumb: true,
 						});
 						const file = manager.getSessionFile();
 						await manager.close();
-						if (!file) throw new Error("Imported session was not saved");
+						if (!file) throw new Error(t("Imported session was not saved"));
 						process.stdout.write(`${file}\n`);
 					} catch (error) {
 						throw new SessionTransferError(error instanceof Error ? error.message : String(error));
@@ -168,7 +172,7 @@ export default class Session extends Command {
 			}
 		} catch (error) {
 			if (error instanceof SessionTransferError || error instanceof SessionMoveRefusedError) {
-				process.stderr.write(`${chalk.red(`error: ${error.message}`)}\n`);
+				process.stderr.write(`${chalk.red(t("error: {error}", { error: error.message }))}\n`);
 				process.exitCode = 1;
 				return;
 			}

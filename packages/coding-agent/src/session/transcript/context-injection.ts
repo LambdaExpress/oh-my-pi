@@ -84,6 +84,28 @@ export function formatInjectionSize(text: string): string {
 	return formatBytes(Buffer.byteLength(text, "utf8"));
 }
 
+function contextInjectionIdentity(item: ContextInjectionItem, label: string): string {
+	if (item.kind !== "context-file") return `${item.kind}\u0000${label}`;
+	// Context-file details follow `${size} · ${path}`: ignore only the leading size
+	// when a path suffix is present so a resized file updates its prior entry while
+	// same-named files at different paths stay distinct.
+	const detail = item.detail ?? "";
+	const separator = detail.indexOf(" · ");
+	const origin = separator >= 0 ? detail.slice(separator + 3) : detail;
+	return `${item.kind}\u0000${label}\u0000${origin}`;
+}
+
+function cleanContextInjectionItem(item: ContextInjectionItem, label: string): ContextInjectionItem {
+	const preview = item.preview ? clipInjectionPreview(item.preview) : undefined;
+	return {
+		kind: item.kind,
+		label,
+		...(item.detail ? { detail: item.detail } : {}),
+		...(item.count !== undefined ? { count: item.count } : {}),
+		...(preview ? { preview } : {}),
+	};
+}
+
 /**
  * Trim, drop unnamed items, and cap the list. Duplicate labels collapse into
  * one item so a re-injected source does not repeat itself in the notice.
@@ -97,17 +119,41 @@ export function normalizeContextInjectionItems(items: readonly ContextInjectionI
 		const key = `${item.kind}\u0000${label}\u0000${item.detail ?? ""}`;
 		if (seen.has(key)) continue;
 		seen.add(key);
-		const preview = item.preview ? clipInjectionPreview(item.preview) : undefined;
-		normalized.push({
-			kind: item.kind,
-			label,
-			...(item.detail ? { detail: item.detail } : {}),
-			...(item.count !== undefined ? { count: item.count } : {}),
-			...(preview ? { preview } : {}),
-		});
+		normalized.push(cleanContextInjectionItem(item, label));
 		if (normalized.length >= MAX_CONTEXT_INJECTION_ITEMS) break;
 	}
 	return normalized;
+}
+
+/**
+ * Merge a newer injection snapshot onto an earlier one: sources with the same
+ * logical identity replace their prior entry in place so resized memories,
+ * refreshed skill counts, or edited context files update instead of stacking.
+ */
+export function mergeContextInjectionItems(
+	previous: readonly ContextInjectionItem[],
+	next: readonly ContextInjectionItem[],
+): ContextInjectionItem[] {
+	const indexByIdentity = new Map<string, number>();
+	const merged: ContextInjectionItem[] = [];
+	const apply = (items: readonly ContextInjectionItem[], replaceExisting: boolean): void => {
+		for (const item of items) {
+			const label = item.label.trim();
+			if (label.length === 0) continue;
+			const identity = contextInjectionIdentity(item, label);
+			const existing = indexByIdentity.get(identity);
+			if (existing !== undefined) {
+				if (replaceExisting) merged[existing] = cleanContextInjectionItem(item, label);
+				continue;
+			}
+			if (merged.length >= MAX_CONTEXT_INJECTION_ITEMS) continue;
+			indexByIdentity.set(identity, merged.length);
+			merged.push(cleanContextInjectionItem(item, label));
+		}
+	};
+	apply(previous, false);
+	apply(next, true);
+	return merged;
 }
 
 /**

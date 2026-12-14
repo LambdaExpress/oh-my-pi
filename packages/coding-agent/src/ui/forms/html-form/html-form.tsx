@@ -34,6 +34,7 @@ import { keyTitle } from "../../styles/panels/common";
 import { FoldSummaryNode } from "../../overlays/panels/ask-dialog";
 import { ActionButton } from "../../overlays/panels/common";
 import { fenced } from "../../transcript/figures/svg-figure";
+import { t } from "../../../i18n";
 
 export interface HtmlFormProps {
 	readonly model: HtmlFormModel;
@@ -253,7 +254,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 			note === undefined
 				? undefined
 				: [
-						{ s: "dim", t: checked ? "  ✎ " : "  ✎ draft · " },
+						{ s: "dim", t: checked ? "  ✎ " : `  ✎ ${t("draft")} · ` },
 						...(chipSpans(answer.noteDocuments.get(i), "em") ?? [{ s: "em", t: note }]),
 					];
 		return (
@@ -277,10 +278,13 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 			<item
 				key="other"
 				role={role}
-				label={
+				label={() =>
 					typed
-						? [{ s: "muted", t: "Other: " }, ...(chipSpans(answer.document, undefined, true) ?? [{ t: typed }])]
-						: [{ t: "Other…" }]
+						? [
+								{ s: "muted", t: t("Other: ") },
+								...(chipSpans(answer.document, undefined, true) ?? [{ t: typed }]),
+							]
+						: [{ t: t("Other…") }]
 				}
 				{...(counts && field.multi ? { icon: "check" } : {})}
 				{...(counts ? { tone: "accent" } : {})}
@@ -302,7 +306,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 		out.push(
 			<input
 				sendable={false}
-				placeholder="type your own"
+				placeholder={() => t("type your own")}
 				text={answer.other.text}
 				cursor={answer.other.cursor}
 				decor={editorDecor(answer.document)}
@@ -316,7 +320,7 @@ function choiceControls(model: HtmlFormModel, index: number, field: ChoiceField)
 			<text
 				role="omp.ask.note"
 				wrap="word"
-				text={`Note for ${flattenLine(spansText(field.options[note.option]!.label))}`}
+				text={() => t("Note for {label}", { label: flattenLine(spansText(field.options[note.option]!.label)) })}
 			/>,
 			<col role="omp.field">
 				<editor
@@ -352,7 +356,7 @@ function Fold(props: { readonly model: HtmlFormModel; readonly index: number; re
 			role="omp.ask.fold"
 			gap="xs"
 			actions={{ click: `open:${index}` }}
-			title="Answer this question"
+			title={() => t("Answer this question")}
 		>
 			<row role="omp.ask.fold.head" align="baseline" gap="sm">
 				<text role="omp.ask.fold.mark" spans={[mark]} />
@@ -376,7 +380,7 @@ function foldSummary(model: HtmlFormModel, index: number, field: FormField, key:
 					role="omp.ask.fold.well"
 					lines={1}
 					truncate="end"
-					spans={[{ s: "dim", t: field.placeholder || "type your answer" }]}
+					spans={() => [{ s: "dim", t: field.placeholder || t("type your answer") }]}
 				/>
 			);
 		const secret = field.type === "password";
@@ -392,7 +396,7 @@ function foldSummary(model: HtmlFormModel, index: number, field: FormField, key:
 			kind: "pills",
 			pills: other
 				? pills.map(pill =>
-						pill.act === open ? { ...pill, spans: [{ s: "accent", t: "✓ Other: " }, ...other] } : pill,
+						pill.act === open ? { ...pill, spans: [{ s: "accent", t: t("✓ Other: ") }, ...other] } : pill,
 					)
 				: pills,
 			note,
@@ -481,14 +485,14 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 				<text role="omp.ask.note" text={noteEditHint(model)} />
 				<ActionButton
 					id="cancel"
-					label="Keep"
-					title={`Keep  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
+					label={() => t("Keep")}
+					title={() => `${t("Keep")}  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
 					keys={cancelKbd()}
 				/>
 				<ActionButton
 					id="save-note"
-					label="Save"
-					title={`Save  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
+					label={() => t("Save")}
+					title={() => `${t("Save")}  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
 					keys={actionKbd("tui.input.submit", "enter")}
 				/>
 			</row>
@@ -508,11 +512,12 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 	// A button Enter presses while picked on the Submit row.
 	const pickableButton = (id: string, entry: HtmlFormAction): JSXNode => {
 		const on = entry === pressed;
+		const label = (): string => (entry === CANCEL_ENTRY ? t("Cancel") : entry.label);
 		return (
 			<ActionButton
 				id={id}
-				label={entry.label}
-				title={on ? enterTitle(entry.label) : entry.label}
+				label={label}
+				title={() => (on ? enterTitle(label()) : label())}
 				tone={on ? "accent" : undefined}
 				keys={on ? confirmKbd() : undefined}
 			/>
@@ -524,7 +529,12 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 				<text
 					role="omp.ask.summary"
 					truncate="end"
-					spans={[{ s: "muted", t: `Submits these answers in ${Math.ceil(props.remaining / 1000)}s` }]}
+					spans={() => [
+						{
+							s: "muted",
+							t: t("Submits these answers in {seconds}s", { seconds: Math.ceil(props.remaining! / 1000) }),
+						},
+					]}
 				/>
 			) : null}
 			<spacer grow={1} />
@@ -533,16 +543,16 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 			{noteKeys ? (
 				<ActionButton
 					id="note"
-					label="Note"
-					title={`Add a note to the highlighted answer  ${keyLabel(noteKeys.join("+"))}`}
+					label={() => t("Note")}
+					title={() => `${t("Add a note to the highlighted answer")}  ${keyLabel(noteKeys.join("+"))}`}
 					keys={noteKeys}
 				/>
 			) : null}
 			<ActionButton
 				id="submit"
-				label="Submit"
+				label={() => t("Submit")}
 				tone={pressed ? undefined : "accent"}
-				title={enterSubmits ? enterTitle("Submit") : "Submit"}
+				title={() => (enterSubmits ? enterTitle(t("Submit")) : t("Submit"))}
 				keys={enterSubmits ? confirmKbd() : undefined}
 			/>
 		</row>
@@ -629,7 +639,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 			}}
 		>
 			<row key="head" motionKey="head" role="omp.ask.card.head" align="baseline" gap="sm" justify="between">
-				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
+				<text role="omp.ask.card.tag" spans={() => [{ s: "accent", t: t("ask") }]} />
 				{() => {
 					const progress = model.progress();
 					return progress ? <text role="omp.ask.card.progress" spans={[{ s: "muted", t: progress }]} /> : null;

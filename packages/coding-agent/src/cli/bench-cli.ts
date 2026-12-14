@@ -620,7 +620,7 @@ function formatCachePairLine(pair: BenchCachePairReport, index: number, total: n
 			});
 		}
 		const usage = run.usage;
-		return `${run.phase}${alreadyWarm ? " (already warm)" : ""} ${run.observations.join(", ")} ${chalk.dim("input")} ${usage?.inputTokens ?? 0} ${chalk.dim("cache-read")} ${usage?.cacheReadTokens ?? 0} ${chalk.dim("cache-write")} ${usage?.cacheWriteTokens ?? 0} ${chalk.dim("output")} ${usage?.outputTokens ?? run.result.outputTokens} ${chalk.dim("total")} ${usage?.totalTokens ?? 0} ${chalk.dim("cost")} ${formatCost(usage?.cost ?? 0)} ${chalk.dim("TTFT")} ${formatMs(run.result.ttftMs)} ${chalk.dim("duration")} ${formatMs(run.result.durationMs)} ${chalk.dim("throughput")} ${run.result.tokensPerSecond.toFixed(1)}/s`;
+		return `${run.phase}${alreadyWarm ? t(" (already warm)") : ""} ${run.observations.join(", ")} ${chalk.dim(t("input"))} ${usage?.inputTokens ?? 0} ${chalk.dim(t("cache-read"))} ${usage?.cacheReadTokens ?? 0} ${chalk.dim(t("cache-write"))} ${usage?.cacheWriteTokens ?? 0} ${chalk.dim(t("output"))} ${usage?.outputTokens ?? run.result.outputTokens} ${chalk.dim(t("total"))} ${usage?.totalTokens ?? 0} ${chalk.dim(t("cost"))} ${formatCost(usage?.cost ?? 0)} ${chalk.dim("TTFT")} ${formatMs(run.result.ttftMs)} ${chalk.dim(t("duration"))} ${formatMs(run.result.durationMs)} ${chalk.dim(t("throughput"))} ${run.result.tokensPerSecond.toFixed(1)}/s`;
 	};
 	return `  ${chalk.dim(t("pair {index}/{total}", { index: index + 1, total }))} ${formatPhase(pair.cold, pair.coldAlreadyWarm)}; ${formatPhase(pair.warm)}`;
 }
@@ -1324,7 +1324,7 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 				const { phase } = step;
 				if (!json && phase) {
 					print(
-						`  ${chalk.bold(PHASE_LABELS[phase])} ${chalk.dim(`· ${step.concurrency} concurrent · ${step.runs} runs`)}`,
+						`  ${chalk.bold(t(PHASE_LABELS[phase]))} ${chalk.dim(t("· {concurrency} concurrent · {runs} runs", { concurrency: step.concurrency, runs: step.runs }))}`,
 					);
 				}
 				const finished: BenchRunResult[] = [];
@@ -1380,7 +1380,7 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 				const phaseReport = phase && phase !== "prefill" ? phases[phase] : undefined;
 				if (!json && phaseReport) {
 					print(
-						`    ${chalk.dim("aggregate")} ${phaseReport.aggregateTps.toFixed(1)} tok/s ${chalk.dim(`over ${formatMs(phaseReport.wallMs)} wall`)}`,
+						`    ${chalk.dim(t("aggregate"))} ${phaseReport.aggregateTps.toFixed(1)} tok/s ${chalk.dim(t("over {duration} wall", { duration: formatMs(phaseReport.wallMs) }))}`,
 					);
 				}
 				offset += step.runs;

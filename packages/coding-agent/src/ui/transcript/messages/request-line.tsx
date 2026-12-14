@@ -13,15 +13,14 @@
  *   transcript-wide expand everywhere) it adds the endpoint, request id,
  *   timeline, event rate, counters and retries, and natively the actions:
  *   Open raw stream, Copy diagnostics, Abort & retry (F5).
- * - Settled ({@link RequestNote}): a marker when the provider retried, the
- *   stream went silent for {@link SILENCE_RECORD_MS} or more, or the first
+ * - Settled ({@link RequestNote}): a dim footer note when the provider retried,
+ *   the stream went silent for {@link SILENCE_RECORD_MS} or more, or the first
  *   token took a minute or more.
  * - Report rows ({@link requestReportRows}): a request's every fact, response
  *   headers included, for `/debug request` and Copy diagnostics.
  *
- * Terminal look: `omp.assistant.request` in `src/ui/styles/messages/assistant.ts`
- * (the spinner frame, then the rows from `term`); the note is an
- * `omp.marker.request` divider.
+ * Terminal look: `omp.assistant.request` and `omp.assistant.request.note` in
+ * `src/ui/styles/messages/assistant.ts`.
  */
 import type { AssistantMessage, ProviderRetry } from "@oh-my-pi/pi-ai";
 import { type Accessor, computed, effect, type JSXNode, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
@@ -29,7 +28,7 @@ import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type RequestTrace, SILENCE_RECORD_MS } from "../../../session/request-trace";
-import { MessageDivider } from "./markers";
+import { t } from "../../../i18n";
 
 /** Wait before showing the connection line, measured from request start or the last data frame. */
 const LINE_DELAY_MS = 20_000;
@@ -89,13 +88,13 @@ function ticking(ms: number): string {
 /** `retry 3/10`: the retry's number, out of the retries the provider allows when it bounds them. */
 function retryCount(retry: ProviderRetry): string {
 	return retry.maxAttempts !== undefined
-		? `retry ${retry.attempt}/${retry.maxAttempts - 1}`
-		: `retry ${retry.attempt}`;
+		? t("retry {attempt}/{maxAttempts}", { attempt: retry.attempt, maxAttempts: retry.maxAttempts - 1 })
+		: t("retry {attempt}", { attempt: retry.attempt });
 }
 
 /** What failed: the HTTP status, else the failure text. */
 function retryCause(retry: ProviderRetry): string {
-	return retry.status !== undefined ? String(retry.status) : (retry.reason ?? "failed");
+	return retry.status !== undefined ? String(retry.status) : (retry.reason ?? t("failed"));
 }
 
 /** The collapsed line after its spinner: who, and the phase. */
@@ -104,27 +103,32 @@ function headRow(trace: RequestTrace, phase: RequestPhase): RequestRow {
 	let tone = "muted";
 	switch (phase.kind) {
 		case "ended":
-			text = `ended ${ticking(phase.agoMs)} ago`;
+			text = t("ended {duration} ago", { duration: ticking(phase.agoMs) });
 			break;
 		case "restarting":
-			text = "aborting to retry…";
+			text = t("aborting to retry…");
 			tone = "warning";
 			break;
 		case "retrying":
-			text = `${retryCause(phase.retry)} · ${retryCount(phase.retry)} in ${ticking(phase.remainingMs)}`;
+			text = `${retryCause(phase.retry)} · ${t("{retry} in {duration}", { retry: retryCount(phase.retry), duration: ticking(phase.remainingMs) })}`;
 			tone = "warning";
 			break;
 		case "sent":
-			text = `${phase.attempt > 1 ? `attempt ${phase.attempt} · ` : ""}waiting for a response ${ticking(phase.sinceMs)}`;
+			text = `${phase.attempt > 1 ? `${t("attempt {attempt}", { attempt: phase.attempt })} · ` : ""}${t("waiting for a response {duration}", { duration: ticking(phase.sinceMs) })}`;
 			break;
 		case "waiting":
-			text = `${phase.status} · waiting for the first event ${ticking(phase.sinceMs)}`;
+			text = t("{status} · waiting for the first event {duration}", {
+				status: phase.status,
+				duration: ticking(phase.sinceMs),
+			});
 			break;
 		case "receiving":
-			text = `receiving · ${formatNumber(trace.frames)} ${trace.frames === 1 ? "event" : "events"}`;
+			text = t(trace.frames === 1 ? "receiving · {count} event" : "receiving · {count} events", {
+				count: formatNumber(trace.frames),
+			});
 			break;
 		case "silent":
-			text = `no data ${ticking(phase.silenceMs)}${phase.pingAgoMs !== undefined ? ` · ping ${ticking(phase.pingAgoMs)} ago` : ""}`;
+			text = `${t("no data {duration}", { duration: ticking(phase.silenceMs) })}${phase.pingAgoMs !== undefined ? ` · ${t("ping {duration} ago", { duration: ticking(phase.pingAgoMs) })}` : ""}`;
 			if (phase.silenceMs >= SILENCE_WARN_MS) tone = "warning";
 			break;
 	}
@@ -140,41 +144,50 @@ function detailRows(trace: RequestTrace, now: number): RequestRow[] {
 	const response = trace.response;
 	const endpoint = [trace.host ?? trace.provider];
 	if (response) endpoint.push(response.transport === "websocket" ? "WebSocket" : "HTTP");
-	endpoint.push(`attempt ${trace.retries.length + 1}`);
+	endpoint.push(t("attempt {attempt}", { attempt: trace.retries.length + 1 }));
 	rows.push([{ t: endpoint.join(" · "), s: "muted" }]);
-	if (response?.requestId) rows.push([{ t: `request ${response.requestId}`, s: "muted" }]);
+	if (response?.requestId) rows.push([{ t: t("request {id}", { id: response.requestId }), s: "muted" }]);
 	const ended = trace.endedAt;
 	const timeline = [
 		ended === undefined
-			? `sent ${ticking(now - trace.startedAt)} ago`
-			: `took ${formatDuration(ended - trace.startedAt)}`,
+			? t("sent {duration} ago", { duration: ticking(now - trace.startedAt) })
+			: t("took {duration}", { duration: formatDuration(ended - trace.startedAt) }),
 	];
-	if (response) timeline.push(`headers +${formatDuration(response.at - trace.attemptStartedAt)} (${response.status})`);
+	if (response)
+		timeline.push(
+			t("headers +{duration} ({status})", {
+				duration: formatDuration(response.at - trace.attemptStartedAt),
+				status: response.status,
+			}),
+		);
 	const first = trace.firstFrameAt;
 	if (first !== undefined) {
-		timeline.push(`first event +${formatDuration(first - (response?.at ?? trace.attemptStartedAt))}`);
+		timeline.push(
+			t("first event +{duration}", { duration: formatDuration(first - (response?.at ?? trace.attemptStartedAt)) }),
+		);
 	}
 	const last = trace.lastFrameAt;
-	if (last !== undefined && ended === undefined) timeline.push(`last event ${ticking(now - last)} ago`);
+	if (last !== undefined && ended === undefined)
+		timeline.push(t("last event {duration} ago", { duration: ticking(now - last) }));
 	rows.push([{ t: timeline.join(" · "), s: "muted" }]);
 	if (trace.frames > 0) {
 		rows.push([
-			{ t: "events/s ", s: "dim" },
+			{ t: t("events/s "), s: "dim" },
 			{ t: sparkline(trace.rate(RATE_SECONDS, now)), s: "accent" },
 		]);
 	}
 	const counts = [
-		`${formatNumber(trace.frames)} ${trace.frames === 1 ? "event" : "events"}`,
+		t(trace.frames === 1 ? "{count} event" : "{count} events", { count: formatNumber(trace.frames) }),
 		formatBytes(trace.chars),
-		`${formatNumber(trace.pings)} ${trace.pings === 1 ? "ping" : "pings"}`,
+		t(trace.pings === 1 ? "{count} ping" : "{count} pings", { count: formatNumber(trace.pings) }),
 	];
-	if (trace.lastEvent) counts.push(`last ${trace.lastEvent}`);
+	if (trace.lastEvent) counts.push(t("last {event}", { event: trace.lastEvent }));
 	rows.push([{ t: counts.join(" · "), s: "muted" }]);
 	for (const retry of trace.retries) {
 		const reason = retry.reason && retry.status !== undefined ? ` ${retry.reason}` : "";
 		rows.push([
 			{
-				t: `${retryCount(retry)} · ${retryCause(retry)}${reason} · waited ${formatDuration(retry.delayMs)}`,
+				t: `${retryCount(retry)} · ${retryCause(retry)}${reason} · ${t("waited {duration}", { duration: formatDuration(retry.delayMs) })}`,
 				s: "warning",
 			},
 		]);
@@ -186,12 +199,12 @@ function detailRows(trace: RequestTrace, now: number): RequestRow[] {
 export function requestReportRows(trace: RequestTrace, now: number): RequestRow[] {
 	const rows: RequestRow[] = [
 		headRow(trace, requestPhase(trace, now)),
-		[{ t: `sent at ${new Date(trace.startedAt).toISOString()}`, s: "muted" }],
+		[{ t: t("sent at {time}", { time: new Date(trace.startedAt).toISOString() }), s: "muted" }],
 		...detailRows(trace, trace.endedAt ?? now),
 	];
 	const headers = trace.response?.headers;
 	if (headers) {
-		rows.push([{ t: "response headers", s: "dim" }]);
+		rows.push([{ t: t("response headers"), s: "dim" }]);
 		for (const name in headers) rows.push([{ t: `  ${name}: ${headers[name]}`, s: "muted" }]);
 	}
 	return rows;
@@ -272,11 +285,21 @@ export function RequestLine(props: {
 				{() =>
 					props.actions() && (
 						<row key="actions" role="omp.assistant.request.actions" gap="xs" align="center">
-							<button key="raw" text="Open raw stream" size="sm" actions={{ click: "open-raw-stream" }} />
-							<button key="copy" text="Copy diagnostics" size="sm" actions={{ click: "copy-request" }} />
+							<button
+								key="raw"
+								text={() => t("Open raw stream")}
+								size="sm"
+								actions={{ click: "open-raw-stream" }}
+							/>
+							<button
+								key="copy"
+								text={() => t("Copy diagnostics")}
+								size="sm"
+								actions={{ click: "copy-request" }}
+							/>
 							<button
 								key="restart"
-								text="Abort & retry"
+								text={() => t("Abort & retry")}
 								size="sm"
 								variant="danger"
 								keys={["F5"]}
@@ -295,13 +318,18 @@ export function requestNote(message: AssistantMessage): string | undefined {
 	const retries = message.providerRetries;
 	if (retries?.length) {
 		const last = retries.at(-1)!;
-		parts.push(`${retries.length} provider ${retries.length === 1 ? "retry" : "retries"} (${retryCause(last)})`);
+		parts.push(
+			t(retries.length === 1 ? "{count} provider retry ({cause})" : "{count} provider retries ({cause})", {
+				count: retries.length,
+				cause: retryCause(last),
+			}),
+		);
 	}
 	if (message.ttft !== undefined && message.ttft >= SLOW_FIRST_TOKEN_MS) {
-		parts.push(`first token after ${formatDuration(message.ttft)}`);
+		parts.push(t("first token after {duration}", { duration: formatDuration(message.ttft) }));
 	}
 	if (message.longestSilenceMs !== undefined && message.longestSilenceMs >= SILENCE_RECORD_MS) {
-		parts.push(`stream silent ${formatDuration(message.longestSilenceMs)}`);
+		parts.push(t("stream silent {duration}", { duration: formatDuration(message.longestSilenceMs) }));
 	}
 	return parts.length > 0 ? parts.join(" · ") : undefined;
 }
@@ -309,14 +337,12 @@ export function requestNote(message: AssistantMessage): string | undefined {
 /** The settled note (see the module docs). */
 export function RequestNote(props: { readonly label: string }): JSXNode {
 	return (
-		<MessageDivider
-			glyph="status.warning"
-			label={props.label}
-			labelColor="muted"
-			ruleColor="dim"
-			ruleWidth={10}
-			role="omp.marker.request"
-			native={{ icon: "warn", label: props.label }}
+		<text
+			key="request-note"
+			role="omp.assistant.request.note"
+			spans={[{ t: props.label, s: "dim" }]}
+			term={{ label: props.label }}
+			truncate="end"
 		/>
 	);
 }
@@ -324,8 +350,9 @@ export function RequestNote(props: { readonly label: string }): JSXNode {
 /** The hover facts of a settled reply's request: first token, duration, request id. */
 export function requestFacts(message: AssistantMessage): string | undefined {
 	const facts: string[] = [];
-	if (message.ttft !== undefined) facts.push(`first token ${formatDuration(message.ttft)}`);
-	if (message.duration !== undefined) facts.push(`request ${formatDuration(message.duration)}`);
+	if (message.ttft !== undefined) facts.push(t("first token {duration}", { duration: formatDuration(message.ttft) }));
+	if (message.duration !== undefined)
+		facts.push(t("request {duration}", { duration: formatDuration(message.duration) }));
 	if (message.requestId) facts.push(message.requestId);
 	return facts.length > 0 ? facts.join(" · ") : undefined;
 }

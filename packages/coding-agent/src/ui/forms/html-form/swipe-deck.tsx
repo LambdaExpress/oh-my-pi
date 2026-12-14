@@ -22,6 +22,7 @@ import { idleCountdown } from "./countdown";
 import { Block, tspSpans } from "./html-form";
 import { type MediaState, pictureRowLimit } from "./media";
 import { GO_ACT, type SwipeDeckModel, type Verdict } from "./swipe-model";
+import { t } from "../../../i18n";
 
 export interface SwipeDeckProps {
 	readonly model: SwipeDeckModel;
@@ -114,7 +115,7 @@ function Card(props: {
 			</col>
 			<text key="yes" role="omp.swipe.stamp" tone="success" text={card.yes} />
 			<text key="no" role="omp.swipe.stamp" tone="error" text={card.no} />
-			<text key="skip" role="omp.swipe.stamp" tone="muted" text="Skip" />
+			<text key="skip" role="omp.swipe.stamp" tone="muted" text={() => t("Skip")} />
 		</col>
 	);
 }
@@ -122,8 +123,8 @@ function Card(props: {
 /** `Answered Keep`: the verdict card `index` has, in its tone. */
 function verdictSpans(model: SwipeDeckModel, index: number, verdict: Verdict): TspSpan[] {
 	return [
-		{ s: "muted", t: "Answered " },
-		{ s: TONE[verdict], t: model.cardLabel(index, verdict) },
+		{ s: "muted", t: t("Answered ") },
+		{ s: TONE[verdict], t: verdict === "skip" ? t("Skip") : model.cardLabel(index, verdict) },
 	];
 }
 
@@ -134,7 +135,7 @@ function tallySpans(model: SwipeDeckModel): TspSpan[] {
 	for (const verdict of ["yes", "no", "skip"] as const) {
 		if (tally[verdict] === 0) continue;
 		if (spans.length > 0) spans.push({ s: "muted", t: " · " });
-		const label = verdict === "skip" ? "skipped" : model.label(verdict);
+		const label = verdict === "skip" ? t("skipped") : model.label(verdict);
 		spans.push({ s: TONE[verdict], t: `${tally[verdict]} ${label}` });
 	}
 	return spans;
@@ -160,11 +161,14 @@ function Deck(props: {
 		const send = keyTitle(actionKeyId("tui.select.confirm", "enter"));
 		children.push(
 			<col key="done" role="omp.swipe.done" gap="sm" align="center">
-				<text role="omp.swipe.done.title" text="That's every card" />
+				<text role="omp.swipe.done.title" text={() => t("That's every card")} />
 				<text role="omp.swipe.done.tally" spans={tallySpans(model)} />
 				<col role="omp.swipe.done.keys" align="center">
-					<text role="omp.ask.text" spans={[{ s: "muted", t: `${send} sends your answers` }]} />
-					<text role="omp.ask.text" spans={[{ s: "muted", t: "↺ or a dot goes back to a card" }]} />
+					<text
+						role="omp.ask.text"
+						spans={() => [{ s: "muted", t: t("{key} sends your answers", { key: send }) }]}
+					/>
+					<text role="omp.ask.text" spans={() => [{ s: "muted", t: t("↺ or a dot goes back to a card") }]} />
 				</col>
 			</col>,
 		);
@@ -219,7 +223,7 @@ function pipPreview(model: SwipeDeckModel, index: number): TspPropNode {
 		c: [
 			line([{ s: "strong", t: model.questions[index]! }]),
 			...(context ? [line([{ s: "muted", t: truncate(context, PREVIEW_CONTEXT, "…") }])] : []),
-			line(verdict ? verdictSpans(model, index, verdict) : [{ s: "dim", t: "Not answered yet" }]),
+			line(verdict ? verdictSpans(model, index, verdict) : [{ s: "dim", t: t("Not answered yet") }]),
 			...(note === undefined ? [] : [line([{ s: "em", t: `✎ ${note}` }])]),
 		],
 	};
@@ -230,7 +234,7 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 	const { model } = props;
 	const index = model.current();
 	const top = model.cards[index];
-	const done = top === undefined ? "Every card is decided" : undefined;
+	const done = top === undefined ? t("Every card is decided") : undefined;
 	return (
 		<row key="buttons" role="omp.swipe.buttons" align="center" gap="md">
 			{/* Tern sizes the back and skip buttons small by their `undo` and `skip` ids. */}
@@ -238,22 +242,28 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 				id="undo"
 				label="↺"
 				tone="warning"
-				title={`Back  ${keyTitle("down")}`}
-				disabled={index === 0 ? "This is the first card" : undefined}
+				title={() => `${t("Back")}  ${keyTitle("down")}`}
+				disabled={index === 0 ? t("This is the first card") : undefined}
 			/>
 			<ActionButton
 				id="no"
 				label="✕"
 				tone="error"
-				title={`${top?.no ?? "No"}  ${keyTitle("left")}`}
+				title={`${top?.no ?? t("No")}  ${keyTitle("left")}`}
 				disabled={done}
 			/>
-			<ActionButton id="note" label="✎" tone="accent" title={`Note  ${keyTitle("up")}`} disabled={done} />
+			<ActionButton
+				id="note"
+				label="✎"
+				tone="accent"
+				title={() => `${t("Note")}  ${keyTitle("up")}`}
+				disabled={done}
+			/>
 			<ActionButton
 				id="yes"
 				label="♥"
 				tone="success"
-				title={`${top?.yes ?? "Yes"}  ${keyTitle("right")}`}
+				title={`${top?.yes ?? t("Yes")}  ${keyTitle("right")}`}
 				disabled={done}
 			/>
 			<ActionButton
@@ -261,7 +271,7 @@ function Buttons(props: { readonly model: SwipeDeckModel }): JSXNode {
 				label=""
 				icon="frame-next"
 				tone="info"
-				title={`Skip  ${keyTitle("s")}`}
+				title={() => `${t("Skip")}  ${keyTitle("s")}`}
 				disabled={done}
 			/>
 		</row>
@@ -279,7 +289,7 @@ function NoteEditor(props: { readonly model: SwipeDeckModel }): JSXNode {
 				key="input"
 				sendable={false}
 				maxLines={3}
-				placeholder="Note on this card"
+				placeholder={() => t("Note on this card")}
 				text={line.text}
 				cursor={line.cursor}
 				onEdit={edit => model.edit(edit)}
@@ -292,19 +302,19 @@ function Actions(props: { readonly model: SwipeDeckModel; readonly remaining?: n
 	if (props.model.note())
 		return (
 			<row key="actions" role="omp.actions" align="center" gap="sm">
-				<text role="omp.ask.note" text="blank removes the note" />
+				<text role="omp.ask.note" text={() => t("blank removes the note")} />
 				<spacer grow={1} />
 				<ActionButton
 					id="keep-note"
-					label="Keep"
-					title={`Keep  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
+					label={() => t("Keep")}
+					title={() => `${t("Keep")}  ${keyTitle(actionKeyId("tui.select.cancel", "escape"))}`}
 					keys={cancelKbd()}
 				/>
 				<ActionButton
 					id="save-note"
-					label="Save"
+					label={() => t("Save")}
 					tone="accent"
-					title={`Save  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
+					title={() => `${t("Save")}  ${keyTitle(actionKeyId("tui.input.submit", "enter"))}`}
 					keys={actionKbd("tui.input.submit", "enter")}
 				/>
 			</row>
@@ -316,17 +326,24 @@ function Actions(props: { readonly model: SwipeDeckModel; readonly remaining?: n
 				<text
 					role="omp.ask.summary"
 					truncate="end"
-					spans={[{ s: "muted", t: `Submits these answers in ${Math.ceil(props.remaining / 1000)}s` }]}
+					spans={() => [
+						{
+							s: "muted",
+							t: t("Submits these answers in {seconds}s", { seconds: Math.ceil(props.remaining! / 1000) }),
+						},
+					]}
 				/>
 			) : null}
 			<spacer grow={1} />
-			<ActionButton id="cancel" label="Cancel" title="Cancel" />
+			<ActionButton id="cancel" label={() => t("Cancel")} title={() => t("Cancel")} />
 			<ActionButton
 				id="submit"
-				label="Submit"
+				label={() => t("Submit")}
 				tone={finished ? "accent" : undefined}
 				title={
-					finished ? `Submit  ${keyTitle(actionKeyId("tui.select.confirm", "enter"))}` : "Submit the cards so far"
+					finished
+						? `${t("Submit")}  ${keyTitle(actionKeyId("tui.select.confirm", "enter"))}`
+						: t("Submit the cards so far")
 				}
 				keys={finished ? confirmKbd() : undefined}
 			/>
@@ -394,7 +411,7 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 			}}
 		>
 			<row key="head" role="omp.ask.card.head" align="baseline" gap="sm" justify="between">
-				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
+				<text role="omp.ask.card.tag" spans={() => [{ s: "accent", t: t("ask") }]} />
 				{() => <text role="omp.ask.card.progress" spans={[{ s: "muted", t: model.progress() }]} />}
 			</row>
 			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (props.skipNotice?.() ? "drop" : undefined)}>

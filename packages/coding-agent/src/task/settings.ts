@@ -553,9 +553,9 @@ export const cfgTaskMaxRecursionDepth = register({
 		options: [
 			{ value: "-1", label: "Unlimited" },
 			{ value: "0", label: "Disabled" },
-			{ value: "1", label: "Single" },
-			{ value: "2", label: "Double" },
-			{ value: "3", label: "Triple" },
+			{ value: "1", label: "One generation" },
+			{ value: "2", label: "Two generations" },
+			{ value: "3", label: "Three generations" },
 		],
 	},
 });

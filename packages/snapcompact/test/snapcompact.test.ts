@@ -1046,11 +1046,11 @@ describe("frame data budget", () => {
 		});
 	});
 
-	it("caps images at the deployment's budget and unknown hosts at the safe floor", () => {
+	it("caps images at the deployment's budget and unknown hosts at the default fallback", () => {
 		const ramp = buildModel({ ...toModelSpec(opus), provider: "ramp" });
 		expect(providerImageBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
 		expect(providerImageBudget(undefined)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
-		expect(providerFrameBudget(ramp)).toBe(DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(providerFrameBudget(ramp)).toBe(Math.min(DEFAULT_PROVIDER_IMAGE_BUDGET, MAX_FRAMES_DEFAULT));
 		// The frame cap never exceeds the default frame count, even under a 600-image budget.
 		expect(providerFrameBudget(opus)).toBe(MAX_FRAMES_DEFAULT);
 		// The strictest Anthropic budget (200k-window models) still holds a full default archive.
@@ -1063,6 +1063,7 @@ describe("frame data budget", () => {
 		try {
 			setFallbackProviderImageBudget(50);
 			expect(providerImageBudget(ramp)).toBe(50);
+			expect(providerFrameBudget(ramp)).toBe(50);
 			expect(providerImageBudget(opus)).not.toBe(50);
 			setFallbackProviderImageBudget("off");
 			expect(providerImageBudget(ramp)).toBe(Number.POSITIVE_INFINITY);

@@ -6,6 +6,7 @@ import { APP_NAME } from "@oh-my-pi/pi-utils";
 import { Args, Command } from "@oh-my-pi/pi-utils/cli";
 import { loginHelp as commandHelp } from "../cli/command-help";
 import { runLoginCommand } from "../cli/login-cli";
+import { t } from "../i18n";
 
 export default class Login extends Command {
 	static description = commandHelp.description;
@@ -17,8 +18,8 @@ export default class Login extends Command {
 	};
 
 	static examples = [
-		`# Pick a provider interactively\n  ${APP_NAME} login`,
-		`# Log in to a specific provider\n  ${APP_NAME} login anthropic`,
+		`${t("# Pick a provider interactively")}\n  ${APP_NAME} login`,
+		`${t("# Log in to a specific provider")}\n  ${APP_NAME} login anthropic`,
 	];
 
 	async run(): Promise<void> {

@@ -7,6 +7,7 @@ import { Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { statsHelp as commandHelp } from "../cli/command-help";
 import type { StatsCommandArgs } from "../cli/stats-cli";
 import * as statsCli from "../cli/stats-cli";
+import { t } from "../i18n";
 import { readPredictionCounts } from "../session/session-index";
 import { initTheme } from "../ui/theme/service";
 
@@ -28,10 +29,14 @@ export default class Stats extends Command {
 			if (flags.json) {
 				console.log(JSON.stringify({ offered, accepted, acceptanceRate }));
 			} else if (acceptanceRate === null) {
-				console.log("No composer predictions recorded.");
+				console.log(t("No composer predictions recorded."));
 			} else {
 				console.log(
-					`Composer prediction acceptance: ${formatPercent(acceptanceRate)} (${accepted} of ${offered} offered alternatives)`,
+					t("Composer prediction acceptance: {rate} ({accepted} of {offered} offered alternatives)", {
+						rate: formatPercent(acceptanceRate),
+						accepted,
+						offered,
+					}),
 				);
 			}
 			return;

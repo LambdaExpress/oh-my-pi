@@ -455,8 +455,8 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 											truncate="middle"
 											lines={1}
 											title={auth.launchUrl}
-											spans={[
-												{ s: "dim", t: "On this machine  " },
+											spans={() => [
+												{ s: "dim", t: t("On this machine  ") },
 												{ s: "mono", t: auth.launchUrl, href: auth.launchUrl } as TspSpan,
 											]}
 										/>,

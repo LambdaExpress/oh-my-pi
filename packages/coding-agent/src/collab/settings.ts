@@ -58,7 +58,7 @@ export const cfgCollabAutoStart = register({
 			{ value: "off", label: "Off", description: "Share only when /collab is run" },
 			{
 				value: "view",
-				label: "View",
+				label: "View Only",
 				description: "Auto-host; the registry hands out view-only links (omp collab link --view)",
 			},
 			{

@@ -41,6 +41,7 @@ import {
 	cfgUpdateAuto,
 } from "./settings";
 import type { InteractiveModeContext } from "./types";
+import { t } from "../i18n";
 import {
 	type RunSetupWizardOptions,
 	type SetupSceneSelectionOptions,
@@ -320,7 +321,7 @@ export async function runSetupWizard(
 export async function runProviderSetupWizard(ctx: InteractiveModeContext): Promise<void> {
 	const providers = ALL_SCENES.find(scene => scene.id === "providers");
 	if (!providers) {
-		ctx.showError("Provider setup is unavailable.");
+		ctx.showError(t("Provider setup is unavailable."));
 		return;
 	}
 	await runSetupWizard(ctx, [providers], { markComplete: false, playWelcomeIntro: false });

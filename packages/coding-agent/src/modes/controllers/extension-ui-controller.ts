@@ -554,7 +554,7 @@ export class ExtensionUiController {
 	}
 
 	#reportRenderError(what: string, error: unknown): void {
-		this.ctx.showWarning(`Extension ${what} failed to render: ${errorMessage(error)}`);
+		this.ctx.showWarning(t("Extension {what} failed to render: {error}", { what, error: errorMessage(error) }));
 	}
 
 	/** Emit session event to all extension tools. */
@@ -585,7 +585,7 @@ export class ExtensionUiController {
 
 	/** Show a tool error in the chat. */
 	showToolError(toolName: string, error: string): void {
-		this.ctx.showError(`Tool "${toolName}": ${error}`);
+		this.ctx.showError(t('Tool "{name}": {error}', { name: toolName, error }));
 	}
 
 	/** Set hook status text in the footer. */
@@ -1596,10 +1596,11 @@ export class ExtensionUiController {
 		message: string,
 		dialogOptions?: InteractiveSelectorDialogOptions,
 	): Promise<boolean> {
-		const result = await this.showHookSelector(`${title}\n${message}`, ["Yes", "No"], dialogOptions, {
+		const yes = t("Yes");
+		const result = await this.showHookSelector(`${title}\n${message}`, [yes, t("No")], dialogOptions, {
 			kind: "permission",
 		});
-		return result === "Yes";
+		return result === yes;
 	}
 
 	/** Show a text input for hooks; it reports a `question` unless `extra.kind` says otherwise. */
@@ -1851,7 +1852,7 @@ export class ExtensionUiController {
 	}
 
 	showExtensionError(extensionPath: string, error: string): void {
-		this.ctx.showError(`Extension "${extensionPath}": ${error}`);
+		this.ctx.showError(t('Extension "{path}": {error}', { path: extensionPath, error }));
 	}
 
 	async #compactSession(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
@@ -1868,7 +1869,7 @@ export class ExtensionUiController {
 	 */
 	#rejectGuestExtensionTurn(): boolean {
 		if (!this.ctx.collabGuest) return false;
-		this.ctx.showStatus("Extension-initiated turns are host-only during a collab session");
+		this.ctx.showStatus(t("Extension-initiated turns are host-only during a collab session"));
 		return true;
 	}
 
@@ -1894,7 +1895,7 @@ export class ExtensionUiController {
 				this.#applyCustomMessageDisplay(wasStreaming, normalized, silentAppend ? messageCountBefore : undefined);
 			})
 			.catch((err: unknown) => {
-				this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
+				this.ctx.showError(t("Extension sendMessage failed: {error}", { error: errorMessage(err) }));
 			});
 	};
 
@@ -1907,7 +1908,7 @@ export class ExtensionUiController {
 		}
 		const task = this.ctx.session.sendUserMessage(content, options);
 		task.catch((err: unknown) => {
-			this.ctx.showError(`Extension sendUserMessage failed: ${errorMessage(err)}`);
+			this.ctx.showError(t("Extension sendUserMessage failed: {error}", { error: errorMessage(err) }));
 		});
 		return task;
 	};

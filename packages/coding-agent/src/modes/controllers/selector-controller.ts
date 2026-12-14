@@ -549,7 +549,7 @@ export class SelectorController {
 		};
 		const data = dashboardData(reports);
 		if (reports.length === 0 && data.unavailableAccounts.length === 0 && sessionAiu === undefined) {
-			this.ctx.showWarning("No usage data available.");
+			this.ctx.showWarning(t("No usage data available."));
 			return;
 		}
 		const currentProvider = this.ctx.session.model?.provider;
@@ -658,7 +658,9 @@ export class SelectorController {
 					const { count, warnings } = await this.ctx.session.reloadAdvisorConfigs();
 					this.ctx.statusLine.refresh();
 					if (warnings.length > 0) {
-						this.ctx.showWarning(`WATCHDOG.yml: ${sanitizeDisplayWarnings(warnings).join("; ")}`);
+						this.ctx.showWarning(
+							t("WATCHDOG.yml: {warnings}", { warnings: sanitizeDisplayWarnings(warnings).join("; ") }),
+						);
 					}
 					this.ctx.showStatus(
 						count > 0
@@ -883,7 +885,9 @@ export class SelectorController {
 	 */
 	async switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
 		if (speed && this.ctx.focusedAgentId) {
-			this.ctx.showError(`A :${speed} suffix sets the main session's service tier; unfocus the subagent first.`);
+			this.ctx.showError(
+				t("A :{speed} suffix sets the main session's service tier; unfocus the subagent first.", { speed }),
+			);
 			return;
 		}
 		const contextTokens = this.ctx.viewSession.getContextUsage()?.tokens ?? 0;
@@ -928,7 +932,7 @@ export class SelectorController {
 			this.ctx.statusLine.refresh();
 			this.ctx.updateEditorBorderColor();
 			if (focusedAgentId) {
-				this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
+				this.ctx.showStatus(t("Agent {id} model: {selector}", { id: focusedAgentId, selector }));
 				return;
 			}
 			const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
@@ -1040,7 +1044,9 @@ export class SelectorController {
 					...cfgTaskAgentModelOverrides.get(this.ctx.settings),
 					task: selector,
 				});
-				this.ctx.showStatus(`Task subagent model (session-only): ${selector}. Use /agents to persist.`);
+				this.ctx.showStatus(
+					t("Task subagent model (session-only): {selector}. Use /agents to persist.", { selector }),
+				);
 				done();
 			},
 			onKeepThinking: level => {
@@ -1116,8 +1122,8 @@ export class SelectorController {
 				const targetScope = configuredStorage === "project" ? (scope ?? "project") : "global";
 				const selectorValue = selector ?? `${model.provider}/${model.id}`;
 				const scopeLabel =
-					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
-				const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}default` : "Default";
+					configuredStorage === "project" ? (targetScope === "project" ? t("Project ") : t("Global ")) : "";
+				const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}${t("default")}` : t("Default");
 				try {
 					if (role === "default") {
 						// `auto` on the default role configures the active session. Other roles
@@ -1165,7 +1171,9 @@ export class SelectorController {
 							}
 							this.#applyPickedThinking(isAuto, concreteThinking);
 						}
-						this.ctx.showStatus(`${defaultStatusLabel} model: ${selector ?? model.id}`);
+						this.ctx.showStatus(
+							t("{role} model: {selector}", { role: defaultStatusLabel, selector: selector ?? model.id }),
+						);
 					} else {
 						// Other roles (smol, slow, custom): update settings, not the current model.
 						const modelRoleValue = formatModelSelectorValue(selectorValue, thinkingLevel);
@@ -1176,7 +1184,10 @@ export class SelectorController {
 						}
 						const roleInfo = getRoleInfo(role, settings);
 						this.ctx.showStatus(
-							`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id}`,
+							t("{role} model: {selector}", {
+								role: `${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role}`,
+								selector: selector ?? model.id,
+							}),
 						);
 					}
 					return true;
@@ -1193,7 +1204,7 @@ export class SelectorController {
 				const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
 				const targetScope = configuredStorage === "project" ? (scope ?? "project") : "global";
 				const scopeLabel =
-					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
+					configuredStorage === "project" ? (targetScope === "project" ? t("Project ") : t("Global ")) : "";
 				try {
 					const previousEffectiveRoleValue =
 						role === "default" ? this.ctx.settings.getModelRole("default") : undefined;
@@ -1204,7 +1215,9 @@ export class SelectorController {
 					}
 					const roleInfo = getRoleInfo(role, settings);
 					this.ctx.showStatus(
-						`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared — auto-selection applies`,
+						t("{role} role cleared — auto-selection applies", {
+							role: `${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role}`,
+						}),
 					);
 					// Clearing either persisted scope can also remove a captured
 					// runtime override. When that changes the effective default, or
@@ -1247,7 +1260,9 @@ export class SelectorController {
 								});
 								if (!switched) return;
 								this.#applyPickedThinking(effectiveIsAuto, concreteThinking);
-								this.ctx.showStatus(`Default model: ${fallbackModel.provider}/${fallbackModel.id}`);
+								this.ctx.showStatus(
+									t("Default model: {model}", { model: `${fallbackModel.provider}/${fallbackModel.id}` }),
+								);
 							}
 						}
 					}
@@ -1264,8 +1279,11 @@ export class SelectorController {
 					const roleInfo = getRoleInfo(role, settings);
 					this.ctx.showStatus(
 						chain.length > 0
-							? `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks: ${chain.join(" → ")}`
-							: `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks cleared`,
+							? t("{role} fallbacks: {models}", {
+									role: roleInfo?.tag ?? roleInfo?.name ?? role,
+									models: chain.join(" → "),
+								})
+							: t("{role} fallbacks cleared", { role: roleInfo?.tag ?? roleInfo?.name ?? role }),
 					);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1286,7 +1304,9 @@ export class SelectorController {
 				try {
 					cfgCycleOrder.set(this.ctx.settings, order);
 					this.ctx.showStatus(
-						order.length > 0 ? `Quick-switch cycle: ${order.join(" → ")}` : "Quick-switch cycle cleared",
+						order.length > 0
+							? t("Quick-switch cycle: {roles}", { roles: order.join(" → ") })
+							: t("Quick-switch cycle cleared"),
 					);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1301,7 +1321,11 @@ export class SelectorController {
 					if (update.kind === "confirm") return update;
 					const { described, summary } = update;
 					this.ctx.showStatus(
-						`Compaction limit for ${model.provider}/${model.id}: ${described}${summary ? ` · ${summary}` : ""}`,
+						t("Compaction limit for {model}: {limit}{summary}", {
+							model: `${model.provider}/${model.id}`,
+							limit: described,
+							summary: summary ? ` · ${summary}` : "",
+						}),
 					);
 					this.ctx.statusLine.refresh();
 					// The entry can move the model between window tiers; the open hub's
@@ -1397,8 +1421,16 @@ export class SelectorController {
 					handle.close();
 					const name = connectedProviderName(providerId);
 					saveProviderIcon(configPath, providerId, choice).then(
-						() => this.ctx.showStatus(choice.kind === "default" ? `${name} icon reset` : `${name} icon saved`),
-						error => this.ctx.showError(`Could not set the ${name} icon: ${errorMessage(error)}`),
+						() =>
+							this.ctx.showStatus(
+								choice.kind === "default"
+									? t("{provider} icon reset", { provider: name })
+									: t("{provider} icon saved", { provider: name }),
+							),
+						error =>
+							this.ctx.showError(
+								t("Could not set the {provider} icon: {error}", { provider: name, error: errorMessage(error) }),
+							),
 					);
 				},
 				onCancel: () => handle.close(),
@@ -1742,9 +1774,11 @@ export class SelectorController {
 			if (!turn && !summarize && cfgBranchSummaryEnabled.get(settings)) {
 				done();
 				while (true) {
+					const noSummary = t("No summary");
+					const customSummary = t("Summarize with custom prompt");
 					const choice = await this.ctx.showHookSelector(
-						"Summarize branch?",
-						["No summary", "Summarize", "Summarize with custom prompt"],
+						t("Summarize branch?"),
+						[noSummary, t("Summarize"), customSummary],
 						undefined,
 						{ kind: "user" },
 					);
@@ -1752,10 +1786,10 @@ export class SelectorController {
 						reopen?.();
 						return;
 					}
-					summarize = choice !== "No summary";
-					if (choice !== "Summarize with custom prompt") break;
+					summarize = choice !== noSummary;
+					if (choice !== customSummary) break;
 					customInstructions = await this.ctx.showHookEditor(
-						"Custom summarization instructions",
+						t("Custom summarization instructions"),
 						undefined,
 						undefined,
 						{ kind: "user" },
@@ -1780,7 +1814,7 @@ export class SelectorController {
 					return true;
 				});
 				this.ctx.showWorking("maintenance", {
-					label: "Summarizing branch…",
+					label: t("Summarizing branch…"),
 					startedAt: Date.now(),
 					interruptKey: this.ctx.maintenanceInterruptKey(),
 				});
@@ -1797,7 +1831,7 @@ export class SelectorController {
 				done();
 				const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
 				if (!reanswer) {
-					this.ctx.showStatus("Re-answer cancelled");
+					this.ctx.showStatus(t("Re-answer cancelled"));
 					return;
 				}
 				result = await this.ctx.session.navigateTree(entryId, {
@@ -1810,13 +1844,13 @@ export class SelectorController {
 			}
 			if (result.aborted) {
 				done();
-				this.ctx.showStatus("Branch summarization cancelled");
+				this.ctx.showStatus(t("Branch summarization cancelled"));
 				reopen?.();
 				return;
 			}
 			if (result.cancelled) {
 				done();
-				this.ctx.showStatus("Rewind cancelled");
+				this.ctx.showStatus(t("Rewind cancelled"));
 				return;
 			}
 			const fastRewind =
@@ -1839,29 +1873,31 @@ export class SelectorController {
 			}
 			done();
 			if (result.askReanswerCommitted) {
-				this.ctx.showStatus("Navigated to selected point");
+				this.ctx.showStatus(t("Navigated to selected point"));
 				// Unlike a live `ask`, a re-answer leaves the agent idle: resume it only now, after the
 				// rebuild, so the resumed turn never renders against the stale transcript (issue #6483).
 				this.ctx.session.resumeAfterAskReanswer();
 				return;
 			}
 			if (turn === "retry") {
-				this.ctx.showStatus("Retrying the turn");
+				this.ctx.showStatus(t("Retrying the turn"));
 				return;
 			}
 			const moved =
 				at < 0
-					? "Navigated to selected point"
+					? t("Navigated to selected point")
 					: dropped > 0
-						? `Rewound ${dropped} turn${dropped === 1 ? "" : "s"}`
-						: "Rewound to selected point";
+						? dropped === 1
+							? t("Rewound 1 turn")
+							: t("Rewound {count} turns", { count: dropped })
+						: t("Rewound to selected point");
 			this.ctx.showStatus(
 				moved,
 				realLeafId
 					? {
 							action: {
 								act: "undo",
-								label: "Undo",
+								label: t("Undo"),
 								run: () => void this.#undoRewind(realLeafId, isUserTarget ? draft : undefined),
 							},
 						}
@@ -1894,14 +1930,14 @@ export class SelectorController {
 		try {
 			const result = await this.ctx.session.navigateTree(leafId, { requireIdle: true });
 			if (result.cancelled) {
-				this.ctx.showStatus("Undo cancelled");
+				this.ctx.showStatus(t("Undo cancelled"));
 				return;
 			}
 			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 			await this.ctx.reloadTodos();
 			this.ctx.statusLine.refresh();
 			if (draft) this.ctx.composer.setRichText(draft.richText, draft.images, draft.links);
-			this.ctx.showStatus("Rewind undone");
+			this.ctx.showStatus(t("Rewind undone"));
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
@@ -1915,7 +1951,7 @@ export class SelectorController {
 	 */
 	async runTurnAction(turn: TurnAct, message: TurnMessage, pending?: SubmittedUserInput): Promise<void> {
 		if (turn === "retry" && (this.ctx.composer.text().trim() || this.ctx.composer.pendingImages.length > 0)) {
-			this.ctx.showStatus("Send or clear the draft to retry this turn");
+			this.ctx.showStatus(t("Send or clear the draft to retry this turn"));
 			return;
 		}
 		const branch = this.ctx.sessionManager.getBranch();
@@ -1928,7 +1964,7 @@ export class SelectorController {
 				await this.#rewindTo(pending, { turn });
 				return;
 			}
-			this.ctx.showStatus("That message is no longer on this branch");
+			this.ctx.showStatus(t("That message is no longer on this branch"));
 			return;
 		}
 		if (turn === "rewind") {
@@ -1942,7 +1978,7 @@ export class SelectorController {
 		// The turn's prompt: the message itself, or the last one asked before the answer.
 		const prompt = message.role === "user" ? entry : branch.slice(0, index).findLast(e => isUserRequestEntry(e));
 		if (!prompt) {
-			this.ctx.showStatus("No prompt to resend before this answer");
+			this.ctx.showStatus(t("No prompt to resend before this answer"));
 			return;
 		}
 		await this.#rewindTo(prompt.id, { turn });
@@ -1955,7 +1991,7 @@ export class SelectorController {
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
 		try {
 			if (!(await this.ctx.session.fork(entryId))) {
-				this.ctx.showError("Fork failed (session not persisted or cancelled)");
+				this.ctx.showError(t("Fork failed (session not persisted or cancelled)"));
 				return;
 			}
 		} catch (error) {
@@ -1966,7 +2002,9 @@ export class SelectorController {
 		await this.ctx.reloadTodos();
 		this.ctx.statusLine.refresh();
 		this.ctx.showStatus(
-			previous ? `Forked into a new session · /resume ${previous} returns` : "Forked into a new session",
+			previous
+				? t("Forked into a new session · /resume {id} returns", { id: previous })
+				: t("Forked into a new session"),
 		);
 	}
 
@@ -2413,14 +2451,17 @@ export class SelectorController {
 		await this.ctx.reloadTodos();
 		this.ctx.showStatus(
 			target.movedFrom
-				? `Resumed session, moved here from missing ${shortenPath(target.movedFrom)}`
+				? t("Resumed session, moved here from missing {path}", { path: shortenPath(target.movedFrom) })
 				: movedProject
 					? t("Resumed session in {path}", { path: shortenPath(newCwd) })
 					: t("Resumed session"),
 		);
 		if (directoryUnavailable) {
 			this.ctx.showWarning(
-				`Session directory ${shortenPath(recordedCwd)} is missing or cannot be entered; continuing in ${shortenPath(newCwd)}`,
+				t("Session directory {previous} is missing or cannot be entered; continuing in {path}", {
+					previous: shortenPath(recordedCwd),
+					path: shortenPath(newCwd),
+				}),
 			);
 		}
 		if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
@@ -2452,7 +2493,10 @@ export class SelectorController {
 			return { sessionPath: movedPath, movedFrom: info.cwd };
 		} catch (error) {
 			throw new Error(
-				`Could not move the session here from missing ${shortenPath(info.cwd)}: ${error instanceof Error ? error.message : String(error)}`,
+				t("Could not move the session here from missing {path}: {error}", {
+					path: shortenPath(info.cwd),
+					error: error instanceof Error ? error.message : String(error),
+				}),
 				{ cause: error },
 			);
 		}
@@ -2479,12 +2523,12 @@ export class SelectorController {
 		);
 
 		if (!confirmed) {
-			this.ctx.showStatus("Delete cancelled");
+			this.ctx.showStatus(t("Delete cancelled"));
 			return;
 		}
 
 		if (!(await this.#detachActiveSessionBeforeDeletion(sessionFile))) {
-			this.ctx.showStatus("Delete cancelled");
+			this.ctx.showStatus(t("Delete cancelled"));
 			return;
 		}
 
@@ -2609,32 +2653,48 @@ export class SelectorController {
 				action,
 			);
 			if (!removed) {
-				this.ctx.showError(`Logout skipped: ${account.label} is no longer stored for ${providerName}.`);
+				this.ctx.showError(
+					t("Logout skipped: {account} is no longer stored for {provider}.", {
+						account: account.label,
+						provider: providerName,
+					}),
+				);
 				return;
 			}
 
 			const signedOut = account.connection
 				? action === "sign-out-local" || signOutError !== undefined
-					? `Signed out ${account.label} on this device`
-					: `Disconnected ${account.label} from ${providerName}`
-				: `Successfully logged out ${account.label} from ${providerName}`;
+					? t("Signed out {account} on this device", { account: account.label })
+					: t("Disconnected {account} from {provider}", { account: account.label, provider: providerName })
+				: t("Successfully logged out {account} from {provider}", {
+						account: account.label,
+						provider: providerName,
+					});
 			const lines: [string, string][] = [
 				["success", successText(signedOut)],
-				["dim", `Credential removed from ${source}`],
+				["dim", t("Credential removed from {source}", { source })],
 			];
 			if (signOutError !== undefined) {
 				const manage = account.connection?.manage;
 				lines.push([
 					"warning",
-					manage ? `Could not disconnect the account. Finish at ${manage.label}: ${manage.url}` : signOutError,
+					manage
+						? t("Could not disconnect the account. Finish at {label}: {url}", {
+								label: manage.label,
+								url: manage.url,
+							})
+						: signOutError,
 				]);
 			}
 			if (remainingSource) {
 				lines.push([
 					"warning",
 					account.connection
-						? `${providerName} is still available through another sign-in or key.`
-						: `${providerName} is still authenticated via ${remainingSource}`,
+						? t("{provider} is still available through another sign-in or key.", { provider: providerName })
+						: t("{provider} is still authenticated via {source}", {
+								provider: providerName,
+								source: remainingSource,
+							}),
 				]);
 			}
 			this.ctx.present(() => outcomeLinesView(lines));
@@ -2666,8 +2726,12 @@ export class SelectorController {
 				provider?.storeCredentialsAs ?? providerId,
 				this.ctx.session.sessionId,
 			);
-			const suffix = source ? ` Current auth comes from ${source}; remove that source to log out.` : "";
-			this.ctx.showError(`Logout skipped: no stored credentials for ${providerName}.${suffix}`);
+			const suffix = source
+				? t(" Current auth comes from {source}; remove that source to log out.", { source })
+				: "";
+			this.ctx.showError(
+				t("Logout skipped: no stored credentials for {provider}.{suffix}", { provider: providerName, suffix }),
+			);
 			return;
 		}
 
@@ -2898,7 +2962,7 @@ export class SelectorController {
 	/** Run debug tool `id` without the menu (`/debug <tool>`); closing its viewer returns to the session. */
 	async runDebugTool(id: string): Promise<void> {
 		if (!isDebugTool(id)) {
-			this.ctx.showWarning(`Unknown debug tool "${id}"; /debug lists them`);
+			this.ctx.showWarning(t('Unknown debug tool "{id}"; /debug lists them', { id }));
 			return;
 		}
 		// Loaded on use, like the menu above: the tools pull in profiling and report bundling.

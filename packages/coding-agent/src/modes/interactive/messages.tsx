@@ -186,12 +186,13 @@ function customFace(
 				<AsyncResult
 					message={message}
 					{...(fold ?? { expanded: env.expanded })}
+					rowsFolded={env.rowsFolded}
 					visible={env.activityVisible}
 					{...(frameRenderer ? { renderer: frameRenderer } : {})}
 				/>
 			),
 			presented: message,
-			...(renderer ? { compact: () => isCompactOutput(output()) } : {}),
+			compact: () => (env.rowsFolded() && !env.expanded()) || (renderer ? isCompactOutput(output()) : false),
 		};
 	}
 	if (customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE) {
@@ -241,7 +242,15 @@ function customFace(
 	}
 	if (isIrcMessageType(customType)) {
 		return {
-			face: () => <IrcMessageBlock message={message} expanded={env.expanded} visible={env.activityVisible} />,
+			face: () => (
+				<IrcMessageBlock
+					message={message}
+					expanded={env.expanded}
+					rowsFolded={env.rowsFolded}
+					visible={env.activityVisible}
+				/>
+			),
+			compact: () => env.rowsFolded() && !env.expanded(),
 		};
 	}
 	if (customType === "advisor") {
@@ -336,7 +345,15 @@ function promptFace(
 	if (message.parentIrc) {
 		const parentIrc = message.parentIrc;
 		return {
-			face: () => <ParentIrcMessage parentIrc={parentIrc} timestamp={message.timestamp} expanded={env.expanded} />,
+			face: () => (
+				<ParentIrcMessage
+					parentIrc={parentIrc}
+					timestamp={message.timestamp}
+					expanded={env.expanded}
+					rowsFolded={env.rowsFolded}
+				/>
+			),
+			compact: () => env.rowsFolded() && !env.expanded(),
 		};
 	}
 	const images = imageContent(message.content);

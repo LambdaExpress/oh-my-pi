@@ -21,6 +21,7 @@ import { parseSkillSpec, type SkillSpec, SkillshareClient, SkillshareError } fro
 import { installSkills, searchSkills, showSkillInfo, uninstallSkills, updateSkills } from "../skillshare/installer";
 import { bumpVersion, type PackResult, packSkill, SEMVER_RE } from "../skillshare/pack";
 import { StencilCredential } from "../stencil/credential";
+import { t } from "../i18n";
 import { handleSkillList } from "./skill-list";
 
 /** A parsed `omp skill` invocation minus the action that selects its handler. */
@@ -76,14 +77,18 @@ Management commands accept --registry <url> (default: skills.registryUrl).
 function specOrThrow(raw: string | undefined, usage: string): SkillSpec {
 	const spec = raw === undefined ? null : parseSkillSpec(raw);
 	if (!spec) {
-		throw new CliUsageError(raw === undefined ? usage : `invalid package spec ${JSON.stringify(raw)}; ${usage}`);
+		throw new CliUsageError(
+			raw === undefined
+				? t(usage)
+				: t("invalid package spec {spec}; {usage}", { spec: JSON.stringify(raw), usage: t(usage) }),
+		);
 	}
 	return spec;
 }
 
 function exactVersionOrThrow(spec: SkillSpec, usage: string): string {
 	if (spec.range === undefined || !SEMVER_RE.test(spec.range)) {
-		throw new CliUsageError(`an exact version is required (@scope/name@x.y.z); ${usage}`);
+		throw new CliUsageError(t("an exact version is required (@scope/name@x.y.z); {usage}", { usage: t(usage) }));
 	}
 	return spec.range;
 }
@@ -125,17 +130,18 @@ function printJson(value: unknown): number {
  */
 async function resolvePublishScope(client: SkillshareClient, flagScope: string | undefined): Promise<string> {
 	if (flagScope !== undefined) {
-		if (!SKILL_SCOPE_RE.test(flagScope)) throw new CliUsageError(`invalid --scope ${JSON.stringify(flagScope)}`);
+		if (!SKILL_SCOPE_RE.test(flagScope))
+			throw new CliUsageError(t("invalid --scope {scope}", { scope: JSON.stringify(flagScope) }));
 		return flagScope;
 	}
 	if (process.env[SKILLS_TOKEN_ENV]?.trim()) {
-		throw new CliUsageError(`--scope is required when publishing with ${SKILLS_TOKEN_ENV}`);
+		throw new CliUsageError(t("--scope is required when publishing with {env}", { env: SKILLS_TOKEN_ENV }));
 	}
 	const token = await client.authToken();
 	if (!token) throw new Error(StencilCredential.missingMessage);
 	const username = decodeJwtPayload(token)?.preferred_username;
 	if (typeof username !== "string" || !SKILL_SCOPE_RE.test(username)) {
-		throw new CliUsageError("cannot determine your Stencil username from the credential; pass --scope");
+		throw new CliUsageError(t("cannot determine your Stencil username from the credential; pass --scope"));
 	}
 	return username;
 }
@@ -173,10 +179,11 @@ async function githubOidcToken(): Promise<string | undefined> {
 	const response = await fetch(url, {
 		headers: { Authorization: `Bearer ${requestToken}`, Accept: "application/json" },
 	});
-	if (!response.ok) throw new Error(`GitHub Actions OIDC token request failed (${response.status})`);
+	if (!response.ok)
+		throw new Error(t("GitHub Actions OIDC token request failed ({status})", { status: response.status }));
 	const payload: unknown = await response.json().catch(() => null);
 	if (isRecord(payload) && typeof payload.value === "string") return payload.value;
-	throw new Error("GitHub Actions OIDC token response has no value");
+	throw new Error(t("GitHub Actions OIDC token response has no value"));
 }
 
 function printPack(pack: PackResult, id: string): void {
@@ -187,12 +194,14 @@ function printPack(pack: PackResult, id: string): void {
 	for (const file of pack.files) {
 		unpacked += file.size;
 		const size = formatBytes(file.size).padStart(width);
-		out.write(`  ${chalk.dim(size)}  ${file.path}${file.executable ? chalk.yellow(" (executable)") : ""}\n`);
+		out.write(`  ${chalk.dim(size)}  ${file.path}${file.executable ? chalk.yellow(t(" (executable)")) : ""}\n`);
 	}
-	out.write(`${pack.files.length} files, ${formatBytes(unpacked)} unpacked, ${formatBytes(pack.tgz.length)} packed\n`);
-	out.write(`${chalk.dim(`integrity ${pack.integrity}`)}\n`);
+	out.write(
+		`${t("{count} files, {unpacked} unpacked, {packed} packed", { count: pack.files.length, unpacked: formatBytes(unpacked), packed: formatBytes(pack.tgz.length) })}\n`,
+	);
+	out.write(`${chalk.dim(t("integrity {digest}", { digest: pack.integrity }))}\n`);
 	if (pack.hasScripts) {
-		out.write(`${chalk.yellow("ships scripts: installers are asked to confirm before installing")}\n`);
+		out.write(`${chalk.yellow(t("ships scripts: installers are asked to confirm before installing"))}\n`);
 	}
 }
 
@@ -213,23 +222,23 @@ async function handlePublish(cmd: SkillInvocation): Promise<number> {
 
 			if (pack.secrets.length > 0) {
 				const color = flags.allowSecrets ? chalk.yellow : chalk.red;
-				process.stderr.write(`${color("possible secrets found:")}\n`);
+				process.stderr.write(`${color(t("possible secrets found:"))}\n`);
 				for (const finding of pack.secrets) {
 					process.stderr.write(`  ${finding.path}:${finding.line}  ${finding.kind}\n`);
 				}
 				if (!flags.allowSecrets) {
 					process.stderr.write(
-						"refusing to publish: remove them, list the files in .skillignore, or pass --allow-secrets\n",
+						`${t("refusing to publish: remove them, list the files in .skillignore, or pass --allow-secrets")}\n`,
 					);
 					return 1;
 				}
 			}
 
 			if (flags.dryRun) {
-				process.stdout.write(chalk.dim("dry run: nothing published\n"));
+				process.stdout.write(chalk.dim(`${t("dry run: nothing published")}\n`));
 				return 0;
 			}
-			if (scope === undefined) throw new Error("publishing scope could not be resolved");
+			if (scope === undefined) throw new Error(t("publishing scope could not be resolved"));
 
 			const [provenance, githubOidc] = await Promise.all([reportedProvenance(dir), githubOidcToken()]);
 			try {
@@ -242,7 +251,9 @@ async function handlePublish(cmd: SkillInvocation): Promise<number> {
 				);
 			} catch (error) {
 				if (error instanceof SkillshareError && error.status === 409) {
-					throw new Error(`${error.message} (versions are immutable; bump with \`omp skill version patch\`)`);
+					throw new Error(
+						t("{error} (versions are immutable; bump with `omp skill version patch`)", { error: error.message }),
+					);
 				}
 				throw error;
 			}
@@ -265,8 +276,9 @@ async function handleTag(cmd: SkillInvocation): Promise<number> {
 	if (first === "rm" || first === "remove") {
 		const usage = "usage: omp skill tag rm <@scope/name> <tag>";
 		const spec = specOrThrow(second, usage);
-		if (!third) throw new CliUsageError(usage);
-		if (third === "latest") throw new CliUsageError("the latest tag cannot be removed; point it elsewhere instead");
+		if (!third) throw new CliUsageError(t(usage));
+		if (third === "latest")
+			throw new CliUsageError(t("the latest tag cannot be removed; point it elsewhere instead"));
 		await withClient(cmd, client => client.removeTag(spec.scope, spec.name, third));
 		process.stdout.write(`- ${third}: @${spec.scope}/${spec.name}\n`);
 		return 0;
@@ -274,9 +286,11 @@ async function handleTag(cmd: SkillInvocation): Promise<number> {
 	const usage = "usage: omp skill tag <@scope/name@version> <tag>";
 	const spec = specOrThrow(first, usage);
 	const version = exactVersionOrThrow(spec, usage);
-	if (!second) throw new CliUsageError(usage);
+	if (!second) throw new CliUsageError(t(usage));
 	if (SEMVER_RE.test(second) || Bun.semver.satisfies(version, second)) {
-		throw new CliUsageError(`tag ${JSON.stringify(second)} looks like a version or range; tags must be names`);
+		throw new CliUsageError(
+			t("tag {tag} looks like a version or range; tags must be names", { tag: JSON.stringify(second) }),
+		);
 	}
 	await withClient(cmd, client => client.setTag(spec.scope, spec.name, second, version));
 	process.stdout.write(`+ ${second}: @${spec.scope}/${spec.name}@${version}\n`);
@@ -289,7 +303,7 @@ async function handleYank(cmd: SkillInvocation): Promise<number> {
 	const version = exactVersionOrThrow(spec, usage);
 	const yanked = !cmd.flags.undo;
 	await withClient(cmd, client => client.yank(spec.scope, spec.name, version, yanked));
-	process.stdout.write(`${yanked ? "yanked" : "restored"} @${spec.scope}/${spec.name}@${version}\n`);
+	process.stdout.write(`${yanked ? t("yanked") : t("restored")} @${spec.scope}/${spec.name}@${version}\n`);
 	return 0;
 }
 
@@ -297,10 +311,13 @@ async function handleDeprecate(cmd: SkillInvocation): Promise<number> {
 	const usage = "usage: omp skill deprecate <@scope/name[@range]> <message|--undo>";
 	const spec = specOrThrow(cmd.args[0], usage);
 	const text = cmd.args.slice(1).join(" ").trim();
-	if (cmd.flags.undo && text) throw new CliUsageError(`pass a message or --undo, not both; ${usage}`);
-	if (!cmd.flags.undo && !text) throw new CliUsageError(usage);
+	if (cmd.flags.undo && text)
+		throw new CliUsageError(t("pass a message or --undo, not both; {usage}", { usage: t(usage) }));
+	if (!cmd.flags.undo && !text) throw new CliUsageError(t(usage));
 	if (text.length > SKILL_LIMITS.deprecationLength) {
-		throw new CliUsageError(`deprecation message exceeds ${SKILL_LIMITS.deprecationLength} characters`);
+		throw new CliUsageError(
+			t("deprecation message exceeds {count} characters", { count: SKILL_LIMITS.deprecationLength }),
+		);
 	}
 	const message = cmd.flags.undo ? null : text;
 	const { scope, name, range } = spec;
@@ -313,12 +330,16 @@ async function handleDeprecate(cmd: SkillInvocation): Promise<number> {
 						version => range === undefined || Bun.semver.satisfies(version, range),
 					);
 		if (versions.length === 0) {
-			process.stderr.write(`skill deprecate: no versions of @${scope}/${name} match ${range}\n`);
+			process.stderr.write(
+				`${t("skill deprecate: no versions of @{scope}/{name} match {range}", { scope, name, range })}\n`,
+			);
 			return 1;
 		}
 		for (const version of versions) {
 			await client.deprecate(scope, name, version, message);
-			process.stdout.write(`${message === null ? "undeprecated" : "deprecated"} @${scope}/${name}@${version}\n`);
+			process.stdout.write(
+				`${message === null ? t("undeprecated") : t("deprecated")} @${scope}/${name}@${version}\n`,
+			);
 		}
 		return 0;
 	});
@@ -327,12 +348,15 @@ async function handleDeprecate(cmd: SkillInvocation): Promise<number> {
 async function handleOwner(cmd: SkillInvocation): Promise<number> {
 	const usage = "usage: omp skill owner add|rm <@scope/name> <username>";
 	const [op, rawSpec, username] = cmd.args;
-	if (op !== "add" && op !== "rm" && op !== "remove") throw new CliUsageError(usage);
+	if (op !== "add" && op !== "rm" && op !== "remove") throw new CliUsageError(t(usage));
 	const spec = specOrThrow(rawSpec, usage);
-	if (spec.range !== undefined) throw new CliUsageError(`owners apply to the whole package; ${usage}`);
-	if (username === undefined) throw new CliUsageError(usage);
+	if (spec.range !== undefined)
+		throw new CliUsageError(t("owners apply to the whole package; {usage}", { usage: t(usage) }));
+	if (username === undefined) throw new CliUsageError(t(usage));
 	if (!SKILL_SCOPE_RE.test(username)) {
-		throw new CliUsageError(`invalid username ${JSON.stringify(username)}; ${usage}`);
+		throw new CliUsageError(
+			t("invalid username {username}; {usage}", { username: JSON.stringify(username), usage: t(usage) }),
+		);
 	}
 	await withClient(cmd, client =>
 		op === "add"
@@ -346,14 +370,14 @@ async function handleOwner(cmd: SkillInvocation): Promise<number> {
 async function createToken(cmd: SkillInvocation): Promise<number> {
 	const usage = "usage: omp skill token create <name> [--package @scope/name]... [--expires days]";
 	const name = cmd.args.slice(1).join(" ").trim();
-	if (!name) throw new CliUsageError(usage);
+	if (!name) throw new CliUsageError(t(usage));
 	const packages = (cmd.flags.package ?? []).map(raw => {
 		const spec = specOrThrow(raw, usage);
-		if (spec.range !== undefined) throw new CliUsageError(`--package takes @scope/name without a version`);
+		if (spec.range !== undefined) throw new CliUsageError(t("--package takes @scope/name without a version"));
 		return `@${spec.scope}/${spec.name}`;
 	});
 	const expires = cmd.flags.expires;
-	if (expires !== undefined && expires <= 0) throw new CliUsageError("--expires must be a positive number of days");
+	if (expires !== undefined && expires <= 0) throw new CliUsageError(t("--expires must be a positive number of days"));
 	const created = await withClient(cmd, client =>
 		client.createToken({
 			name,
@@ -362,10 +386,12 @@ async function createToken(cmd: SkillInvocation): Promise<number> {
 		}),
 	);
 	if (cmd.flags.json) return printJson(created);
-	process.stderr.write(`created token ${created.name} (${created.id})\n`);
+	process.stderr.write(`${t("created token {name} ({id})", { name: created.name, id: created.id })}\n`);
 	process.stdout.write(`${created.token}\n`);
 	process.stderr.write(
-		chalk.yellow(`store it now (e.g. as the ${SKILLS_TOKEN_ENV} CI secret); it cannot be shown again\n`),
+		chalk.yellow(
+			`${t("store it now (e.g. as the {env} CI secret); it cannot be shown again", { env: SKILLS_TOKEN_ENV })}\n`,
+		),
 	);
 	return 0;
 }
@@ -373,11 +399,11 @@ async function createToken(cmd: SkillInvocation): Promise<number> {
 async function listTokens(cmd: SkillInvocation): Promise<number> {
 	const tokens = await withClient(cmd, client => client.listTokens());
 	if (cmd.flags.json) return printJson(tokens);
-	if (tokens.length === 0) process.stdout.write(chalk.dim("no tokens\n"));
+	if (tokens.length === 0) process.stdout.write(chalk.dim(`${t("no tokens")}\n`));
 	for (const token of tokens) {
-		const scope = token.packages.length > 0 ? token.packages.join(", ") : "all your packages";
+		const scope = token.packages.length > 0 ? token.packages.join(", ") : t("all your packages");
 		process.stdout.write(
-			`${chalk.bold(token.id)}  ${token.name}  ${chalk.dim(scope)}  created ${formatDate(token.createdAt)}  expires ${formatDate(token.expiresAt)}  last used ${formatDate(token.lastUsedAt)}\n`,
+			`${t("{id}  {name}  {scope}  created {created}  expires {expires}  last used {used}", { id: chalk.bold(token.id), name: token.name, scope: chalk.dim(scope), created: formatDate(token.createdAt), expires: formatDate(token.expiresAt), used: formatDate(token.lastUsedAt) })}\n`,
 		);
 	}
 	return 0;
@@ -389,23 +415,23 @@ async function handleToken(cmd: SkillInvocation): Promise<number> {
 	if (op === "ls" || op === "list") return listTokens(cmd);
 	if (op === "revoke" || op === "rm") {
 		const id = cmd.args[1];
-		if (!id) throw new CliUsageError("usage: omp skill token revoke <id>");
+		if (!id) throw new CliUsageError(t("usage: omp skill token revoke <id>"));
 		await withClient(cmd, client => client.revokeToken(id));
-		process.stdout.write(`revoked ${id}\n`);
+		process.stdout.write(`${t("revoked {id}", { id })}\n`);
 		return 0;
 	}
-	throw new CliUsageError("usage: omp skill token create|ls|revoke");
+	throw new CliUsageError(t("usage: omp skill token create|ls|revoke"));
 }
 
 async function handleImport(cmd: SkillInvocation): Promise<number> {
 	const file = cmd.args[0];
-	if (!file) throw new CliUsageError("usage: omp skill import <file.skill>");
+	if (!file) throw new CliUsageError(t("usage: omp skill import <file.skill>"));
 	const resolved = path.resolve(cmd.cwd, file);
 	let zip: Uint8Array;
 	try {
 		zip = await Bun.file(resolved).bytes();
 	} catch (error) {
-		if (isEnoent(error)) throw new CliUsageError(`file not found: ${resolved}`);
+		if (isEnoent(error)) throw new CliUsageError(t("file not found: {path}", { path: resolved }));
 		throw error;
 	}
 	printPublished(await withClient(cmd, client => client.importSkill(zip)));
@@ -413,7 +439,7 @@ async function handleImport(cmd: SkillInvocation): Promise<number> {
 }
 
 function requireArg(value: string | undefined, usage: string): string {
-	if (!value) throw new CliUsageError(usage);
+	if (!value) throw new CliUsageError(t(usage));
 	return value;
 }
 
@@ -431,7 +457,7 @@ const HANDLERS = {
 	update: ({ args, flags, cwd }) =>
 		updateSkills({ names: args, global: flags.global === true, yes: flags.yes === true, cwd }),
 	uninstall: async ({ args, flags, cwd }) => {
-		if (args.length === 0) throw new CliUsageError("usage: omp skill uninstall <name...> [-g]");
+		if (args.length === 0) throw new CliUsageError(t("usage: omp skill uninstall <name...> [-g]"));
 		return uninstallSkills({ names: args, global: flags.global === true, cwd });
 	},
 	search: async ({ args, flags }) =>

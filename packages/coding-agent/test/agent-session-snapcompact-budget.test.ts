@@ -160,9 +160,9 @@ describe("AgentSession snapcompact frame-budget sizing", () => {
 	});
 
 	it("caps maxFrames at the provider image budget so unknown gateways do not archive frames the send path will drop", async () => {
-		session.agent.setModel({ ...session.model!, provider: "ramp", contextWindow: 500_000 });
+		session.agent.setModel({ ...session.model!, provider: "ramp", imageCountBudget: 5, contextWindow: 500_000 });
 
-		expect(await compactMaxFrames()).toBe(snapcompact.DEFAULT_PROVIDER_IMAGE_BUDGET);
+		expect(await compactMaxFrames()).toBe(5);
 	});
 
 	it.each([

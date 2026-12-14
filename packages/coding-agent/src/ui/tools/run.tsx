@@ -19,6 +19,7 @@ import {
 	stripTrailingNotice,
 } from "../../tools/output-meta-format";
 import { shortenPath } from "../../utils/render-utils";
+import { t } from "../../i18n";
 
 /** Drawn lines of a run's input before its "N more lines" button. */
 export const RUN_INPUT_PREVIEW_LINES = 6;
@@ -76,7 +77,12 @@ export function RunFoot(props: RunFootProps): JSXNode {
 	const live = props.state === "running" || props.state === "background";
 	return (
 		<row key="foot" role="omp.run.foot" gap="sm" align="center">
-			<text key="state" role="omp.run.state" spans={[{ t: state.word }]} tone={state.tone} />
+			<text
+				key="state"
+				role="omp.run.state"
+				spans={() => [{ t: failedWithCode ? t("exit {code}", { code: props.exitCode }) : t(state.word) }]}
+				tone={state.tone}
+			/>
 			{ms !== undefined &&
 				(live ? (
 					<elapsed key="time" role="omp.run.time" age={ms} format="short" />

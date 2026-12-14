@@ -6,6 +6,7 @@
 import "../../styles/setup";
 import type { GlyphPreset, SetupScene } from "../types";
 import { type Choice, ChoiceList, ChoiceModel } from "./choice";
+import { t } from "../../../i18n";
 
 const NERD_SAMPLE = "\uf00c \ue0b0 \uec19 \u{f024b} \ue725";
 
@@ -38,7 +39,9 @@ export const glyphScene: SetupScene = {
 					term={() => ({ maxLines: context.maxLines() })}
 					onKey={key => model.key(key)}
 				>
-					<text spans={[{ s: "muted", t: "If a row shows boxes, tofu, or misaligned icons, pick another." }]} />
+					<text
+						spans={() => [{ s: "muted", t: t("If a row shows boxes, tofu, or misaligned icons, pick another.") }]}
+					/>
 					<ChoiceList model={model} />
 				</col>
 			),

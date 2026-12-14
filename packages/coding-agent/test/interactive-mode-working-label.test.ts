@@ -9,6 +9,7 @@ import { createMockModel, type MockModel } from "@oh-my-pi/pi-ai/providers/mock"
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EventController } from "../src/modes/controllers/event-controller";
+import { setLocale } from "../src/i18n";
 import { StatusHud } from "../src/ui/dock";
 import { renderRows } from "./helpers/mode-terminal";
 import { assistantMessage } from "./helpers/tcodingagen17";
@@ -41,6 +42,26 @@ describe("InteractiveMode live working label", () => {
 		renderRows(() => StatusHud({ model: h.mode.hud.status }), columns)
 			.map(line => line.trimEnd())
 			.filter(line => line.length > 0);
+
+	it("updates the default label with the locale while preserving a custom working intent", () => {
+		setLocale("zh-CN");
+		try {
+			h.mode.ensureWorkingRow();
+			expect(statusRows().join("\n")).toContain("工作中…");
+			setLocale("en");
+			expect(statusRows().join("\n")).toContain("Working…");
+			h.mode.setWorkingMessage("External intent");
+			setLocale("zh-CN");
+			expect(statusRows().join("\n")).toContain("External intent");
+			h.mode.setWorkingMessage();
+			expect(statusRows().join("\n")).toContain("工作中…");
+			h.mode.clearWorking("turn");
+			h.mode.ensureWorkingRow();
+			expect(statusRows().join("\n")).toContain("工作中…");
+		} finally {
+			setLocale(null);
+		}
+	});
 
 	/** Run a prompt that starts a background job and finish its submission; the run then waits on the job. */
 	async function runOnJob(showPause: boolean): Promise<string> {
@@ -165,6 +186,24 @@ describe("InteractiveMode live working label", () => {
 		});
 		expect(row()).toContain("Timing next command");
 	});
+
+	it.each([{ advisors: [] }, { advisors: ["verifier"] }, { advisors: ["verifier", "security"] }])(
+		"localizes an advisor wait and retains the custom working intent: $advisors",
+		async ({ advisors }) => {
+			const { ec, row } = await finishedParallelTools("External tool intent");
+			setLocale("zh-CN");
+			try {
+				await ec.handleEvent({ type: "advisor_catchup_start", advisors: [...advisors] });
+				for (const advisor of advisors) expect(row()).toContain(advisor);
+				expect(row()).toContain("顾问");
+				expect(row()).not.toContain("Waiting for");
+				await ec.handleEvent({ type: "advisor_catchup_end" });
+				expect(row()).toContain("External tool intent");
+			} finally {
+				setLocale(null);
+			}
+		},
+	);
 
 	it("restores the advisor wait label after a maintenance row comes down", async () => {
 		const { ec, row } = await finishedParallelTools("Timing first command");

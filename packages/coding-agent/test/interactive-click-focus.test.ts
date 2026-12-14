@@ -99,6 +99,51 @@ describe("inline click-to-focus geometry", () => {
 		expect(mode.composer.text()).toBe("draft to preserve");
 	});
 
+	it.each([
+		[false, false, false],
+		[false, true, true],
+		[true, false, true],
+		[true, true, false],
+	] as const)(
+		"opens the text jobs inspector with remap %p, streaming %p and jobs %p, then resumes the draft",
+		async (remap, streaming, withJobs) => {
+			await mode.init({ suppressWelcomeIntro: true });
+			void mode.getUserInput();
+			mode.keybindings.setUserBindings(remap ? { "app.jobs.show": "alt+k" } : {});
+			const held = Promise.withResolvers<string>();
+			const id = withJobs
+				? jobs.register("bash", "shortcut job", () => held.promise, {
+						ownerId: "Main",
+						scopeId: session.getAgentScopeId(),
+					})
+				: undefined;
+			mode.composer.setText("unsent jobs draft");
+			Object.defineProperty(session, "isStreaming", { get: () => streaming, configurable: true });
+			try {
+				if (remap) {
+					term.feed("\x1bj");
+					await term.settle();
+					expect(mode.shell.overlays.open()).toBe(false);
+					expect(mode.composer.text()).toBe("unsent jobs draft");
+				}
+				term.feed(remap ? "\x1bk" : "\x1bj");
+				await term.waitFor(screen => screen.some(row => row.includes("Background jobs")));
+				expect(mode.shell.overlays.open()).toBe(true);
+				expect(term.screen().join("\n")).toContain(withJobs ? "shortcut job" : "No background jobs");
+				term.press("escape");
+				await term.waitFor(() => !mode.shell.overlays.open());
+				expect(mode.shell.focused()).toBe(mode.composer.field);
+				expect(mode.composer.text()).toBe("unsent jobs draft");
+				term.type("!");
+				await term.waitFor(() => mode.composer.text() === "unsent jobs draft!");
+			} finally {
+				Reflect.deleteProperty(session, "isStreaming");
+				held.resolve("finished");
+				if (id) await jobs.getJob(id)?.promise;
+			}
+		},
+	);
+
 	/** A live `task` card whose one running agent is `id`; resolves once its row is on screen. */
 	async function showLiveTask(id: string): Promise<void> {
 		// The built-in `task` card (the fixture session registers no tools).

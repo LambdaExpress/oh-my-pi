@@ -512,7 +512,10 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 				id="unreported"
 				label="No usage data"
 				cards={unreported}
-				title={`No usage report came back for ${accounts.join(", ")}: the sign-in expired, the request failed, or the plan has no quotas`}
+				title={t(
+					"No usage report came back for {accounts}: the sign-in expired, the request failed, or the plan has no quotas",
+					{ accounts: accounts.join(", ") },
+				)}
 			/>,
 		);
 	}
@@ -523,7 +526,7 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 				id="unmetered"
 				label="No quotas reported"
 				cards={unmetered}
-				title={why.length > 0 ? why.join(" • ") : "These providers report no quota windows to track"}
+				title={why.length > 0 ? why.join(" • ") : t("These providers report no quota windows to track")}
 			/>,
 		);
 	}
@@ -603,10 +606,14 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 				<Provider model={model} card={card} />
 			))}
 			{model.cards.length === 0 ? (
-				<text role="omp.usage.none" spans={[{ s: "muted", t: "No usage data available." }]} wrap="word" />
+				<text role="omp.usage.none" spans={() => [{ s: "muted", t: t("No usage data available.") }]} wrap="word" />
 			) : (
 				framed.length === 0 && (
-					<text role="omp.usage.none" spans={[{ s: "muted", t: "Nothing used on any quota yet." }]} wrap="word" />
+					<text
+						role="omp.usage.none"
+						spans={() => [{ s: "muted", t: t("Nothing used on any quota yet.") }]}
+						wrap="word"
+					/>
 				)
 			)}
 			{notes}

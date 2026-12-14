@@ -39,6 +39,7 @@ import type { SceneResult, SceneView, SetupHost, SetupScene } from "./types";
 import { actionKeyId } from "../keys/hints";
 import { ActionButton } from "../overlays/panels/common";
 import { keyTitle } from "../styles/panels/common";
+import { t } from "../../i18n";
 
 /** Every onboarding scene, in order. */
 export const ALL_SCENES: readonly SetupScene[] = [
@@ -180,7 +181,12 @@ export function SetupWizard(props: SetupWizardProps & { readonly ref?: (model: S
 		if (model.phase().kind === "done") untrack(() => props.onDone());
 	});
 	const footer = (): string =>
-		`${keyLabel(actionKeyId("tui.select.up", "up"))}/${keyLabel(actionKeyId("tui.select.down", "down"))} select · ${keyLabel(actionKeyId("tui.select.confirm", "enter"))} confirm · ${keyLabel(actionKeyId("tui.select.cancel", "escape"))} skip · ${keyLabel("ctrl+c")} exit setup`;
+		t("{navigation} select · {confirm} confirm · {skip} skip · {exit} exit setup", {
+			navigation: `${keyLabel(actionKeyId("tui.select.up", "up"))}/${keyLabel(actionKeyId("tui.select.down", "down"))}`,
+			confirm: keyLabel(actionKeyId("tui.select.confirm", "enter")),
+			skip: keyLabel(actionKeyId("tui.select.cancel", "escape")),
+			exit: keyLabel("ctrl+c"),
+		});
 	const onKey = (key: KeyEvent): boolean => {
 		const phase = untrack(model.phase);
 		if (phase.kind === "done") return false;
@@ -269,9 +275,9 @@ function SceneFrame(props: {
 	const term = (): SceneFrameTerm => {
 		const current = scene();
 		return {
-			title: current.title,
-			subtitle: current.subtitle || undefined,
-			step: `Setup step ${model.index() + 1} of ${model.scenes.length}`,
+			title: t(current.title),
+			subtitle: current.subtitle ? t(current.subtitle) : undefined,
+			step: t("Setup step {index} of {total}", { index: model.index() + 1, total: model.scenes.length }),
 			footer: props.footer(),
 			dissolve: { from: model.dissolveFrom(), ms: model.animate ? DISSOLVE_MS : 0, splashStart: model.start },
 		};
@@ -282,7 +288,12 @@ function SceneFrame(props: {
 				<row key="brand" role="omp.setup.brand" align="center">
 					<image key="logo" role="omp.setup.mark" builtin="omp" alt="omp" w={22} />
 					<text key="name" role="omp.setup.brand.name" wrap="none" spans={[{ s: "strong", t: "omp" }]} />
-					<text key="label" role="omp.setup.brand.label" wrap="none" spans={[{ s: "muted", t: "Setup" }]} />
+					<text
+						key="label"
+						role="omp.setup.brand.label"
+						wrap="none"
+						spans={() => [{ s: "muted", t: t("Setup") }]}
+					/>
 				</row>
 				<row key="steps" role="omp.setup.steps" align="center">
 					<For each={() => model.scenes.map((_, index) => index)}>
@@ -291,8 +302,8 @@ function SceneFrame(props: {
 				</row>
 				<ActionButton
 					id="exit"
-					label="Exit setup"
-					title={`Exit setup  ${keyTitle("ctrl+c")}`}
+					label={() => t("Exit setup")}
+					title={() => `${t("Exit setup")}  ${keyTitle("ctrl+c")}`}
 					keys={["ctrl", "c"]}
 				/>
 			</row>
@@ -322,7 +333,7 @@ function StepMark(props: { readonly index: number; readonly model: SetupWizardMo
 					<text role="omp.setup.step.disc" wrap="none" text={String(index + 1)} />
 				)
 			}
-			<text role="omp.setup.step.label" wrap="none" text={label} />
+			<text role="omp.setup.step.label" wrap="none" text={() => t(label)} />
 		</row>,
 	] as unknown as JSXNode;
 }
@@ -387,21 +398,31 @@ function Outro(props: { readonly model: SetupWizardModel; readonly host: SetupHo
 		<col key="outro" role="omp.setup.outro" grow={1} align="center" actions={{ click: "continue" }} term={term}>
 			<spacer key="top" grow={1} />
 			<image key="logo" role="omp.setup.outro.mark" builtin="omp" alt="omp" w={72} />
-			<text key="title" role="omp.setup.outro.title" wrap="none" spans={[{ s: "strong", t: "You're all set" }]} />
+			<text
+				key="title"
+				role="omp.setup.outro.title"
+				wrap="none"
+				spans={() => [{ s: "strong", t: t("You're all set") }]}
+			/>
 			{current ? (
 				<text
 					key="model"
 					role="omp.setup.outro.model"
 					wrap="none"
 					truncate="end"
-					spans={[
-						{ s: "muted", t: "Default model" },
+					spans={() => [
+						{ s: "muted", t: t("Default model") },
 						{ s: "dim", t: " · " },
 						{ s: "muted", t: current.name },
 					]}
 				/>
 			) : null}
-			<text key="status" role="omp.setup.outro.status" wrap="none" spans={[{ s: "muted", t: "Starting omp…" }]} />
+			<text
+				key="status"
+				role="omp.setup.outro.status"
+				wrap="none"
+				spans={() => [{ s: "muted", t: t("Starting omp…") }]}
+			/>
 			<progress key="progress" role="omp.setup.outro.progress" value={null} />
 			<spacer key="bottom" grow={1} />
 		</col>

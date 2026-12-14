@@ -3,6 +3,7 @@ import type { ReviewDiffFile } from "@oh-my-pi/pi-coding-agent/extensibility/cus
 import type { ExtensionRows } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/render-types";
 import type { ExtensionCustomFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
 import type { SpotlightDetails, SpotlightOriginal } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
 import { createRoot, effect, type JSXNode, nativeRendering, signal } from "@oh-my-pi/pi-tui";
@@ -182,6 +183,48 @@ describe("sheets Tern draws", () => {
 		ui.send({ ev: "action", sf: ui.sf, id: close.id, act: "close" });
 		closed();
 	});
+
+	it.each([
+		[false, false, false],
+		[false, true, true],
+		[true, false, true],
+		[true, true, false],
+	] as const)(
+		"opens the native jobs inspector with remap %p, streaming %p and jobs %p, then resumes the draft",
+		async (remap, streaming, withJobs) => {
+			const { session } = harness;
+			await using ui = await nativeShell(mode.shell);
+			new InputController(mode).setupKeyHandlers();
+			mode.shell.setHome(mode.composer.field);
+			mode.keybindings.setUserBindings(remap ? { "app.jobs.show": "alt+k" } : {});
+			vi.spyOn(session, "getAsyncJobTree").mockReturnValue({
+				running: withJobs
+					? [{ id: "shortcut-job", type: "bash", status: "running", label: "shortcut job", startTime: Date.now() }]
+					: [],
+				recent: [],
+				agents: [],
+			});
+			Object.defineProperty(session, "isStreaming", { get: () => streaming, configurable: true });
+			try {
+				const closed = await overDraft(ui, () => ui.type(remap ? "\x1b[107;3u" : "\x1b[106;3u"));
+				expectLayout(ui, "jobs", "lg", "center", "Background jobs");
+				if (withJobs) {
+					expect(ui.node("item", "shortcut-job").p.label).toEqual(
+						expect.arrayContaining([expect.objectContaining({ t: "shortcut job" })]),
+					);
+				} else {
+					const title = ui.children(ui.node("col", "empty")).find(node => node.p.role === "omp.jobs.empty.title");
+					expect(title?.p.text).toBe("No background jobs");
+				}
+				ui.type(ESCAPE);
+				closed();
+				ui.type("!");
+				expect(mode.composer.text()).toBe("unsent draft!");
+			} finally {
+				Reflect.deleteProperty(session, "isStreaming");
+			}
+		},
+	);
 
 	it("titles the plan review sheet by the plan's heading and cancels it on Escape", async () => {
 		const { session } = harness;

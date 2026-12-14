@@ -275,7 +275,7 @@ export class BtwController {
 
 	async handleBranch(): Promise<boolean> {
 		const unavailableReason = this.#branchUnavailableReason();
-		if (unavailableReason) return this.#hint(`/btw branch unavailable: ${unavailableReason}`);
+		if (unavailableReason) return this.#hint(t("/btw branch unavailable: {reason}", { reason: unavailableReason }));
 		const request = this.#activeRequest;
 		const completed = request?.completed;
 		const leafId = request?.leafId;
@@ -295,7 +295,7 @@ export class BtwController {
 			);
 			return true;
 		} catch (error) {
-			return this.#error(`Cannot branch /btw: ${toError(error).message}`);
+			return this.#error(t("Cannot branch /btw: {error}", { error: toError(error).message }));
 		} finally {
 			this.#branchInFlight = false;
 			if (this.#activeRequest === request) request.panel.markComplete();
@@ -397,11 +397,11 @@ export class BtwController {
 			if (note) note.revision.set(note.revision.peek() + 1);
 			if (sent) return;
 			if (reason) {
-				this.#error(`Cannot inject /btw prompt: ${reason}`);
+				this.#error(t("Cannot inject /btw prompt: {reason}", { reason }));
 				return;
 			}
 			const retry = actionKey("app.btw.inject", this.ctx.keybindings);
-			this.#hint(retry ? `/btw prompt not sent · ${retry} to retry` : "/btw prompt not sent");
+			this.#hint(retry ? t("/btw prompt not sent · {key} to retry", { key: retry }) : t("/btw prompt not sent"));
 		};
 		this.#injects.set(key, "sending");
 		if (session.hasPendingDeferredExtensions) {
@@ -674,7 +674,7 @@ export class BtwController {
 			const previous = recordId ? store.getRecords().find(record => record.id === recordId) : undefined;
 			if (recordId && (!previous || isRunning(previous)))
 				return this.#hint("This side conversation is unavailable or still running.");
-			if (!viewSession.model) return this.#error("No active model available for /btw.");
+			if (!viewSession.model) return this.#error(t("No active model available for /btw."));
 			await this.#sessionManager.ensureOnDisk();
 			if (stale()) return false;
 			if (!previous) this.#historyOverlay?.close();
@@ -730,7 +730,7 @@ export class BtwController {
 			void this.#runRequest(request);
 			return true;
 		} catch (error) {
-			return this.#error(`Cannot open /btw history: ${toError(error).message}`);
+			return this.#error(t("Cannot open /btw history: {error}", { error: toError(error).message }));
 		} finally {
 			this.#starting = false;
 		}
@@ -875,7 +875,7 @@ export class BtwController {
 				if (request.persisted) this.#failedWrites.set(request, toError(error));
 				logger.error("BTW history save failed", { error });
 				if (request.sessionId === request.sessionManager.getSessionId()) {
-					this.#error(`Could not save /btw history: ${toError(error).message}`);
+					this.#error(t("Could not save /btw history: {error}", { error: toError(error).message }));
 				}
 				return false;
 			},
@@ -930,8 +930,8 @@ export class BtwController {
 				// Tern: an answer folded away or left only in history says it is ready.
 				if (this.ctx.shell.native() && !this.#historyOverlay) {
 					const note = this.#notes.get(request.record.id);
-					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it");
-					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready");
+					if (!note) this.ctx.showStatus(t("/btw answer ready · /btw to read it"));
+					else if (note.folded.peek()) this.ctx.showStatus(t("/btw answer ready"));
 				}
 				if (isCopyable(request.panel)) {
 					request.completed = {

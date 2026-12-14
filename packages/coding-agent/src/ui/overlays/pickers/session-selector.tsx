@@ -1156,8 +1156,8 @@ export function SessionSelector(props: SessionSelectorProps): JSXNode {
 				}}
 			/>
 			<row key="graph-actions" gap="sm" justify="end">
-				<ActionButton id="back" label="Back" keys={actionKbd("app.session.family", "alt+e")} />
-				<ActionButton id="resume" label="Resume" keys={confirmKbd()} tone="accent" />
+				<ActionButton id="back" label={() => t("Back")} keys={actionKbd("app.session.family", "alt+e")} />
+				<ActionButton id="resume" label={() => t("Resume")} keys={confirmKbd()} tone="accent" />
 			</row>
 		</overlay>
 	);

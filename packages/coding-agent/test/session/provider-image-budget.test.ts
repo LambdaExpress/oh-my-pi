@@ -270,10 +270,21 @@ describe("provider context image budgets", () => {
 		["GPT on Cursor", CURSOR_GPT_MODEL, 60],
 		["Cursor's default route", getBundledModel("cursor", "default"), 20],
 		["the official DeepSeek API", DEEPSEEK_MODEL, 600],
-		["a DeepSeek proxy", rebase(DEEPSEEK_MODEL, "https://deepseek-proxy.example/v1"), 5],
+		["a DeepSeek proxy", rebase(DEEPSEEK_MODEL, "https://deepseek-proxy.example/v1"), 200],
 		["the official MiniMax API", MINIMAX_M4_MODEL, 200],
 		["MiniMax China via api.minimax.cn", rebase(MINIMAX_CN_M4_MODEL, "https://api.minimax.cn/anthropic"), 200],
-		["a MiniMax proxy", rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic"), 5],
+		["a MiniMax proxy", rebase(MINIMAX_M4_MODEL, "https://minimax-proxy.example/anthropic"), 200],
+		[
+			"Groq",
+			testModel(
+				"openai-completions",
+				"groq",
+				"meta-llama/llama-4-scout-17b-16e-instruct",
+				"https://api.groq.com/openai/v1",
+				131_072,
+			),
+			5,
+		],
 		["Gemini on Devin", DEVIN_GEMINI_MODEL, 60],
 		["Gemini through a Devin gateway", DEVIN_GATEWAY_GEMINI_MODEL, 40],
 		["Claude on Devin", devinModel("claude-haiku-5-5"), 20],
@@ -877,13 +888,10 @@ describe("provider context image budgets", () => {
 	});
 
 	it("keeps antigravity-cli live conversation resumable when provider image-count clamping drops older screenshots", () => {
-		const agyModel = testModel(
-			"antigravity-acp",
-			"antigravity-cli",
-			"gemini-4-neon",
-			"https://antigravity.google",
-			1_000_000,
-		);
+		const agyModel = {
+			...testModel("antigravity-acp", "antigravity-cli", "gemini-4-neon", "https://antigravity.google", 1_000_000),
+			imageCountBudget: 5,
+		};
 		const messages: Message[] = [user([text("debug ui")], 0)];
 		for (let i = 0; i < 5; i++) {
 			const id = `agy_${i}`;

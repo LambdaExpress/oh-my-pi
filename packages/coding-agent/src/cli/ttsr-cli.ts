@@ -469,7 +469,7 @@ function renderTestReport(report: TestReport, verbose: boolean, isolated: boolea
 	const ctxLabel = report.source === "tool" ? `tool:${report.tool ?? "?"}` : report.source;
 	const pathLabel = report.filePath ? t(" path={path}", { path: report.filePath }) : "";
 	process.stdout.write(
-		`${chalk.bold("TTSR test")} — source=${chalk.cyan(ctxLabel)}${pathLabel} agent=${chalk.cyan(report.agent)} snippet=${chalk.dim(`${report.snippetBytes}b`)}\n`,
+		`${chalk.bold(t("TTSR test"))} — source=${chalk.cyan(ctxLabel)}${pathLabel} agent=${chalk.cyan(report.agent)} snippet=${chalk.dim(`${report.snippetBytes}b`)}\n`,
 	);
 	process.stdout.write(`${chalk.dim(`  "${report.snippetPreview}"`)}\n\n`);
 	if (report.inferenceNote) {
@@ -515,7 +515,9 @@ function renderRuleDetail(detail: RuleMatchDetail, hit: boolean): void {
 		condParts.push(chalk.dim(t("astCondition: {reason}", { reason: detail.skippedAst })));
 	}
 	if (detail.question) {
-		condParts.push(chalk.dim(`question (judged at runtime, not tested): ${detail.question}`));
+		condParts.push(
+			chalk.dim(t("question (judged at runtime, not tested): {question}", { question: detail.question })),
+		);
 	}
 	const condLabel = condParts.length > 0 ? condParts.join("  ") : chalk.dim(t("no active conditions"));
 	const provider = detail.sourceProvider ? chalk.dim(` [${detail.sourceProvider}]`) : "";

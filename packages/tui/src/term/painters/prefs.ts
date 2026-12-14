@@ -165,7 +165,7 @@ export function selectList(
 	hover?: number,
 	column?: { readonly min: number; readonly max: number },
 ): { rows: string[]; first: number } {
-	if (options.length === 0) return { rows: [theme.fg("muted", "  No items")], first: 0 };
+	if (options.length === 0) return { rows: [theme.fg("muted", `  ${t("No items")}`)], first: 0 };
 	const budget = Math.max(1, Math.min(options.length, max));
 	const cursor = theme.symbols.symbol("nav.cursor") || ">";
 	const overflow = options.length > budget;
@@ -206,7 +206,7 @@ export function selectList(
 		rows.push(row);
 	}
 	const out = scrolled(theme, rows, options.length, first, width, rows.length, "muted");
-	if (overflow) out.push(theme.fg("muted", truncate("  Type to search", Math.max(1, width - 2), "")));
+	if (overflow) out.push(theme.fg("muted", truncate(`  ${t("Type to search")}`, Math.max(1, width - 2), "")));
 	return { rows: out, first };
 }
 
@@ -231,7 +231,7 @@ function formField(
 	}
 	if (parts.preview) {
 		rows.push("");
-		rows.push(...wrap(theme.fg("muted", "Preview:"), width));
+		rows.push(...wrap(theme.fg("muted", t("Preview:")), width));
 		rows.push(...parts.preview);
 	}
 	rows.push("");
@@ -739,7 +739,7 @@ function paintWindow(node: UiNode, cx: PaintContext): Block {
 		nodeState(node, PREFS_TAB_HOVER, () => undefined as string | undefined)(),
 	);
 	const preview = previewNode && !searching ? cx.paint(previewNode, inner).rows : undefined;
-	const previewRows = preview ? ["", theme.fg("muted", "Preview:"), ...preview] : [];
+	const previewRows = preview ? ["", theme.fg("muted", t("Preview:")), ...preview] : [];
 	const fixed = 1 + strip.rows.length + 1 + (searching ? 1 : 0) + 3;
 	const contentRows = Math.max(7, height - fixed - previewRows.length);
 	const maxVisible = Math.max(3, contentRows - 4);

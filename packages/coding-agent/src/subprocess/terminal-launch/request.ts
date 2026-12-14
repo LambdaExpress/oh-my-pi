@@ -12,6 +12,7 @@ import type {
 	TerminalLaunchRequest,
 } from "./types";
 import { validateRequest } from "./validate";
+import { t } from "../../i18n";
 
 function isSupportedMultiplexer(multiplexer: MultiplexerId): multiplexer is TerminalLaunchMultiplexer {
 	return terminalLaunchCapabilities[multiplexer].supported;
@@ -22,8 +23,11 @@ function supportedProvidersMessage(placement: TerminalLaunchPlacement): string {
 		.filter(provider => provider.supported && provider[placement] !== undefined)
 		.map(provider => provider.displayName);
 	return providers.length > 0
-		? `Supported ${placement} launch providers: ${providers.join(", ")}.`
-		: `No supported ${placement} launch providers are configured.`;
+		? t("Supported {placement} launch providers: {providers}.", {
+				placement: t(placement),
+				providers: providers.join(", "),
+			})
+		: t("No supported {placement} launch providers are configured.", { placement: t(placement) });
 }
 
 /**
@@ -44,13 +48,21 @@ export function getTerminalLaunchPlacement(
 	placement: TerminalLaunchPlacement,
 ): { error: string } | TerminalLaunchPlacementInfo {
 	if (multiplexer === null) {
-		return { error: `No terminal multiplexer was detected. ${supportedProvidersMessage(placement)}` };
+		return {
+			error: t("No terminal multiplexer was detected. {providers}", {
+				providers: supportedProvidersMessage(placement),
+			}),
+		};
 	}
 
 	if (!isSupportedMultiplexer(multiplexer)) {
 		const unsupported = terminalLaunchCapabilities[multiplexer];
 		return {
-			error: `${unsupported.displayName} does not support terminal launches: ${unsupported.reason} ${supportedProvidersMessage(placement)}`,
+			error: t("{terminal} does not support terminal launches: {reason} {providers}", {
+				terminal: unsupported.displayName,
+				reason: t(unsupported.reason),
+				providers: supportedProvidersMessage(placement),
+			}),
 		};
 	}
 
@@ -58,7 +70,11 @@ export function getTerminalLaunchPlacement(
 	const placementCapabilities = provider[placement];
 	if (!placementCapabilities) {
 		return {
-			error: `${provider.displayName} does not support ${placement} launches. ${supportedProvidersMessage(placement)}`,
+			error: t("{terminal} does not support {placement} launches. {providers}", {
+				terminal: provider.displayName,
+				placement: t(placement),
+				providers: supportedProvidersMessage(placement),
+			}),
 		};
 	}
 
@@ -66,7 +82,7 @@ export function getTerminalLaunchPlacement(
 	return {
 		multiplexer,
 		displayName: provider.displayName,
-		placementLabel: placementCapabilities.displayName,
+		placementLabel: t(placementCapabilities.displayName),
 		...(shellGrammar === "posix" ? { shellGrammar } : {}),
 	};
 }

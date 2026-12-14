@@ -2,6 +2,7 @@ import { Args, Command, Flags } from "@oh-my-pi/pi-utils/cli";
 import { sizeBenchHelp as commandHelp } from "../cli/command-help";
 import { runSizeBenchCommand } from "../size-bench";
 import { SIZE_BENCH_PROBES } from "../size-bench/score";
+import { t } from "../i18n";
 
 /** Estimate model parameter count and parametric memory properties via incompressible probes. */
 export default class SizeBench extends Command {
@@ -16,7 +17,9 @@ export default class SizeBench extends Command {
 
 	static flags = {
 		probes: Flags.integer({
-			description: `Probes per family (factual + verbatim), 6-${SIZE_BENCH_PROBES.facts.length} (default: ${SIZE_BENCH_PROBES.facts.length})`,
+			description: t("Probes per family (factual + verbatim), 6-{max} (default: {max})", {
+				max: SIZE_BENCH_PROBES.facts.length,
+			}),
 		}),
 		par: Flags.integer({ description: "Models benchmarked concurrently (default: all)" }),
 		"probe-par": Flags.integer({ description: "Concurrent probe requests per model (default: 12)" }),

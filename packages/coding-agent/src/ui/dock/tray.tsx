@@ -31,6 +31,7 @@ import type { TspSpan, TspTrayMain, TspTrayStatus } from "@oh-my-pi/pi-wire";
 import "../styles/dock";
 import { kbdKeys } from "@oh-my-pi/pi-tui/theme/keys";
 import type { TapeView } from "./tape";
+import { t } from "../../i18n";
 
 /** Fields every card face has. */
 interface TrayFace {
@@ -238,7 +239,7 @@ export function ActButtons(props: { readonly acts: readonly TrayAct[]; readonly 
 				{shown.map(act => (
 					<button
 						key={act.key}
-						text={act.text}
+						text={() => t(act.text)}
 						size="sm"
 						variant={act.tone === "primary" ? "primary" : act.tone === "error" ? "danger" : "default"}
 						actions={{ click: act.act }}
@@ -287,9 +288,7 @@ function Clock(props: {
 }
 
 function cardProps(item: TrayItem, acts: readonly TrayAct[]) {
-	const menu = acts
-		.filter(act => act.menu)
-		.map(act => ({ id: act.act, label: act.text, danger: act.tone === "error" }));
+	const menu = acts.filter(act => act.menu);
 	return {
 		role: "omp.tray.card",
 		item: item.item,
@@ -300,7 +299,13 @@ function cardProps(item: TrayItem, acts: readonly TrayAct[]) {
 		...(item.item === "agent" && item.waiting ? { waiting: true } : {}),
 		...(item.look ? {} : { look: false }),
 		...(item.item === "done" ? { count: item.count } : {}),
-		...(menu.length > 0 ? { actions: { menu } } : {}),
+		...(menu.length > 0
+			? {
+					actions: () => ({
+						menu: menu.map(act => ({ id: act.act, label: t(act.text), danger: act.tone === "error" })),
+					}),
+				}
+			: {}),
 		aria: item.aria,
 	} as const;
 }
@@ -423,12 +428,12 @@ function Button(props: {
 	return (
 		<button
 			key={props.nodeKey}
-			text={props.text}
+			text={() => t(props.text)}
 			size="sm"
 			actions={{ click: props.act }}
 			icon={props.icon}
-			aria={props.label}
-			title={props.label}
+			aria={() => (props.label === undefined ? undefined : t(props.label))}
+			title={() => (props.label === undefined ? undefined : t(props.label))}
 			keys={props.keys}
 			tone={props.tone}
 		/>
@@ -453,7 +458,8 @@ function peekButtons(item: TrayItem): JSXNode[] {
 
 function peekMeta(item: TrayItem): string {
 	if (item.item !== "agent") return "";
-	const tools = item.tools === undefined ? "" : `${item.tools} ${item.tools === 1 ? "tool" : "tools"}`;
+	const tools =
+		item.tools === undefined ? "" : t(item.tools === 1 ? "{count} tool" : "{count} tools", { count: item.tools });
 	return [item.type, item.model, tools, item.stats].filter(Boolean).join(" · ");
 }
 

@@ -12,6 +12,7 @@ import { applyEdit } from "../overlays/panels/common";
 import { type FormModel, maskSecret, type SelectFieldModel, type TextFieldModel } from "./models";
 import { closeAction, pickerAction } from "../overlays/pickers/select-sheet";
 import { confirmKbd } from "../keys/hints";
+import { t } from "../../i18n";
 
 /** A text block of a field: spans, wrapped by words when `wrap` is set, indented by `pad` cells. */
 export interface FieldText {
@@ -208,7 +209,7 @@ export function SelectField(props: FieldFrame & { readonly model: SelectFieldMod
 		return (
 			<picker
 				title={props.label}
-				noun="options"
+				noun={() => t("options")}
 				size="md"
 				layout="rows"
 				preview="none"

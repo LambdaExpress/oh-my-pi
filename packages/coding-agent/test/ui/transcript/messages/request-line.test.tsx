@@ -137,18 +137,36 @@ describe("the live connection line", () => {
 });
 
 describe("the settled request note", () => {
-	test("a reply whose request retried or went silent keeps a note; a healthy one keeps none", () => {
+	test("a reply whose request retried or went silent keeps a subtle footer note; a healthy one keeps none", () => {
 		const retried = reply([{ type: "text", text: "done" }], {
 			providerRetries: [{ at: T, attempt: 1, maxAttempts: 11, status: 529, delayMs: 8_000 }],
 			longestSilenceMs: 95_000,
 		});
 		const healthy = reply([{ type: "text", text: "done" }], { ttft: 1_800, duration: 9_000 });
+		const rendered = rows({ message: signal(retried), finalized: true });
 
-		expect(rows({ message: signal(retried), finalized: true })).toContain(
+		expect(rendered.split("\n").map(line => line.trim())).toEqual([
+			"done",
 			"1 provider retry (529) · stream silent 1m35s",
-		);
+		]);
+		expect(rendered).not.toMatch(/[─▲!]/);
 		expect(rows({ message: signal(healthy), finalized: true })).not.toMatch(
 			/provider retr|stream silent|first token/,
 		);
+	});
+
+	test("a tool-only reply with a slow first token renders one compact note line without divider chrome", () => {
+		const slow = reply([{ type: "toolCall", id: "call-1", name: "read", arguments: {} }], { ttft: 300_000 });
+		const packed = signal(false);
+		const rendered = rows({ message: signal(slow), finalized: true, packed });
+
+		expect(rendered.split("\n").map(line => line.trim())).toEqual(["first token after 5m"]);
+		expect(rendered).not.toMatch(/[─▲!]/);
+		expect(packed()).toBe(true);
+
+		const answered = reply([{ type: "text", text: "done" }], { ttft: 300_000 });
+		const answeredPacked = signal(false);
+		rows({ message: signal(answered), finalized: true, packed: answeredPacked });
+		expect(answeredPacked()).toBe(false);
 	});
 });

@@ -93,7 +93,7 @@ export function MoveOverlay(props: MoveOverlayProps): JSXNode {
 		>
 			<col role="omp.form.field" gap="sm">
 				<input
-					prompt="Path: "
+					prompt={() => t("Path: ")}
 					sendable={false}
 					text={() => line().text}
 					cursor={() => line().cursor}
