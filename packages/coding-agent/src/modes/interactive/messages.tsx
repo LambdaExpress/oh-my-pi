@@ -112,7 +112,11 @@ export interface MessageFaceEnv {
 /** A message's face and how the transcript mounts it. */
 export interface MessageFace {
 	/** Presented cards share their fold with the compact row that opens the card. */
-	readonly face: (fold?: { expanded: Accessor<boolean>; onToggle: (expanded: boolean) => void }) => JSXNode;
+	readonly face: (fold?: {
+		expanded: Accessor<boolean>;
+		onToggle: (expanded: boolean) => void;
+		concise?: Accessor<boolean>;
+	}) => JSXNode;
 	/** The message the extension transcript presenters see: the face is drawn as they ask (in full, a compact row, or hidden). */
 	readonly presented?: CustomOrHookMessage;
 	/** Packs against compact neighbours (an extension renderer's one-row output). */
@@ -201,7 +205,13 @@ function customFace(
 		return {
 			face: fold => (
 				<ToolActivity visible={env.activityVisible} chatPart="note">
-					<LateDiagnostics files={files} rowsFolded={env.rowsFolded} {...(fold ?? { expanded: env.expanded })} />
+					<LateDiagnostics
+						files={files}
+						timestamp={message.timestamp}
+						rowsFolded={env.rowsFolded}
+						concise={fold?.concise}
+						{...(fold ? { expanded: fold.expanded, onToggle: fold.onToggle } : { expanded: env.expanded })}
+					/>
 				</ToolActivity>
 			),
 			presented: message,

@@ -31,8 +31,10 @@ import {
 	cfgTerminalShowProgress,
 	cfgSetupVersion,
 	cfgStatusLineLeftSegments,
+	cfgComposerPredictionDisabledProviders,
 	cfgComposerPredictionTimeoutMs,
 	cfgInterruptMode,
+	cfgRecapDisabledProviders,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import {
@@ -1693,5 +1695,31 @@ describe("composer.predictionTimeoutMs", () => {
 			await expect(fromConfig(yaml)).rejects.toThrow(/composer\.predictionTimeoutMs/);
 		}
 		expect(await fromConfig("1200")).toBe(1200);
+	});
+});
+
+describe("disabled provider lists for predictions and recap", () => {
+	it("rejects non-string-array values and loads valid provider/model lists", async () => {
+		using dir = TempDir.createSync("pi-disabled-providers-");
+		const loadPred = async (yaml: string) => {
+			await Bun.write(`${dir.path()}/config.yml`, `composer:\n  predictionDisabledProviders: ${yaml}\n`);
+			return cfgComposerPredictionDisabledProviders.get(
+				await Settings.loadReadOnly({ agentDir: dir.path(), cwd: dir.path() }),
+			);
+		};
+		const loadRecap = async (yaml: string) => {
+			await Bun.write(`${dir.path()}/config.yml`, `recap:\n  disabledProviders: ${yaml}\n`);
+			return cfgRecapDisabledProviders.get(await Settings.loadReadOnly({ agentDir: dir.path(), cwd: dir.path() }));
+		};
+
+		for (const bad of ['"anyrouter"', "123", "[anyrouter, 42]"]) {
+			await expect(loadPred(bad)).rejects.toThrow(/composer\.predictionDisabledProviders/);
+			await expect(loadRecap(bad)).rejects.toThrow(/recap\.disabledProviders/);
+		}
+		expect(await loadPred('["anyrouter", "anyrouter/gemini-4-neon-cc-format"]')).toEqual([
+			"anyrouter",
+			"anyrouter/gemini-4-neon-cc-format",
+		]);
+		expect(await loadRecap('["anyrouter"]')).toEqual(["anyrouter"]);
 	});
 });

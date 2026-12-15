@@ -398,9 +398,9 @@ describe("in-place transcript rebuild", () => {
 			expect(mode.pendingTools.get("call-1")).toBe(pendingTool);
 		});
 
-		it("discards the stale streaming view when the session is idle", () => {
-			// Idle rebuilds (resume, /compact post-flush, theme overlay close) redraw purely from committed messages.
+		it("lets replay own a persisted reply when the session is idle", () => {
 			const { streamingComponent } = makeStreamingFixture(false);
+			session.sessionManager.appendMessage(mode.streamingMessage!);
 			mode.rebuildChatFromMessages();
 			expect(blocks()).not.toContain(streamingComponent.block);
 		});

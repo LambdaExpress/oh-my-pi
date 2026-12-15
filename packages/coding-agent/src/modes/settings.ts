@@ -1578,6 +1578,35 @@ export const cfgComposerPredictionAlternatives = register({
 /** Below this a prediction has no time to arrive before the request is abandoned. */
 const PREDICTION_TIMEOUT_MIN_MS = 1_000;
 
+/** Fails the load on a non-string-array provider/model selector list instead of silently falling back. */
+function validateProviderOrModelList(settingId: string, value: unknown): void {
+	if (value === undefined || value === null) return;
+	if (!Array.isArray(value) || value.some(item => typeof item !== "string")) {
+		throw new Error(
+			`${settingId} must be an array of provider or provider/model strings, got ${JSON.stringify(value)}`,
+		);
+	}
+}
+
+/**
+ * Whether `model` matches any entry in a disabled-provider selector list.
+ * Entries without `/` match `model.provider`; entries with `/` match exact `provider/id` (both case-insensitive).
+ */
+export function matchesDisabledProviderSelector(
+	model: { provider: string; id: string } | undefined,
+	selectors: readonly string[],
+): boolean {
+	if (!model || selectors.length === 0) return false;
+	const provider = model.provider.toLowerCase();
+	const fullId = `${provider}/${model.id.toLowerCase()}`;
+	for (const raw of selectors) {
+		const entry = raw.trim().toLowerCase();
+		if (!entry) continue;
+		if (entry.includes("/") ? fullId === entry : provider === entry) return true;
+	}
+	return false;
+}
+
 /** Fails the load on a typo or a value `AbortSignal.timeout` would throw on, instead of silently reading the default. */
 function validatePredictionTimeoutMs(value: unknown): void {
 	if (value === undefined || value === null) return;
@@ -1612,6 +1641,22 @@ export const cfgComposerPredictionTimeoutMs = register({
 			{ value: "30000", label: "30 seconds" },
 			{ value: "60000", label: "1 minute" },
 		],
+	},
+});
+
+export const cfgComposerPredictionDisabledProviders = register({
+	id: "composer.predictionDisabledProviders",
+	type: "array",
+	default: [] as string[],
+	validate: value => validateProviderOrModelList("composer.predictionDisabledProviders", value),
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Prediction Disabled Providers",
+		editor: "json",
+		condition: "composerPredictionsEnabled",
+		description:
+			"Providers or exact `provider/model` selectors that skip composer predictions (for example `anyrouter` or `anyrouter/gemini-4-neon-cc-format`)",
 	},
 });
 
@@ -1945,5 +1990,24 @@ export const cfgRecapIdleSeconds = register({
 	},
 });
 
+export const cfgRecapDisabledProviders = register({
+	id: "recap.disabledProviders",
+	type: "array",
+	default: [] as string[],
+	validate: value => validateProviderOrModelList("recap.disabledProviders", value),
+	ui: {
+		tab: "interaction",
+		group: "Notifications",
+		label: "Idle Recap Disabled Providers",
+		editor: "json",
+		description:
+			"Providers or exact `provider/model` selectors that skip idle recaps (for example `anyrouter` or `anyrouter/gemini-4-neon-cc-format`)",
+	},
+});
+
 /** Idle recap policy (`recap.*`). */
-export const cfgRecap = combine({ enabled: cfgRecapEnabled, idleSeconds: cfgRecapIdleSeconds });
+export const cfgRecap = combine({
+	enabled: cfgRecapEnabled,
+	idleSeconds: cfgRecapIdleSeconds,
+	disabledProviders: cfgRecapDisabledProviders,
+});

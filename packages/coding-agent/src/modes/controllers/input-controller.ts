@@ -4038,11 +4038,6 @@ export class InputController {
 			return;
 		}
 		this.setToolsExpanded(!this.ctx.toolOutputExpanded);
-		this.ctx.showStatus(
-			t("Tool output expansion: {state}", {
-				state: this.ctx.toolOutputExpanded ? t("enabled") : t("disabled"),
-			}),
-		);
 	}
 
 	/** `app.tools.toggleVisibility`: tool activity detailed → concise → hidden → detailed. */

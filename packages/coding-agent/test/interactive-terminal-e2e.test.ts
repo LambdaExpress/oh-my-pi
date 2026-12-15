@@ -77,6 +77,51 @@ describe("libkitty end-to-end", () => {
 		}
 	});
 
+	it.each([
+		{ streaming: false, persisted: false },
+		{ streaming: false, persisted: true },
+		{ streaming: true, persisted: false },
+		{ streaming: true, persisted: true },
+	])(
+		"keeps a reply behind settings across a rebuild (streaming: $streaming, persisted: $persisted)",
+		async ({ streaming, persisted }) => {
+			const { mode, session, term } = fixture;
+			await mode.init({ suppressWelcomeIntro: true });
+			const request = {
+				role: "user",
+				content: "SETTINGS_LAGGED_REQUEST",
+				timestamp: Date.now(),
+			} as const;
+			session.sessionManager.appendMessage(request);
+			await mode.eventController.dispatchSessionEvent({ type: "message_start", message: request });
+			const reply = createAssistantMessage("设置关闭后回复仍然可见");
+			await mode.eventController.dispatchSessionEvent({
+				type: "message_start",
+				message: { ...reply, content: [] },
+			});
+			await term.settle();
+			mode.showSettingsSelector();
+			await term.settle();
+			expect(mode.shell.overlays.nodes().length).toBeGreaterThan(0);
+			// A setting-triggered rebuild can run after engine finality, before UI finality.
+			const wasStreaming = session.agent.state.isStreaming;
+			session.agent.state.isStreaming = streaming;
+			try {
+				if (persisted) session.sessionManager.appendMessage(reply);
+				mode.rebuildChatFromMessages();
+				if (!persisted) session.sessionManager.appendMessage(reply);
+				await mode.eventController.dispatchSessionEvent({ type: "message_end", message: reply });
+			} finally {
+				session.agent.state.isStreaming = wasStreaming;
+			}
+			await term.settle();
+			term.press("escape");
+			await term.settle();
+			expect(mode.shell.overlays.nodes()).toHaveLength(0);
+			expect(term.text().match(/设置关闭后回复仍然可见/g)).toHaveLength(1);
+		},
+	);
+
 	it("keeps the whole buffer clean across non-overflowing width resizes", async () => {
 		fixture.term.resize(140, 40);
 		await draft("MARKER_DRAFT");
@@ -213,6 +258,7 @@ describe("libkitty end-to-end", () => {
 		term.press("ctrl+o");
 		await term.waitFor(() => !term.text().includes("RETIRED_OUTPUT_HEAD"));
 		expect(term.text()).not.toContain("RETIRED_OUTPUT_HEAD");
+		expect(term.text()).not.toContain("Tool output expansion");
 		term.press("alt+shift+o");
 		await term.waitFor(() => mode.foldToolRows && !term.text().includes("FOLDED_OUTPUT_TAIL"));
 		expect(mode.foldToolRows).toBe(true);

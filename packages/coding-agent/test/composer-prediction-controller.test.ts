@@ -91,6 +91,7 @@ interface HarnessOptions {
 	deadlineMs?: number;
 	/** Value of the `composer.predictionTimeoutMs` setting; unset leaves the setting unconfigured. */
 	predictionTimeoutMs?: number;
+	disabledProviders?: string[];
 	meterProvider?: MeterProvider;
 	sessionManager?: SessionManager;
 }
@@ -134,6 +135,9 @@ function harness(options: HarnessOptions = {}) {
 			...(options.predictionTimeoutMs === undefined
 				? {}
 				: { "composer.predictionTimeoutMs": options.predictionTimeoutMs }),
+			...(options.disabledProviders === undefined
+				? {}
+				: { "composer.predictionDisabledProviders": options.disabledProviders }),
 		}),
 		viewSession: session,
 		focusedAgentId: options.focusedAgentId,
@@ -177,6 +181,9 @@ function harness(options: HarnessOptions = {}) {
 		turns,
 		messages,
 		firstLeafId,
+		setModel: (model: Model) => {
+			session.model = model;
+		},
 		reply,
 		fail,
 		/** The user replaces the composer draft. */
@@ -859,5 +866,74 @@ describe("ComposerPredictionController metrics", () => {
 			]),
 		);
 		await metrics.shutdown();
+	});
+
+	it("skips prediction requests, restores, and offerings when the active model matches composer.predictionDisabledProviders", async () => {
+		const anyrouterNeon = {
+			id: "gemini-4-neon-cc-format",
+			provider: "anyrouter",
+			api: "anthropic-messages",
+		} as Model;
+		const anyrouterSol = { id: "gpt-6.1-sol", provider: "anyrouter", api: "openai-responses" } as Model;
+		const openaiModel = { id: "gpt-5.6-luna", provider: "openai-codex", api: "openai-responses" } as Model;
+
+		// Provider-wide entry blocks every model under that provider (case-insensitive).
+		const providerBlocked = harness({ model: anyrouterNeon, disabledProviders: ["AnyRouter"] });
+		providerBlocked.controller.request();
+		expect(providerBlocked.turns).toHaveLength(0);
+
+		// Exact provider/model entry blocks only the named model and leaves sibling models active.
+		const exactBlocked = harness({
+			model: anyrouterNeon,
+			disabledProviders: ["anyrouter/gemini-4-neon-cc-format"],
+		});
+		exactBlocked.controller.request();
+		expect(exactBlocked.turns).toHaveLength(0);
+
+		const siblingAllowed = harness({
+			model: anyrouterSol,
+			disabledProviders: ["anyrouter/gemini-4-neon-cc-format"],
+		});
+		siblingAllowed.controller.request();
+		expect(siblingAllowed.turns).toHaveLength(1);
+
+		// Non-disabled provider stays active, and switching its model onto a disabled provider hides offerings.
+		const switched = harness({ model: openaiModel, disabledProviders: ["anyrouter"] });
+		switched.controller.request();
+		expect(switched.turns).toHaveLength(1);
+		await switched.reply(0, "run the tests");
+		expect(switched.controller.choices).toEqual(["run the tests"]);
+		switched.setModel(anyrouterNeon);
+		expect(switched.controller.choices).toBeUndefined();
+
+		// Resume restore skips journaled predictions while the active model is disabled.
+		const sessionManager = SessionManager.inMemory();
+		const leafId = sessionManager.appendMessage(userMessage("fix the bug", 1));
+		sessionManager.appendModelUsage(
+			{
+				purpose: "composer-prediction",
+				api: anyrouterNeon.api,
+				provider: anyrouterNeon.provider,
+				model: anyrouterNeon.id,
+				usage: {
+					input: 10,
+					output: 5,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 15,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+				stopReason: "stop",
+				completion: { reply: "run the tests", offered: true },
+			},
+			{ sessionId: sessionManager.getSessionId(), parentId: leafId },
+		);
+		const blockedRestore = harness({
+			sessionManager,
+			model: anyrouterNeon,
+			disabledProviders: ["anyrouter"],
+		});
+		blockedRestore.controller.restore();
+		expect(blockedRestore.controller.choices).toBeUndefined();
 	});
 });

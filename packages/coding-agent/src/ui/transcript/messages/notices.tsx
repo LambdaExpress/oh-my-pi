@@ -18,12 +18,14 @@ import { type JSXNode, nativeRendering, type Reactive, read } from "@oh-my-pi/pi
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration } from "@oh-my-pi/pi-utils";
-import type { TspChecklistItem, TspPreview, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspCardStatus, TspChecklistItem, TspPreview, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { t } from "../../../i18n";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import type { BackgroundTanDispatchDetails, TanResultDetails } from "../../../session/transcript/messages";
 import type { NotificationRule } from "../../../session/transcript/ttsr-notification";
 import { expandKeyLabel } from "../../keys/hints";
+import { activityClock } from "../../overlays/pickers/agent-hub-model";
+import type { HubGlyph, HubRecentLine } from "../../styles/pickers/agent-hub";
 import { cardExpansion } from "../expansion";
 import { ansiSpans } from "./spans";
 
@@ -50,6 +52,46 @@ export function FoldedActivity(props: {
 			}}
 			truncate="end"
 			hidden={() => (props.visible === undefined || read(props.visible) ? undefined : true)}
+		/>
+	);
+}
+
+/** One concise activity row (`display.toolActivity: concise`), matching concise tool rows and unfolding on toggle. */
+export function ConciseActivity(props: {
+	readonly name: string;
+	readonly title: string;
+	readonly status: TspCardStatus;
+	readonly tone: TspTone;
+	readonly glyph: HubGlyph;
+	readonly timestamp: number;
+	readonly summary: Reactive<string>;
+	readonly visible?: Reactive<boolean>;
+	readonly onToggle?: (collapsed: boolean) => void;
+}): JSXNode {
+	const summary = (): string => sanitizeDisplaySingleLine(read(props.summary));
+	const activityLine = (): HubRecentLine => ({
+		clock: activityClock(props.timestamp),
+		glyph: props.glyph,
+		title: props.name,
+		summary: summary(),
+	});
+	return (
+		<tool
+			name={props.name}
+			title={props.title}
+			status={props.status}
+			tone={props.tone}
+			frame="inline"
+			collapsible
+			collapsed
+			preview="none"
+			role="omp.activity.concise"
+			target={summary}
+			targetKind="text"
+			at={props.timestamp}
+			hidden={() => (props.visible === undefined || read(props.visible) ? undefined : true)}
+			term={() => ({ activityLine: activityLine() })}
+			onToggle={props.onToggle}
 		/>
 	);
 }
@@ -476,42 +518,71 @@ function ttsrBox(rules: readonly NotificationRule[], expanded: boolean): NoticeB
 	};
 }
 
+function ttsrDetail(list: readonly NotificationRule[]): string {
+	if (list.length !== 1)
+		return t("{count} rules · {names}", {
+			count: list.length,
+			names: list.map(rule => rule.name).join(", "),
+		});
+	const rule = list[0]!;
+	const description = ruleDescription(rule);
+	return description ? `${rule.name} — ${description}` : rule.name;
+}
+
 /** Rules a stream rewind injected (Time Traveling Stream Rules); later matches merge in. */
 export function TtsrNotice(props: {
 	rules: Reactive<readonly NotificationRule[]>;
+	timestamp?: number;
 	expanded: Reactive<boolean>;
 	rowsFolded?: Reactive<boolean>;
+	concise?: Reactive<boolean>;
 	visible?: Reactive<boolean>;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
 	const rules = (): readonly NotificationRule[] => read(props.rules);
+	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
+	const timestamp = props.timestamp ?? Date.now();
+	const compactMode = (): "folded" | "concise" | undefined => {
+		if (props.rowsFolded !== undefined && read(props.rowsFolded)) return "folded";
+		if (props.concise !== undefined && read(props.concise)) return "concise";
+		return undefined;
+	};
 	return (
 		<col>
-			{() =>
-				props.rowsFolded !== undefined && read(props.rowsFolded) && !read(props.expanded) ? (
-					<FoldedActivity
-						label="TTSR"
-						detail={() => {
-							const list = rules();
-							if (list.length !== 1)
-								return t("{count} rules · {names}", {
-									count: list.length,
-									names: list.map(rule => rule.name).join(", "),
-								});
-							const rule = list[0]!;
-							const description = ruleDescription(rule);
-							return description ? `${rule.name} — ${description}` : rule.name;
-						}}
-						tone="warning"
-						visible={props.visible}
-					/>
-				) : (
+			{() => {
+				const mode = compactMode();
+				if (mode === "folded" && !expanded()) {
+					return (
+						<FoldedActivity
+							label="TTSR"
+							detail={() => ttsrDetail(rules())}
+							tone="warning"
+							visible={props.visible}
+						/>
+					);
+				}
+				if (mode === "concise" && !expanded()) {
+					return (
+						<ConciseActivity
+							name="ttsr"
+							title="TTSR"
+							status="done"
+							tone="warning"
+							glyph={{ text: "!", color: "warning" }}
+							timestamp={timestamp}
+							summary={() => ttsrDetail(rules())}
+							visible={props.visible}
+							onToggle={toggle}
+						/>
+					);
+				}
+				return (
 					<MessageNotice
 						role="omp.notice.ttsr"
-						expanded={props.expanded}
+						expanded={expanded}
 						visible={props.visible}
-						onToggle={props.onToggle}
-						box={expanded => ttsrBox(rules(), expanded)}
+						onToggle={next => toggle(!next)}
+						box={isExpanded => ttsrBox(rules(), isExpanded)}
 						native={() => {
 							const list = rules();
 							const single = list.length === 1 ? list[0] : undefined;
@@ -539,8 +610,8 @@ export function TtsrNotice(props: {
 							return { head, body, inline: { icon: "shield-alert" } };
 						}}
 					/>
-				)
-			}
+				);
+			}}
 		</col>
 	);
 }

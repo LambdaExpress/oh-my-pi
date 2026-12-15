@@ -8,6 +8,7 @@
 
 ### Added
 
+- Added `composer.predictionDisabledProviders` and `recap.disabledProviders` to skip composer predictions and idle recaps for listed providers or exact `provider/model` selectors while keeping them enabled for other providers.
 - Added `goal.askAutoSelect` (enabled by default): active goal-mode questions show a one-minute inactivity countdown and automatically select recommended answers when it expires, while ordinary and plan-mode prompting remain unchanged.
 - Added live `Browser`/`Eval` classification for folded eval rows, retained across failed, interrupted, and background executions without distinguishing scripting languages or browser connections.
 - Added an `Inject` notice that shows what the harness put into the model's context: instruction files (`AGENTS.md` and friends) with their sizes, always-apply rules, the rulebook, the skill index, memory instructions, and connected MCP servers' instructions, each with a preview of the injected body (`ctrl+o` expands). Injected skill prompts carry the same label, and under `display.foldToolRows` each notice collapses to one `Inject: AGENTS.md ×2 · Skills` row. Records are journaled, so the notice survives transcript rebuilds.
@@ -16,9 +17,12 @@
 ### Changed
 
 - Rendered settled request notes (provider retries, long stream silences, and slow first tokens) as compact dim footer text without divider rules or warning icons, and packed note-only tool turns inline under `display.foldToolRows`.
+- Stopped appending a "Tool output expansion: enabled/disabled" status notice to the transcript when toggling tool output expansion.
+- Included TTSR rule injection notices and late LSP diagnostics in `display.toolActivity: concise`, rendering them as compact one-line activity rows that expand to their full notices on toggle.
 
 ### Fixed
 
+- Fixed replies disappearing when a settings-triggered transcript rebuild runs after generation stops but before the final reply is saved and displayed.
 - Fixed context injection notices appearing below model replies when a request starts before its prompt reaches the interface, including user-invoked skills.
 - Added missing Simplified Chinese translations for settings, model and agent pickers, command help, usage panels, and session notices.
 - Applied folded activity rows to IRC and background-job completion notices, restored Alt+J, and restored elapsed time while the model works.

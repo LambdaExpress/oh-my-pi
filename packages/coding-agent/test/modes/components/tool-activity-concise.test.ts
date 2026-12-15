@@ -1,12 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
+import type { Rule } from "@oh-my-pi/pi-coding-agent/capability/rule";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { activityClock } from "../../../src/ui/overlays/pickers/agent-hub-model";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
@@ -47,6 +49,29 @@ const text = (ctx: InteractiveModeContext) => renderTranscript(ctx).join("\n");
 const rowsWith = (ctx: InteractiveModeContext, needle: string) =>
 	renderTranscript(ctx).filter(row => row.includes(needle));
 const glyph = (status: "running" | "success" | "error") => currentTheme().symbols.symbol(`status.${status}`);
+
+function makeRule(name: string, content: string): Rule {
+	return {
+		name,
+		path: `/rules/${name}.md`,
+		content,
+		_source: { provider: "test", providerName: "Test", path: `/rules/${name}.md`, level: "project" },
+	};
+}
+
+function lateDiagnosticsMessage(
+	files: Array<{ path: string; summary: string; errored?: boolean; messages: string[] }>,
+	timestamp: number,
+): AgentMessage {
+	return {
+		role: "custom",
+		customType: LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
+		content: "diagnostics",
+		display: true,
+		timestamp,
+		details: { files },
+	};
+}
 
 async function send(controller: EventController, event: unknown): Promise<void> {
 	await controller.handleEvent(event as AgentSessionEvent);
@@ -224,5 +249,152 @@ describe("concise tool activity", () => {
 
 		ui.send({ ev: "toggle", sf: ui.sf, id: card.id, collapsed: true });
 		expect(ui.node("tool").p).toMatchObject({ collapsed: true, preview: "none" });
+	});
+
+	it("draws TTSR notices and late LSP diagnostics as packed concise rows that expand on Ctrl+O", async () => {
+		const diagAt = Date.UTC(2026, 10, 3, 13, 0, 15);
+		const warnAt = Date.UTC(2026, 10, 3, 13, 0, 20);
+		const { ctx, controller } = await streamed(listCall);
+		await start(controller, listCall);
+		await end(controller, listCall, LIST_OUTPUT);
+
+		ctx.presentMessage(
+			lateDiagnosticsMessage(
+				[
+					{
+						path: "src/a.ts",
+						summary: "2 error(s)",
+						errored: true,
+						messages: ["src/a.ts:1:1 error LATE-ERROR-LINE-1", "src/a.ts:2:1 error LATE-ERROR-LINE-2"],
+					},
+					{ path: "src/b.ts", summary: "1 warning(s)", messages: ["src/b.ts:3:1 warning LATE-WARN-LINE"] },
+				],
+				diagAt,
+			),
+		);
+		ctx.presentMessage(
+			lateDiagnosticsMessage(
+				[{ path: "src/c.ts", summary: "1 warning(s)", messages: ["src/c.ts:4:1 warning WARN-ONLY-LINE"] }],
+				warnAt,
+			),
+		);
+		await send(controller, {
+			type: "ttsr_triggered",
+			rules: [makeRule("ts-no-inline-cast", "First line of rule\nSECOND-LINE-MARKER\nTHIRD-LINE-MARKER")],
+		});
+
+		const rows = renderTranscript(ctx, 140);
+		const listIdx = rows.findIndex(row => row.includes("bash Listing files"));
+		expect(listIdx).toBeGreaterThanOrEqual(0);
+		expect(rows[listIdx + 1]).toBe(
+			`${activityClock(diagAt)} ${glyph("error")} diagnostics 2 files · 2 error(s), 1 warning(s)`,
+		);
+		expect(rows[listIdx + 2]).toBe(`${activityClock(warnAt)} ! diagnostics 1 files · 1 warning(s)`);
+		expect(rows[listIdx + 3]).toMatch(/^\d\d:\d\d:\d\d ! ttsr ts-no-inline-cast — First line of rule/);
+		const conciseText = rows.join("\n");
+		expect(conciseText).not.toContain("LATE-ERROR-LINE-1");
+		expect(conciseText).not.toContain("WARN-ONLY-LINE");
+		expect(conciseText).not.toContain("Injecting rule:");
+
+		// Consecutive TTSR triggers merge in place on the concise row.
+		await send(controller, {
+			type: "ttsr_triggered",
+			rules: [makeRule("ts-no-tiny-fn", "Inline tiny wrappers.")],
+		});
+		expect(rowsWith(ctx, "ttsr")).toEqual([
+			expect.stringContaining("! ttsr 2 rules · ts-no-inline-cast, ts-no-tiny-fn"),
+		]);
+
+		// Ctrl+O opens full notices and diagnostic trees; toggling back returns to concise rows.
+		ctx.toolOutputExpanded = true;
+		const expanded = text(ctx);
+		expect(expanded).toContain("LATE-ERROR-LINE-1");
+		expect(expanded).toContain("WARN-ONLY-LINE");
+		expect(expanded).toContain("Injecting 2 rules:");
+
+		ctx.toolOutputExpanded = false;
+		expect(text(ctx)).not.toContain("LATE-ERROR-LINE-1");
+		expect(rowsWith(ctx, "diagnostics")).toHaveLength(2);
+		expect(rowsWith(ctx, "ttsr")).toHaveLength(1);
+
+		// foldToolRows keeps priority over concise when both are active.
+		ctx.foldToolRows = true;
+		expect(rowsWith(ctx, "Late diagnostics:")).toHaveLength(2);
+		expect(rowsWith(ctx, "TTSR:")).toHaveLength(1);
+		ctx.foldToolRows = false;
+
+		// Mode switches redraw the same blocks reactively.
+		contextDisplay(ctx).toolActivity.set("detailed");
+		expect(text(ctx)).toContain("LATE-ERROR-LINE-1");
+		expect(text(ctx)).toContain("Injecting 2 rules:");
+		contextDisplay(ctx).toolActivity.set("hidden");
+		expect(text(ctx)).not.toContain("diagnostics");
+		expect(text(ctx)).not.toContain("ts-no-inline-cast");
+	});
+
+	it("sends Tern a collapsible concise row for late diagnostics that unfolds into the full card", async () => {
+		const ctx = context("concise");
+		await using ui = await nativeShell(ctx.shell);
+
+		const diagAt = Date.UTC(2026, 10, 3, 14, 5, 0);
+		ctx.presentMessage(
+			lateDiagnosticsMessage(
+				[
+					{
+						path: "src/a.ts",
+						summary: "1 error",
+						errored: true,
+						messages: ["src/a.ts:1:1 error NATIVE-DIAG-MARKER"],
+					},
+				],
+				diagAt,
+			),
+		);
+		const diagRow = ui.node("tool");
+		expect(diagRow.p).toMatchObject({
+			name: "diagnostics",
+			status: "error",
+			frame: "inline",
+			collapsed: true,
+			preview: "none",
+			target: "1 files · 1 error",
+		});
+		ui.send({ ev: "toggle", sf: ui.sf, id: diagRow.id, collapsed: false });
+		const diagCard = ui.node("card");
+		expect(diagCard.p).toMatchObject({ role: "omp.diagnostics.late", collapsed: false });
+		expect(JSON.stringify(ui.tree(diagCard.id))).toContain("NATIVE-DIAG-MARKER");
+		ui.send({ ev: "toggle", sf: ui.sf, id: diagCard.id, collapsed: true });
+		expect(ui.node("tool").p).toMatchObject({ name: "diagnostics", collapsed: true, preview: "none" });
+	});
+
+	it("sends Tern a collapsible concise row for TTSR that unfolds into the full notice", async () => {
+		const ctx = context("concise");
+		const controller = new EventController(ctx);
+		await using ui = await nativeShell(ctx.shell);
+
+		await send(controller, {
+			type: "ttsr_triggered",
+			rules: [makeRule("ts-no-inline-cast", "NATIVE-TTSR-BODY")],
+		});
+		const ttsrRow = ui.node("tool");
+		expect(ttsrRow.p).toMatchObject({
+			name: "ttsr",
+			status: "done",
+			tone: "warning",
+			frame: "inline",
+			collapsed: true,
+			preview: "none",
+			target: "ts-no-inline-cast — NATIVE-TTSR-BODY",
+		});
+		ui.send({ ev: "toggle", sf: ui.sf, id: ttsrRow.id, collapsed: false });
+		const ttsrSection = ui.node("section");
+		expect(ttsrSection.p).toMatchObject({ role: "omp.notice.ttsr", collapsed: false });
+		expect(JSON.stringify(ui.tree(ttsrSection.id))).toContain("NATIVE-TTSR-BODY");
+		ui.send({ ev: "toggle", sf: ui.sf, id: ttsrSection.id, collapsed: true });
+		expect(ui.node("tool").p).toMatchObject({
+			name: "ttsr",
+			collapsed: true,
+			preview: "none",
+		});
 	});
 });

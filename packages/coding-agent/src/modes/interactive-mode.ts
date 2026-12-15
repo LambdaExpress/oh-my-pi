@@ -327,6 +327,7 @@ import {
 	askTimeoutMs,
 	cfgAutocompleteMaxVisible,
 	cfgComposerPredictionAlternatives,
+	cfgComposerPredictionDisabledProviders,
 	cfgComposerPredictions,
 	cfgComposerShape,
 	cfgComposerTokenRate,
@@ -348,8 +349,10 @@ import {
 	cfgGitEnabled,
 	cfgLoopConditionTimeoutMs,
 	cfgLoopMode,
+	cfgRecapDisabledProviders,
 	cfgRecapEnabled,
 	cfgRecapIdleSeconds,
+	matchesDisabledProviderSelector,
 	cfgShowHardwareCursor,
 	cfgSpellingAutocomplete,
 	cfgSpellingAutocorrect,
@@ -545,8 +548,10 @@ const cfgLiveUiSettings = combine({
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
 	"recap.enabled": cfgRecapEnabled,
 	"recap.idleSeconds": cfgRecapIdleSeconds,
+	"recap.disabledProviders": cfgRecapDisabledProviders,
 	"composer.predictions": cfgComposerPredictions,
 	"composer.predictionAlternatives": cfgComposerPredictionAlternatives,
+	"composer.predictionDisabledProviders": cfgComposerPredictionDisabledProviders,
 	"compaction.enabled": cfgCompactionEnabled,
 	"compaction.methodOrder": cfgCompactionMethodOrder,
 	"display.toolActivity": cfgDisplayToolActivity,
@@ -2735,7 +2740,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventBusUnsubscribers.push(
 			this.session.subscribe(event => {
 				this.#followTrayMain(event);
-				if (event.type === "model_changed") this.session.prewarmModelConnection();
+				if (event.type === "model_changed") {
+					this.session.prewarmModelConnection();
+					if (
+						matchesDisabledProviderSelector(
+							this.viewSession.model,
+							cfgComposerPredictionDisabledProviders.get(this.settings),
+						)
+					) {
+						this.#eventController.composerPrediction.cancel();
+					}
+				}
 				if (event.type === "config_warnings_changed") this.#syncHeaderExtras();
 				// A terminal provider failure is not a loop yield: resubmitting would only append turns.
 				if (event.type === "agent_end") {
@@ -3819,6 +3834,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		const composerPrediction = this.#eventController.composerPrediction;
 		if (
 			(any("composer.predictions") && !next["composer.predictions"]) ||
+			(any("composer.predictionDisabledProviders") &&
+				matchesDisabledProviderSelector(this.viewSession.model, next["composer.predictionDisabledProviders"])) ||
 			// Alternatives already offered would keep their list until the next turn.
 			(any("composer.predictionAlternatives") &&
 				!next["composer.predictionAlternatives"] &&
@@ -4226,9 +4243,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		const transcript = this.shell.transcript;
 		const live = new Set<TranscriptBlock>();
 		const livePendingTools = new Map<string, PendingTool>();
-		if (this.viewSession?.isStreaming) {
-			if (this.streaming) live.add(this.streaming.block);
+		const context = this.viewSession.buildTranscriptSessionContext({
+			collapseCompactedHistory: shouldCollapseCompactedHistoryForDisplay(
+				cfgDisplayCollapseCompacted.get(this.settings),
+				cfgDisplayCollapseCompletedRuns.get(this.settings),
+			),
+		});
+		// Engine finality can precede message persistence and the UI's queued message_end.
+		// Until replay has that reply, its live block remains the sole display owner.
+		const streaming = this.streaming;
+		const streamingMessage = this.streamingMessage;
+		const liveAssistant =
+			streaming &&
+			streamingMessage &&
+			!context.messages.some(message => isSameTranscriptMessage(message, streamingMessage));
+		if (liveAssistant) {
+			live.add(streaming.block);
 			for (const segment of this.#eventController.liveAssistantSegments()) live.add(segment.block);
+		}
+		if (this.viewSession.isStreaming || liveAssistant) {
 			for (const reply of this.#eventController.liveToolReplies()) live.add(reply.block);
 			for (const [id, tool] of this.pendingTools) {
 				livePendingTools.set(id, tool);
@@ -4238,12 +4271,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		for (const tool of this.#eventController.takeDisplaceableComponents()) {
 			tool.seal();
 		}
-		const context = this.viewSession.buildTranscriptSessionContext({
-			collapseCompactedHistory: shouldCollapseCompactedHistoryForDisplay(
-				cfgDisplayCollapseCompacted.get(this.settings),
-				cfgDisplayCollapseCompletedRuns.get(this.settings),
-			),
-		});
 		const detectedMessage =
 			options.detectMessage !== undefined &&
 			context.messages.some(message => isSameTranscriptMessage(message, options.detectMessage!));

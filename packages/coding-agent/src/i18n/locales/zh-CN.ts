@@ -8717,7 +8717,6 @@ export const zhCN: Record<string, string> = {
 		"允许连续重复而不触发跨轮次循环保护的工具名，包括通过 bash 作为命令运行的工具（例如 mcp__peers_wait）",
 	"Tool output above this size is saved as an artifact; tail is kept inline":
 		"超过此大小的工具输出会保存为产物；尾部保留内联显示",
-	"Tool output expansion: {state}": "工具输出展开：{state}",
 	"Tool results: saves {saved}": "工具结果：节省 {saved}",
 	"Tool results: {state}": "工具结果：{state}",
 	"Tool rows: {state}": "工具行：{state}",

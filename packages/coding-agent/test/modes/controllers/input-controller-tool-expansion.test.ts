@@ -5,13 +5,24 @@ import { cfgDisplayToolActivity } from "@oh-my-pi/pi-coding-agent/modes/settings
 import { createInputContext } from "../../helpers/tcodingagen16";
 
 describe("InputController tool output expansion", () => {
-	it.each([
-		["flips the reactive expansion flag", "detailed", true],
-		["does not expand hidden tool activity", "hidden", false],
-	] as const)("%s", (_name, toolActivity, expanded) => {
-		const { ctx } = createInputContext({ ctx: { toolActivity, toolOutputExpanded: false } });
+	it("flips the reactive expansion flag without emitting a status notice", () => {
+		const { ctx } = createInputContext({ ctx: { toolActivity: "detailed", toolOutputExpanded: false } });
+		const controller = new InputController(ctx);
+
+		controller.toggleToolOutputExpansion();
+		expect(ctx.toolOutputExpanded).toBe(true);
+		expect(ctx.showStatus).not.toHaveBeenCalled();
+
+		controller.toggleToolOutputExpansion();
+		expect(ctx.toolOutputExpanded).toBe(false);
+		expect(ctx.showStatus).not.toHaveBeenCalled();
+	});
+
+	it("does not expand hidden tool activity and explains how to show it", () => {
+		const { ctx } = createInputContext({ ctx: { toolActivity: "hidden", toolOutputExpanded: false } });
 		new InputController(ctx).toggleToolOutputExpansion();
-		expect(ctx.toolOutputExpanded).toBe(expanded);
+		expect(ctx.toolOutputExpanded).toBe(false);
+		expect(ctx.showStatus).toHaveBeenCalledTimes(1);
 	});
 });
 

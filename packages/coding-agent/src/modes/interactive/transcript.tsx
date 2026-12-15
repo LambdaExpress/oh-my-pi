@@ -40,7 +40,11 @@ import type {
 import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
 import type { RequestTrace } from "../../session/request-trace";
-import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
+import {
+	type BashExecutionMessage,
+	LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE,
+	type PythonExecutionMessage,
+} from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
 import { isReplyWrite, replyDisplayMessage } from "../../session/transcript/reply-write";
 import { messageBlock, readTranscriptPresentation } from "../../session/transcript/transcript-presentation";
@@ -464,11 +468,20 @@ export class TranscriptPresenter {
 		if (face.reaction) this.#reactionTarget = face.reaction;
 		const presented = face.presented;
 		const packed = signal(false);
+		const concise = signal(false);
 		const factory = presented
 			? () => {
 					const fold = cardExpansion(display.toolOutputExpanded);
 					const presentation = computed(() => this.presentationOf(messageBlock(presented)));
 					this.#watchPresentation(() => block, presentation);
+					const isConcise = () =>
+						presented.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE &&
+						presentation() === undefined &&
+						display.toolActivity() === "concise";
+					effect(() => {
+						const value = isConcise() && !fold.expanded();
+						untrack(() => concise.set(value));
+					});
 					return (
 						<PresentedBlockNode
 							block={() => messageBlock(presented)}
@@ -478,13 +491,17 @@ export class TranscriptPresenter {
 							activityVisible={() => display.toolActivity() !== "hidden"}
 							packed={packed}
 						>
-							{face.face({ expanded: fold.expanded, onToggle: expanded => fold.toggle(!expanded) })}
+							{face.face({
+								expanded: fold.expanded,
+								onToggle: expanded => fold.toggle(!expanded),
+								concise: isConcise,
+							})}
 						</PresentedBlockNode>
 					);
 				}
 			: face.face;
 		const own = face.compact;
-		const compact = presented ? (own ? () => packed() || own() : packed) : own;
+		const compact = presented ? (own ? () => packed() || concise() || own() : () => packed() || concise()) : own;
 		const block = this.#mount(factory, {
 			before: options?.before,
 			prompt: message.role === "user" && !message.synthetic && !message.parentIrc,
@@ -504,14 +521,23 @@ export class TranscriptPresenter {
 	 */
 	presentEvent(event: Accessor<TranscriptEvent>): TranscriptBlock {
 		const { display } = this.#host;
-		const id = `${untrack(event).type}:${++nextEventId}`;
+		const first = untrack(event);
+		const id = `${first.type}:${++nextEventId}`;
+		const timestamp = Date.now();
 		const presented = computed((): PresentedTranscriptBlock => ({ type: "event", id, event: event() }));
 		const packed = signal(false);
+		const concise = signal(false);
 		const factory = () => {
 			const fold = cardExpansion(display.toolOutputExpanded);
 			const presentation = computed(() => this.presentationOf(presented()));
 			this.#watchPresentation(() => block, presentation);
 			const visible = () => display.toolActivity() !== "hidden";
+			const isConcise = () =>
+				first.type === "ttsr_triggered" && presentation() === undefined && display.toolActivity() === "concise";
+			effect(() => {
+				const value = isConcise() && !fold.expanded();
+				untrack(() => concise.set(value));
+			});
 			return (
 				<PresentedBlockNode
 					block={presented}
@@ -521,12 +547,12 @@ export class TranscriptPresenter {
 					activityVisible={visible}
 					packed={packed}
 				>
-					{eventFace(event, fold, visible, display.foldToolRows)}
+					{eventFace(event, fold, visible, display.foldToolRows, isConcise, timestamp)}
 				</PresentedBlockNode>
 			);
 		};
 		const block = this.#mount(factory, {
-			compact: () => packed() || (display.foldToolRows() && !display.toolOutputExpanded()),
+			compact: () => packed() || concise() || (display.foldToolRows() && !display.toolOutputExpanded()),
 		});
 		this.#settle(block);
 		return block;
@@ -974,6 +1000,8 @@ function eventFace(
 	fold: { readonly expanded: Accessor<boolean>; readonly toggle: (collapsed: boolean) => void },
 	visible: Accessor<boolean>,
 	rowsFolded: Accessor<boolean>,
+	concise: Accessor<boolean>,
+	timestamp: number,
 ): JSXNode {
 	const first = untrack(event);
 	if (first.type === "todo_reminder")
@@ -994,8 +1022,10 @@ function eventFace(
 	return (
 		<TtsrNotice
 			rules={rules}
+			timestamp={timestamp}
 			expanded={fold.expanded}
 			rowsFolded={rowsFolded}
+			concise={concise}
 			onToggle={expanded => fold.toggle(!expanded)}
 			visible={visible}
 		/>

@@ -30,6 +30,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	await fs.rm(tempDirectory, { recursive: true, force: true });
 });
 
@@ -108,11 +109,12 @@ function createContext(options: ContextOptions = {}) {
 			options.activeProfile === null ? undefined : (options.activeProfile ?? "active-profile"),
 		argv: () => options.argv ?? ["--model", "provider/model", "prompt text"],
 	});
-	/** The launched command split at the CLI entry into env args and app args. */
+	/** The launched request split into command, scope env overrides, and app args after the CLI entry. */
 	const launched = () => {
-		const command = launchTerminal.mock.calls[0]?.[0].command ?? [];
+		const request = launchTerminal.mock.calls[0]?.[0];
+		const command = request?.command ?? [];
 		const entry = command.indexOf("omp-entry");
-		return { command, env: command.slice(0, entry), app: command.slice(entry + 1) };
+		return { request, command, env: request?.env, app: entry === -1 ? [] : command.slice(entry + 1) };
 	};
 	/** Neither flushed nor launched. */
 	const expectNothingLaunched = () => {
@@ -203,15 +205,13 @@ describe("/fork terminal placement", () => {
 		expect(ctx.showHookConfirm).not.toHaveBeenCalled();
 		expect(flush.mock.invocationCallOrder[0]).toBeLessThan(launchTerminal.mock.invocationCallOrder[0]!);
 		expect(launchTerminal.mock.calls[0]?.[0]).toMatchObject({ multiplexer: "tmux", placement: "pane" });
-		const { env, app } = launched();
-		expect(env[0]).toBe("env");
-		for (const assignment of [
-			"PI_CODING_AGENT_DIR=/user/agent",
-			"OMP_PROFILE=active-profile",
-			"PI_PROFILE=active-profile",
-		]) {
-			expect(env).toContain(assignment);
-		}
+		const { command, env, app } = launched();
+		expect(command[0]).toBe("omp-entry");
+		expect(env).toMatchObject({
+			PI_CODING_AGENT_DIR: "/user/agent",
+			OMP_PROFILE: "active-profile",
+			PI_PROFILE: "active-profile",
+		});
 		expect(app).toEqual([
 			"--profile",
 			"active-profile",
@@ -255,20 +255,128 @@ describe("/fork terminal placement", () => {
 
 	it("unsets scope variables the parent lacks instead of exporting them empty", async () => {
 		const sessionsDir = path.join(tempDirectory, "env sessions");
-		const { controller, launched } = createContext({
-			activeProfile: null,
-			environment: () =>
-				({ TMUX: "server,1,0", TMUX_PANE: "%1", PI_CODING_AGENT_SESSION_DIR: sessionsDir }) as NodeJS.ProcessEnv,
+		const cliCalls: string[][] = [];
+		const environment = () =>
+			({ TMUX: "server,1,0", TMUX_PANE: "%1", PI_CODING_AGENT_SESSION_DIR: sessionsDir }) as NodeJS.ProcessEnv;
+		const { ctx } = createContext({ activeProfile: null, environment });
+		const controller = new CommandController(ctx, {
+			environment,
+			launchTerminal: createTerminalLauncher({
+				environment,
+				platform: "linux",
+				runCli: async argv => {
+					cliCalls.push([...argv]);
+					return { stdout: "%2\n", exitCode: 0 };
+				},
+			}),
+			resolveCliEntryCmd: () => ["omp-entry"],
+			getActiveProfile: () => undefined,
+			argv: () => [],
 		});
 		await controller.handleForkCommand("pane");
-		const { env } = launched();
+		expect(cliCalls).toHaveLength(1);
+		const command = cliCalls[0]!.slice(cliCalls[0]!.indexOf("--") + 1);
+		const envArgs = command.slice(0, command.indexOf("omp-entry"));
+		expect(envArgs[0]).toBe("env");
 		for (const name of ["XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "OMP_PROFILE", "PI_PROFILE"]) {
-			expect(env[env.indexOf(name) - 1]).toBe("-u");
-			expect(env.some(arg => arg.startsWith(`${name}=`))).toBe(false);
+			expect(envArgs[envArgs.indexOf(name) - 1]).toBe("-u");
+			expect(envArgs.some(arg => arg.startsWith(`${name}=`))).toBe(false);
 		}
-		expect(env).toContain(`PI_CODING_AGENT_SESSION_DIR=${sessionsDir}`);
+		expect(envArgs).toContain(`PI_CODING_AGENT_SESSION_DIR=${sessionsDir}`);
 		// `env` rejects `-u` after the first assignment.
-		expect(env.lastIndexOf("-u")).toBeLessThan(env.findIndex(arg => arg.includes("=")));
+		expect(envArgs.lastIndexOf("-u")).toBeLessThan(envArgs.findIndex(arg => arg.includes("=")));
+	});
+
+	it("launches Windows Herdr forks directly without a POSIX env wrapper", async () => {
+		vi.spyOn(os, "tmpdir").mockReturnValue(tempDirectory);
+		const cwd = path.join(tempDirectory, "workspace");
+		const agentDir = path.join(tempDirectory, "agent dir");
+		const sessionsDir = path.join(tempDirectory, "sessions dir");
+		const recorder = path.join(tempDirectory, "recorder.js");
+		await fs.mkdir(cwd, { recursive: true });
+		await Bun.write(
+			recorder,
+			`process.stdout.write(JSON.stringify({
+				argv: process.argv.slice(2),
+				agentDir: process.env.PI_CODING_AGENT_DIR ?? null,
+				sessionsDir: process.env.PI_CODING_AGENT_SESSION_DIR ?? null,
+				profile: process.env.OMP_PROFILE ?? null,
+				xdgData: process.env.XDG_DATA_HOME ?? null,
+			}) + "\\n");`,
+		);
+		const environment = () =>
+			({
+				HERDR_ENV: "1",
+				HERDR_PANE_ID: "w1:p1",
+				PI_CODING_AGENT_SESSION_DIR: sessionsDir,
+			}) as NodeJS.ProcessEnv;
+		const { ctx } = createContext({ activeProfile: null, agentDir, cwd, environment });
+		let typed = "";
+		const controller = new CommandController(ctx, {
+			environment,
+			launchTerminal: createTerminalLauncher({
+				environment,
+				platform: "win32",
+				runCli: async argv => {
+					if (argv[1] === "pane" && argv[2] === "split") {
+						return { stdout: '{"result":{"pane":{"pane_id":"w1:p2"}}}', exitCode: 0 };
+					}
+					if (argv[1] === "pane" && argv[2] === "run") {
+						typed = argv[4]!;
+						return { stdout: "", exitCode: 0 };
+					}
+					throw new Error(`unexpected CLI call: ${argv.join(" ")}`);
+				},
+			}),
+			resolveCliEntryCmd: () => [process.execPath, recorder],
+			getActiveProfile: () => undefined,
+			argv: () => [],
+		});
+		await controller.handleForkCommand("pane");
+		expect(ctx.showError).not.toHaveBeenCalled();
+		expect(typed).toMatch(/^powershell\.exe /);
+
+		const scriptDir = (await fs.readdir(tempDirectory)).find(entry => entry.startsWith("omp-herdr-"));
+		expect(scriptDir).toBeDefined();
+		const scriptSource = await Bun.file(path.join(tempDirectory, scriptDir!, "launch.ps1")).text();
+		const payloadMatch = /FromBase64String\('([^']+)'\)/.exec(scriptSource);
+		expect(payloadMatch).not.toBeNull();
+		const payload = JSON.parse(Buffer.from(payloadMatch![1]!, "base64").toString("utf8")) as {
+			executable: string;
+			env: Array<{ name: string; value: string | null }>;
+		};
+		expect(payload.executable).toBe(process.execPath);
+		expect(payload.env).toContainEqual({ name: "PI_CODING_AGENT_DIR", value: agentDir });
+		expect(payload.env).toContainEqual({ name: "PI_CODING_AGENT_SESSION_DIR", value: sessionsDir });
+		expect(payload.env).toContainEqual({ name: "OMP_PROFILE", value: null });
+		expect(payload.env).toContainEqual({ name: "XDG_DATA_HOME", value: null });
+
+		if (process.platform === "win32") {
+			const child = Bun.spawn(typed.split(" "), {
+				cwd,
+				env: { ...process.env, OMP_PROFILE: "stale-server-profile", XDG_DATA_HOME: "stale-xdg" },
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			const [exitCode, stdout, stderr] = await Promise.all([
+				child.exited,
+				new Response(child.stdout).text(),
+				new Response(child.stderr).text(),
+			]);
+			expect(exitCode, `${stdout}\n${stderr}`).toBe(0);
+			const recorded = JSON.parse(stdout) as {
+				argv: string[];
+				agentDir: string | null;
+				sessionsDir: string | null;
+				profile: string | null;
+				xdgData: string | null;
+			};
+			expect(recorded.agentDir).toBe(agentDir);
+			expect(recorded.sessionsDir).toBe(sessionsDir);
+			expect(recorded.profile).toBeNull();
+			expect(recorded.xdgData).toBeNull();
+			expect(recorded.argv.slice(-2)).toEqual(["--fork", path.resolve(sourceSessionFile)]);
+		}
 	});
 
 	it("replaces stale profile and session-source arguments with current values", async () => {
@@ -327,16 +435,17 @@ describe("/fork terminal placement", () => {
 		});
 		await controller.handleForkCommand("pane");
 
-		const { command, app } = launched();
-		for (const assignment of [
-			`PI_CODING_AGENT_DIR=${dirs["custom agent"]}`,
-			`PI_CONFIG_FILES=${configFiles}`,
-			`XDG_DATA_HOME=${dirs["xdg data"]}`,
-			`XDG_STATE_HOME=${dirs["xdg state"]}`,
-			`XDG_CACHE_HOME=${dirs["xdg cache"]}`,
-		]) {
-			expect(command).toContain(assignment);
-		}
+		const { request, command, env, app } = launched();
+		expect(env).toMatchObject({
+			PI_CODING_AGENT_DIR: dirs["custom agent"],
+			PI_CONFIG_FILES: configFiles,
+			XDG_DATA_HOME: dirs["xdg data"],
+			XDG_STATE_HOME: dirs["xdg state"],
+			XDG_CACHE_HOME: dirs["xdg cache"],
+			OMP_PROFILE: undefined,
+			PI_PROFILE: undefined,
+		});
+		const serialized = JSON.stringify(request);
 		for (const stale of [
 			"/stale/server/agent",
 			"stale-server-profile",
@@ -344,7 +453,7 @@ describe("/fork terminal placement", () => {
 			"old-provider",
 			"old-provider/model-a",
 		]) {
-			expect(command).not.toContain(stale);
+			expect(serialized).not.toContain(stale);
 		}
 		expect(flagValue(app, "--model")).toBe("current-provider/model-b");
 		expect(command.slice(-2)).toEqual(["--fork", path.resolve(sourceSessionFile)]);
@@ -379,11 +488,10 @@ describe("/fork terminal placement", () => {
 		await controller.handleForkCommand("pane");
 
 		expect(launchTerminal.mock.calls[0]?.[0].cwd).toBe(newCwd);
-		const { command, app } = launched();
-		const configFilesEnv = command.find(arg => arg.startsWith("PI_CONFIG_FILES="));
-		expect(configFilesEnv?.slice("PI_CONFIG_FILES=".length).split(path.delimiter)).toContain(overlayPath);
-		expect(configFilesEnv).not.toContain(staleConfigPath);
-		expect(command.join("\0")).not.toContain(secret);
+		const { request, env, app } = launched();
+		expect(env?.PI_CONFIG_FILES?.split(path.delimiter)).toContain(overlayPath);
+		expect(env?.PI_CONFIG_FILES).not.toContain(staleConfigPath);
+		expect(JSON.stringify(request)).not.toContain(secret);
 		for (const stale of ["--cwd", oldCwd, "--config", "./stale-startup-overlay.yml", "low"])
 			expect(app).not.toContain(stale);
 		expect(flagValue(app, "--thinking")).toBe("auto");

@@ -11,7 +11,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { combine } from "../config/registry";
-import { cfgRecap } from "../modes/settings";
+import { cfgRecap, matchesDisabledProviderSelector } from "../modes/settings";
 import idleRecapPrompt from "../prompts/system/recap-user.md" with { type: "text" };
 import { nextActionableTask } from "../tools/todo";
 import type { AgentSession } from "./agent-session";
@@ -139,6 +139,9 @@ export class IdleMaintenance {
 				this.#pending = { recap: priorMessageWasGenerated(event.messages), compaction: true };
 				this.#schedule();
 				break;
+			case "model_changed":
+				this.refresh();
+				break;
 		}
 	}
 
@@ -165,8 +168,13 @@ export class IdleMaintenance {
 		return isSessionSettled(this.#session, this.#options.scheduledTurn);
 	}
 
+	#isRecapEnabledForModel(): boolean {
+		const recap = cfgRecap.get(this.#session.settings);
+		return recap.enabled && !matchesDisabledProviderSelector(this.#session.model, recap.disabledProviders);
+	}
+
 	#recapWanted(): boolean {
-		return cfgRecap.get(this.#session.settings).enabled && !this.#isBlocked() && this.#isSettled();
+		return this.#isRecapEnabledForModel() && !this.#isBlocked() && this.#isSettled();
 	}
 
 	#contextTokens(): number {
@@ -205,7 +213,7 @@ export class IdleMaintenance {
 	#armRecap(): void {
 		if (!this.#pending?.recap || this.#recapRun) return;
 		const recap = cfgRecap.get(this.#session.settings);
-		if (!recap.enabled) return;
+		if (!recap.enabled || matchesDisabledProviderSelector(this.#session.model, recap.disabledProviders)) return;
 		const seconds = Math.max(RECAP_MIN_SECONDS, Math.min(RECAP_MAX_SECONDS, recap.idleSeconds));
 		this.#recapTimer = setTimeout(() => this.#onRecapDue(), seconds * 1000);
 		this.#recapTimer.unref?.();
@@ -259,7 +267,7 @@ export class IdleMaintenance {
 
 	#onRecapDue(): void {
 		this.#recapTimer = undefined;
-		if (!this.#pending?.recap || this.#recapRun) return;
+		if (!this.#pending?.recap || this.#recapRun || !this.#isRecapEnabledForModel()) return;
 		if (this.#isBlocked()) return;
 		if (!this.#isSettled()) {
 			this.#schedule();
@@ -281,6 +289,7 @@ export class IdleMaintenance {
 		const run = new AbortController();
 		this.#recapRun = run;
 		try {
+			if (!this.#isRecapEnabledForModel()) return;
 			if (!session.model || !priorMessageWasGenerated(session.messages)) {
 				this.#complete(pending, "recap");
 				return;

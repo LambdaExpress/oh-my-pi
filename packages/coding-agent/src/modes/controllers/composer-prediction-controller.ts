@@ -10,7 +10,13 @@ import type { AgentViewSession } from "../../session/agent-session-handle";
 import { COMPLETION_TEXT_MAX_CHARS, completionRecord } from "../../session/model-usage-journal";
 import { isAdvisorCard } from "../../session/transcript/advisor-cards";
 import { shouldDisableReasoning, takesPerMessageEffort } from "../../thinking/levels";
-import { cfgComposerPredictionAlternatives, cfgComposerPredictionTimeoutMs, cfgComposerPredictions } from "../settings";
+import {
+	cfgComposerPredictionAlternatives,
+	cfgComposerPredictionDisabledProviders,
+	cfgComposerPredictions,
+	cfgComposerPredictionTimeoutMs,
+	matchesDisabledProviderSelector,
+} from "../settings";
 import type { InteractiveModeContext } from "../types";
 import {
 	type PredictionOutcome,
@@ -185,6 +191,11 @@ export class ComposerPredictionController {
 		this.cancel();
 		if (!cfgComposerPredictions.get(this.#ctx.settings) || this.#ctx.focusedAgentId !== undefined) return;
 		const session = this.#ctx.viewSession;
+		if (
+			matchesDisabledProviderSelector(session.model, cfgComposerPredictionDisabledProviders.get(this.#ctx.settings))
+		) {
+			return;
+		}
 		if (session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
 		const branch = session.sessionManager.getBranch();
 		for (let index = branch.length - 1; index >= 0; index--) {
@@ -259,7 +270,15 @@ export class ComposerPredictionController {
 		// prediction), and a compaction would rewrite the history the prediction reads: skip the
 		// billed request either way.
 		const model = session.model;
-		if (!model || session.isStreaming || session.isCompacting || this.#ctx.composer.text()) return;
+		if (
+			!model ||
+			matchesDisabledProviderSelector(model, cfgComposerPredictionDisabledProviders.get(this.#ctx.settings)) ||
+			session.isStreaming ||
+			session.isCompacting ||
+			this.#ctx.composer.text()
+		) {
+			return;
+		}
 		const abort = new AbortController();
 		this.#abort = abort;
 		const source: PredictionSource = {
@@ -431,6 +450,10 @@ export class ComposerPredictionController {
 		const session = source.session;
 		if (
 			this.#ctx.viewSession !== session ||
+			matchesDisabledProviderSelector(
+				session.model,
+				cfgComposerPredictionDisabledProviders.get(this.#ctx.settings),
+			) ||
 			session.sessionManager.getSessionId() !== source.sessionId ||
 			predictionAnchor(session) !== source.lastMessage
 		) {

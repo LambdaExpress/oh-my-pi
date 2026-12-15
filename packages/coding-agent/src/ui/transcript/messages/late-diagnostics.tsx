@@ -15,7 +15,7 @@ import type { LateDiagnosticsFile } from "../../../session/transcript/late-diagn
 import type { FileDiagnostics } from "../../tools/file-common";
 import { cardExpansion } from "../expansion";
 import { t } from "../../../i18n";
-import { FoldedActivity } from "./notices";
+import { ConciseActivity, FoldedActivity } from "./notices";
 
 /** Diagnostics the collapsed card shows. */
 const COLLAPSED_DIAGNOSTICS = 5;
@@ -36,29 +36,57 @@ export function lateDiagnostics(files: readonly LateDiagnosticsFile[]): FileDiag
 /** Late diagnostics of `files`. */
 export function LateDiagnostics(props: {
 	files: readonly LateDiagnosticsFile[];
+	timestamp?: number;
 	expanded: Reactive<boolean>;
 	rowsFolded?: Reactive<boolean>;
+	concise?: Reactive<boolean>;
 	visible?: Reactive<boolean>;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
 	const report = lateDiagnostics(props.files);
 	const errored = report?.errored === true;
+	const timestamp = props.timestamp ?? Date.now();
+	const detail = `${t("{count} files", { count: props.files.length })}${report?.summary ? ` · ${report.summary}` : ""}`;
 	const icon = currentTheme().symbols.icon(errored ? "status.error" : "status.warning");
 	const head: TspSpan[] = [
 		{ t: `${icon} `, s: errored ? "error" : "warning" },
 		{ t: "Late diagnostics", s: "toolTitle" },
 	];
 	if (report?.summary) head.push({ t: ` (${stripEscapes(report.summary)})`, s: "dim" });
-	return () =>
-		props.rowsFolded !== undefined && read(props.rowsFolded) && !expanded() ? (
-			<FoldedActivity
-				label="Late diagnostics"
-				detail={`${t("{count} files", { count: props.files.length })}${report?.summary ? ` · ${report.summary}` : ""}`}
-				tone={errored ? "error" : "warning"}
-				visible={props.visible}
-			/>
-		) : (
+	const compactMode = (): "folded" | "concise" | undefined => {
+		if (props.rowsFolded !== undefined && read(props.rowsFolded)) return "folded";
+		if (props.concise !== undefined && read(props.concise)) return "concise";
+		return undefined;
+	};
+	return () => {
+		const mode = compactMode();
+		if (mode === "folded" && !expanded()) {
+			return (
+				<FoldedActivity
+					label="Late diagnostics"
+					detail={detail}
+					tone={errored ? "error" : "warning"}
+					visible={props.visible}
+				/>
+			);
+		}
+		if (mode === "concise" && !expanded()) {
+			return (
+				<ConciseActivity
+					name="diagnostics"
+					title="Late diagnostics"
+					status={errored ? "error" : "done"}
+					tone={errored ? "error" : "warning"}
+					glyph={errored ? { symbol: "status.error", color: "error" } : { text: "!", color: "warning" }}
+					timestamp={timestamp}
+					summary={detail}
+					visible={props.visible}
+					onToggle={toggle}
+				/>
+			);
+		}
+		return (
 			<card
 				role="omp.diagnostics.late"
 				tone={errored ? "error" : "warning"}
@@ -75,4 +103,5 @@ export function LateDiagnostics(props: {
 				))}
 			</card>
 		);
+	};
 }

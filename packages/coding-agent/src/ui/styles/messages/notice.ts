@@ -18,8 +18,9 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { stack } from "@oh-my-pi/pi-tui/term/painters/layout";
-import { padTo, replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { padTo, replaceTabs, truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { terminalPaddingX } from "../terminal-padding";
+import { type HubRecentLine, recentActivityRow } from "../pickers/agent-hub";
 import type { NoticeBox, StatusRow } from "../../transcript/messages/notices";
 import { fillRow, paddedText, propsOf, termOf } from "./fill";
 
@@ -118,6 +119,12 @@ function paintNoticeBox(node: UiNode, cx: PaintContext): Block {
 	return { rows: noticeBoxRows(cx, termOf<BoxTerm>(node)) };
 }
 
+function paintConciseActivity(node: UiNode, cx: PaintContext): Block {
+	const line = termOf<{ activityLine?: HubRecentLine }>(node).activityLine;
+	if (!line || cx.height === 0) return EMPTY_BLOCK;
+	return { rows: [truncate(recentActivityRow(cx.theme, line, cx.width), cx.width)] };
+}
+
 defineRolePainter("row", "omp.notice", paintNoticeRow, { prefix: true });
 defineRolePainter("col", "omp.status-block", paintStatusBlock);
 defineRolePainter("toast", "omp.toast.status", paintStatusToast);
@@ -128,3 +135,4 @@ defineRolePainter("text", "omp.tool.elided", paintElided);
 defineRolePainter("card", "omp.notice", paintNoticeBox, { prefix: true });
 defineRolePainter("section", "omp.notice", paintNoticeBox, { prefix: true });
 defineRolePainter("checklist", "omp.notice", paintNoticeBox, { prefix: true });
+defineRolePainter("tool", "omp.activity.concise", paintConciseActivity);
