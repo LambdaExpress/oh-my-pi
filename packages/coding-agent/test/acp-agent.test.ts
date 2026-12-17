@@ -31,7 +31,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { type AcpSessionFactory, createAcpConnection } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import {
 	type CustomMessage,
 	SILENT_ABORT_MARKER,
@@ -2439,6 +2439,7 @@ describe("ACP agent", () => {
 			},
 		});
 		const finish = holdPromptStreaming(session);
+		harness.agent.setCancelCleanupTimeoutForTesting(20);
 		const turn = promptText(harness, sessionId, "run suppressed and completed tools");
 		try {
 			await finish.started;
@@ -2498,8 +2499,8 @@ describe("ACP agent", () => {
 	function blockIdle(session: AgentSession) {
 		const blocked = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
-		acpSessionFixture(session).waitSpy.mockImplementation(async () => {
-			await AgentSession.prototype.waitForRunEnd.call(session);
+		spyOn(session, "waitForIdle").mockImplementation(async () => {
+			await AgentSession.prototype.waitForIdle.call(session);
 			blocked.resolve();
 			await release.promise;
 		});
@@ -2620,6 +2621,7 @@ describe("ACP agent", () => {
 		});
 		const { mock } = acpSessionFixture(session);
 		mock.push({ content: ["Final answer."] });
+		harness.agent.setCancelCleanupTimeoutForTesting(20);
 		const turn = promptText(harness, sessionId, "Finish this turn");
 		try {
 			await blocked.promise;

@@ -665,9 +665,9 @@ describe("retry transcript folding", () => {
 		const retriedRead = session.agent.state.messages.findLast(
 			(message): message is ToolResultMessage => message.role === "toolResult" && message.toolCallId === "after-f5",
 		);
-		expect(retriedRead?.content.some(content => content.type === "text" && content.text.includes("SECOND_FILE_CONTENT"))).toBe(
-			true,
-		);
+		expect(
+			retriedRead?.content.some(content => content.type === "text" && content.text.includes("SECOND_FILE_CONTENT")),
+		).toBe(true);
 
 		term.feed("\x1bo");
 		await term.waitFor(() => {
@@ -683,10 +683,11 @@ describe("retry transcript folding", () => {
 		expect(term.text().match(/※ collapsed:/g)).toHaveLength(1);
 
 		term.feed("\x1bo");
-		await term.waitFor(() =>
-			term.text().includes("BEFORE_F5_PROGRESS") &&
-			term.text().includes("AFTER_F5_PROGRESS") &&
-			term.text().includes("403 openai_error"),
+		await term.waitFor(
+			() =>
+				term.text().includes("BEFORE_F5_PROGRESS") &&
+				term.text().includes("AFTER_F5_PROGRESS") &&
+				term.text().includes("403 openai_error"),
 		);
 		expect(term.text()).toContain("POST_RETRY_REPLY");
 	}, 30_000);

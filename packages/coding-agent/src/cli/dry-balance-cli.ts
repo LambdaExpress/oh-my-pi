@@ -22,6 +22,7 @@ import {
 	resolveModelRoleValue,
 } from "../config/model-resolver";
 import { Settings } from "../config/settings";
+import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
 import { t } from "../i18n";
 import {
 	type BenchOutputDeps,
@@ -739,6 +740,7 @@ export async function runDryBalanceCommand(
 	command: DryBalanceCommandArgs,
 	deps: DryBalanceDependencies = {},
 ): Promise<DryBalanceSummary> {
+	installDaemonProviderSlotBroker();
 	const isBench = command.flags.bench === true;
 	const samples = isBench ? 0 : normalizePositiveInteger("count", command.flags.count, DEFAULT_SAMPLE_COUNT);
 	const concurrency = isBench

@@ -15,6 +15,7 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { defaultPresenter, preserveAbortedCallView } from "./default";
+import { opIcon } from "./eval-status";
 import { type LegacyToolRenderer, legacyParts, legacyView, type ToolRenderPart } from "./legacy";
 import { toolPresenter } from "./registry";
 import { t } from "../../i18n";
@@ -101,6 +102,8 @@ export interface ToolCommandTerm {
 	readonly inner?: string;
 	/** The command's label (`server/tool`, the mounted tool's label). */
 	readonly commandLabel: string;
+	/** Theme icon name of the command ({@link opIcon}). */
+	readonly icon: string;
 	readonly args?: unknown;
 	/** What a mounted tool's render hooks drew (`legacy` mode). */
 	readonly parts?: readonly ToolRenderPart[];
@@ -142,6 +145,7 @@ export function toolCommandView(input: ToolCommandInput, state: ToolViewState): 
 		...(state.isPartial ? { pending: true as const } : {}),
 		...(dispatch.aborted ? { aborted: true as const } : {}),
 		commandLabel: label,
+		icon: opIcon(dispatch.tool),
 		args: dispatch.args ?? {},
 	} as const;
 	if (dispatch.mode === "help") {
@@ -205,7 +209,13 @@ export function toolCommandView(input: ToolCommandInput, state: ToolViewState): 
 			};
 		}
 	}
-	return { ...fallback, term: { ...term, mode: "view", inner: "default" } satisfies ToolCommandTerm };
+	// Only output the card stands for (a sole invocation's) goes under it: the run's own output section shows the rest,
+	// so a "(no output)" note would misreport it.
+	return {
+		...fallback,
+		body: input.output?.trim() ? fallback.body : undefined,
+		term: { ...term, mode: "view", inner: "default" } satisfies ToolCommandTerm,
+	};
 }
 
 /** Plain text of a head field. */

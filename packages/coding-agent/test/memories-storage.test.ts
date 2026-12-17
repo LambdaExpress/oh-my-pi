@@ -167,7 +167,7 @@ describe("memories/storage", () => {
 			},
 			settings,
 			model,
-			refreshBaseSystemPrompt: async () => settled.resolve(),
+			proposeHeadRefresh: async () => settled.resolve(),
 		} as unknown as Parameters<typeof startMemoryStartupTask>[0]["session"];
 		const modelRegistry = {
 			find: () => model,

@@ -1841,6 +1841,10 @@ describe("cold revival replays the system prompt the last request sent", () => {
 
 	type PromptBuilder = (toolNames: string[], options?: CreateAgentSessionOptions) => string[];
 
+	const poolResponses = (): MockResponse[] => [
+		{ content: [{ type: "toolCall", name: "yield", arguments: { key: 1, data: {} } }] },
+		{ content: ["done"] },
+	];
 	const spawnResponses = (): MockResponse[] => [
 		{ content: [{ type: "toolCall", name: "yield", arguments: { data: {} } }] },
 		{ content: ["done"] },
@@ -1893,7 +1897,15 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		return holder;
 	}
 
-	function runChild(cwd: string, extra: { sessionFile?: string; artifactsDir: string; tools?: string[] }) {
+	function runChild(
+		cwd: string,
+		extra: {
+			sessionFile?: string;
+			artifactsDir: string;
+			tools?: string[];
+			workPoolYieldItems?: { id: string; index: number }[];
+		},
+	) {
 		const { tools = ["read"], ...options } = extra;
 		const modelRegistry = createModelRegistry();
 		return executorModule.runSubprocess({
@@ -1935,21 +1947,37 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		responses: MockResponseSource = spawnResponses(),
 		hooks?: ExtensionHooks,
 		toolNames?: string[],
+		pooled = false,
 	): Promise<RecordingSession> {
 		const spawned = nextRecordingSession(buildPrompt, responses, hooks, toolNames);
-		expect((await runChild(cwd, { artifactsDir: cwd, tools: toolNames })).exitCode).toBe(0);
+		expect(
+			(
+				await runChild(cwd, {
+					artifactsDir: cwd,
+					tools: toolNames,
+					workPoolYieldItems: pooled ? [{ id: "initial", index: 1 }] : undefined,
+				})
+			).exitCode,
+		).toBe(0);
 		if (!spawned.current) throw new Error("Expected the spawn to create a session");
 		return spawned.current;
 	}
 
 	/** Cold-revives the parked transcript the way the Agent Hub does and returns the follow-up's request. */
-	async function reviveAndFollowUp(cwd: string, hooks?: ExtensionHooks): Promise<{ system: string[]; tools: string }> {
+	async function reviveAndFollowUp(
+		cwd: string,
+		hooks?: ExtensionHooks,
+	): Promise<{ system: string[]; tools: string; items: readonly { id: string; index: number }[] }> {
 		// The SDK hands every rebuild's fresh default prompt to the revival's builder, so replay is visible.
 		const revived = nextRecordingSession(subagentPrompt, [{ content: ["follow-up"] }], hooks);
 		const ref = createRef(path.join(cwd, "prompt-blocks.jsonl"), "prompt-blocks");
 		await promptIdle(localSession(await (await reviverFor(cwd, ref))(ref)), "follow-up");
 		if (!revived.current) throw new Error("Expected the revive to create a session");
-		return { system: revived.current.requests[0]!, tools: revived.current.toolRequests[0]! };
+		return {
+			system: revived.current.requests[0]!,
+			tools: revived.current.toolRequests[0]!,
+			items: revived.current.session.getWorkPoolYieldItems(),
+		};
 	}
 
 	/** Parks the spawned subagent and warm-revives it through the lifecycle. */
@@ -2001,10 +2029,10 @@ describe("cold revival replays the system prompt the last request sent", () => {
 
 	it("replays the blocks after a warm revive rebuilds the base and runs a request, without the finished batch's items", async () => {
 		const cwd = makeTempDir();
-		await spawn(cwd, batchPrompt);
+		await spawn(cwd, batchPrompt, poolResponses(), undefined, undefined, true);
 		const { live, warm } = await parkAndRevive(batchPrompt);
 		batch = 2;
-		await live.setWorkPoolYieldItems([{ id: "item", index: 0 }]);
+		await live.setWorkPoolYieldItems([{ id: "item", index: 1 }]);
 		await promptIdle(live, "next batch");
 		expect(userToolNames(live.getEnabledToolNames())).toEqual(["read", "yield"]);
 		expect(warm.requests.at(-1)).toEqual(batchPrompt(live.getActiveToolNames()));
@@ -2015,7 +2043,8 @@ describe("cold revival replays the system prompt the last request sent", () => {
 
 		const revived = await reviveAndFollowUp(cwd);
 		expect(revived.system).toEqual(warm.requests.at(-1)!);
-		expect(revived.tools).not.toContain('"key"');
+		expect(revived.tools).toBe(warm.toolRequests.at(-1)!);
+		expect(revived.items).toEqual([]);
 	});
 
 	it("warm-revives with the tools its spawn enabled, without the parent-owned todo", async () => {
@@ -2043,14 +2072,14 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		const peer = registerPeer();
 		expect(peer.scopeId).toBe(spawned.session.getAgentScopeId());
 		expect(collectIrcPeerRoster(AgentRegistry.global(), "prompt-blocks").peers.map(row => row.id)).toContain(peer.id);
-		await spawned.session.refreshBaseSystemPrompt(() => false);
+		await spawned.session.proposeHeadRefresh(() => false);
 		expect(spawned.session.systemPrompt).toEqual(sentPrompt);
 		const { live, warm } = await parkAndRevive(subagentPrompt);
 		await promptIdle(live, "next");
 		expect(warm.requests[0]).toEqual(spawned.requests.at(-1)!);
 		// A rebuild after the revive keeps the roster too: a live one would rewrite the cached conversation.
 		const revivedPrompt = [...live.systemPrompt];
-		await live.refreshBaseSystemPrompt();
+		await live.proposeHeadRefresh();
 		expect(live.systemPrompt).toEqual(revivedPrompt);
 		await live.dispose();
 		const cold = await reviveAndFollowUp(cwd);
@@ -2073,7 +2102,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		expect(sentPrompt.join("\n")).toContain(peer.activity!);
 
 		AgentRegistry.global().setActivity("Peer", "editing b.ts");
-		await spawned.session.refreshBaseSystemPrompt();
+		await spawned.session.proposeHeadRefresh();
 		await promptIdle(spawned.session, "next");
 		expect(spawned.requests.at(-1)).toEqual(sentPrompt);
 
@@ -2109,7 +2138,7 @@ describe("cold revival replays the system prompt the last request sent", () => {
 				if (!rebuildInWindow) return;
 				rebuildInWindow = false;
 				batch = 2;
-				await session.refreshBaseSystemPrompt();
+				await session.proposeHeadRefresh();
 			},
 		});
 		const beforeRebuild = spawned.requests.at(-1)!;
@@ -2124,16 +2153,19 @@ describe("cold revival replays the system prompt the last request sent", () => {
 
 	it("re-reads the contract after a same-path reload restores an older one", async () => {
 		const cwd = makeTempDir();
-		const spawned = await spawn(cwd, batchPrompt, [
-			...spawnResponses(),
-			{ content: ["next"] },
-			{ content: ["again"] },
-		]);
+		const spawned = await spawn(
+			cwd,
+			batchPrompt,
+			[...poolResponses(), { content: ["next"] }, { content: ["again"] }],
+			undefined,
+			undefined,
+			true,
+		);
 		const sessionFile = path.join(cwd, "prompt-blocks.jsonl");
 		await spawned.session.sessionManager.flush();
 		const beforeBatch = await Bun.file(sessionFile).text();
 		batch = 2;
-		await spawned.session.setWorkPoolYieldItems([{ id: "item", index: 0 }]);
+		await spawned.session.setWorkPoolYieldItems([{ id: "item", index: 1 }]);
 		await promptIdle(spawned.session, "next batch");
 		const beforeReload = spawned.requests.at(-1)!;
 		expect(beforeReload).toEqual(batchPrompt(spawned.session.getActiveToolNames()));

@@ -115,6 +115,8 @@ pub struct FileOutcome {
 	/// Definite parsed-to-unparsed transition; uncertain grammars do not
 	/// regress.
 	pub parse_regressed:    bool,
+	/// Operations rejected while the payload's others applied.
+	pub rejection:          Option<String>,
 }
 
 /// Whole-call apply outcome.
@@ -464,10 +466,12 @@ impl Session {
 				.as_ref()
 				.map_or_else(|| format!("[{header_path}]"), |tag| format!("[{header_path}#{tag}]"));
 			let text = format_file_text(&file, &header);
-			if let (Some(key), Some(tag)) = (provenance, &response_tag) {
+			if let Some(key) = provenance {
 				let seen_lines = seen_lines_from_body(&text);
 				if !seen_lines.is_empty() {
-					self.store.record_seen_lines(&key, tag, &seen_lines);
+					self
+						.store
+						.record_seen_lines_for_content(&key, &file.after, seen_lines);
 				}
 			}
 			let parse_regressed = file.op != FileOp::Delete
@@ -502,6 +506,7 @@ impl Session {
 				warnings: file.warnings.clone(),
 				text,
 				parse_regressed,
+				rejection: file.rejection.clone(),
 			});
 		}
 

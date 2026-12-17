@@ -13,7 +13,7 @@ import type {
 	ToolApprovalDecision,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { ShellFsDirEntry } from "@oh-my-pi/pi-natives";
 import type { Settings } from "../config/settings";
 import type { Rule } from "../capability/rule";
@@ -51,7 +51,7 @@ export interface InternalWriteDetails {
  * default "Successfully wrote N bytes" result verbatim.
  */
 export interface InternalWriteResult {
-	content: Array<TextContent | ImageContent>;
+	content: UserContentBlock[];
 	details?: InternalWriteDetails;
 	isError?: boolean;
 	useless?: boolean;
@@ -96,8 +96,6 @@ export interface SchemeWritePolicy {
 	scope: SchemeWriteScope;
 	/** Approval tier for `write`/`edit`/`ast_edit` targeting this URL. `session` is absent when approval is evaluated outside a tool session. */
 	tier(url: InternalUrl, content: string | undefined, session: ToolSession | undefined): ToolApprovalDecision;
-	/** Largest payload in UTF-8 bytes the scheme accepts; the shell refuses writes past it (EFBIG). Default: unbounded. */
-	maxBytes?: number;
 	/**
 	 * File-editing tools may update remote text through the handler's fetch/CAS hooks.
 	 * Creating, deleting or moving additionally requires real stat and mutation hooks;
@@ -178,8 +176,6 @@ export interface SchemeHost {
 	securityEnabled: boolean;
 	/** The user approves `cfg://` writes for this session (top-level TUI session). */
 	settingsApproval: boolean;
-	/** `out://` writes reach the user as transcript replies: `out.enabled` is on in the top-level TUI session. */
-	outReplies: boolean;
 	/** Advertise PID-qualified agent URLs and same-folder peer discovery. */
 	crossInstanceAgents?: boolean;
 	/** The session is a subagent: `agent://all` broadcasts are refused, so they go unadvertised. */

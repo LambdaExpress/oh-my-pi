@@ -56,6 +56,7 @@ function createHarness({ provider, id, seed, methodOrder = ["snapcompact", "soft
 		registry,
 		sessionManager,
 		messages: [],
+		// Compaction requests go through the session's side transport; the soft-summary tests stub `completeSimple`.
 		config: {
 			sideStreamFn: (target, context, options) => {
 				if (!summarize) throw new Error("Unexpected compaction summary request");

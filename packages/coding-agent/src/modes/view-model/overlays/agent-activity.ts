@@ -73,6 +73,12 @@ function argumentsSummary(toolName: string, args: Record<string, unknown>): stri
 		case "write":
 		case "edit":
 			return pathSummary(args) ?? t(toolName === "write" ? "Write files" : "Edit files");
+		case "changes": {
+			const count = Array.isArray(args.changes) ? args.changes.length : 0;
+			const files = `${count} file${count === 1 ? "" : "s"}`;
+			const dir = pathSummary(args);
+			return dir ? `${files} in ${dir}` : files;
+		}
 		case "wait":
 			return t("Waiting for background work or a peer");
 		default: {

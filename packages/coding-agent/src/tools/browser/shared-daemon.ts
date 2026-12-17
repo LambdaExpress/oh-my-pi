@@ -167,6 +167,7 @@ export async function ensureSharedBrowser(opts: {
 			pty: false,
 			ready: { log: worker ? SHARED_BROWSER_READY_LOG : READY_LOG_PATTERN, timeoutMs: READY_TIMEOUT_MS },
 			...(worker ? { gracefulStdinClose: true } : {}),
+			window: !opts.headless,
 		},
 		// The actual worker needs a live stdin pipe; EOF is its graceful shutdown signal.
 		policy: worker ? { ...SHARED_BROWSER_POLICY, survive: "exec" } : SHARED_BROWSER_POLICY,

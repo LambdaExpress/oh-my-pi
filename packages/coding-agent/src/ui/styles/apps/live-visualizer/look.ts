@@ -63,9 +63,10 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 	const icon = phase === "working" && frames.length > 0 ? frames[frame % frames.length] : PHASE_ICONS[phase];
 	const status = `${icon} ${t(phase)}`;
 	const edge = width - 2;
-	const full = ` ${status} · ${t("{mute} mute · {end} end", { mute: keyLabel(theme, "space"), end: keyLabel(theme, "escape") })} `;
+	const basic = ` ${status} · ${t("{mute} mute · {end} end", { mute: keyLabel(theme, "space"), end: keyLabel(theme, "escape") })} `;
+	const full = `${basic}· ${keyLabel(theme, "i")} mic · ${keyLabel(theme, "o")} speaker `;
 	const short = ` ${status} `;
-	const label = edge >= visibleWidth(full) + 1 ? full : edge >= visibleWidth(short) + 1 ? short : "";
+	const label = [full, basic, short].find(candidate => edge >= visibleWidth(candidate) + 1) ?? "";
 	const corner = right ? box.bottomRight : "";
 	if (label === "") rows.push(border(`${box.bottomLeft}${box.horizontal.repeat(edge)}${corner}`));
 	else {

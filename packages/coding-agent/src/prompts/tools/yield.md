@@ -27,9 +27,9 @@ Valid incremental calls for this task:
 {% endfor %}
 {% endif %}
 
+Sections sent after a complete result replace it. Resend the whole result as one object or as all its sections.
+A data-less `type: "result"` finalizes the sections sent since the last complete result. If there are none, send the result in `data`.
 {% if hasOutputSchema %}
-This task declares an output schema: the terminal `data` MUST be the full object matching it. A data-less `type: "result"` finalizes previously submitted incremental sections; it is invalid when no sections were submitted — prose in your last turn can never satisfy the schema.
-{% else %}
-Pass `type: "result"` to finalize; when `data` is omitted, your last assistant turn becomes the raw final result.
+The terminal `data` MUST be the full object matching the output schema.
 {% endif %}
 {% endif %}

@@ -193,9 +193,9 @@ describe("image-only Enter delivers real admitted input", () => {
 			expect(mock.calls).toHaveLength(2);
 			const continuation = mock.calls[1]!.context.messages;
 			expect(JSON.stringify(continuation)).toContain("preserve the earlier admitted instruction");
-			const imageBlocks = continuation
-				.flatMap(message => (typeof message.content === "string" ? [] : message.content))
-				.filter(block => block.type === "image");
+			const imageBlocks = continuation.flatMap(message =>
+				typeof message.content === "string" ? [] : message.content.filter(block => block.type === "image"),
+			);
 			expect(imageBlocks).toHaveLength(1);
 			expect(imageBlocks[0]).toMatchObject({ data: attached.data, mimeType: attached.mimeType });
 			expect(

@@ -29,6 +29,7 @@ import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { TodoPhase } from "../../tools/details/todo";
 import { VIBE_TOOL_NAMES } from "../../tools/vibe";
 import type { InteractiveModeContext } from "../types";
+import { feedback } from "../view-model/chrome/status-notice";
 
 import { cfgTaskEnableLsp } from "../../task/settings";
 
@@ -202,13 +203,12 @@ export class TanCommandController {
 		// The copied prompt carries the parent's memory recall; the clone inherits it as delivered.
 		const parentMnemopiSessionState = session.getMnemopiSessionState?.();
 		const toolNames = session.getEnabledToolNames();
-		const inheritedToolNames = new Set(toolNames);
 		const preloadedCustomToolPaths = session.customToolPaths;
 		const activeToolNames = session.getActiveToolNames();
 		const mountedToolNames = session.getMountedToolCommandNames();
 		const hasEditTool = session.hasEditTool;
 		// The clone renders its tools headless; it sends the owner's wording to keep the owner's cached prefix.
-		const ownerTools = session.agent.normalizedTools();
+		const ownerWire = session.agent.wireTools;
 		const modelRegistry = session.modelRegistry;
 		// Snapshot the parent's rebindable extensions and root policy at dispatch.
 		// The child rebinds these (skipping discovery) so it re-registers the
@@ -249,7 +249,9 @@ export class TanCommandController {
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
 		const naming = generateTanName(session, trimmedWork);
-		this.ctx.showStatus(t("Naming background tan…"));
+		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
+		const startTime = Date.now();
+		using card = this.ctx.dispatchTangent(trimmedWork, startTime);
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -323,6 +325,7 @@ export class TanCommandController {
 								hasEditTool,
 								providerSessionId: `${parentSessionId}:tan:${Snowflake.next()}`,
 								providerPromptCacheKey: parentPromptCacheKey,
+								persistentThinkingSource: session.persistentThinking,
 								taskPromptCacheKey,
 								modelRegistry,
 								authStorage: modelRegistry.authStorage,
@@ -377,7 +380,7 @@ export class TanCommandController {
 							throw error;
 						}
 						mcpFollower?.bind(clone);
-						clone.agent.inheritToolDescriptions(ownerTools);
+						if (ownerWire) clone.adoptWireTools(ownerWire);
 						clone.sessionManager?.appendSessionInit?.({
 							systemPrompt: clone.systemPrompt ?? systemPrompt,
 							task: trimmedWork,
@@ -546,8 +549,9 @@ export class TanCommandController {
 						}
 					}
 				},
-				{ ownerId, scopeId, agentId: cloneId, request: trimmedWork },
+				{ ownerId, scopeId, agentId: cloneId, request: trimmedWork, startTime },
 			);
+			card.start(cloneId);
 		} catch (error) {
 			if (cloneFile) await removeCloneSession(cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -564,9 +568,9 @@ export class TanCommandController {
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
-			details: { jobId, work: trimmedWork, sessionFile: cloneFile },
+			details: { jobId, agentId: cloneId, work: trimmedWork, sessionFile: cloneFile },
 		});
-		this.ctx.showStatus(t("Dispatched background tan {jobId}", { jobId }));
+		this.ctx.showStatus(t("Dispatched background tan {cloneId}", { jobId }), feedback.state);
 		return true;
 	}
 }

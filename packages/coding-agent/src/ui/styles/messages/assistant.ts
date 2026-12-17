@@ -2,9 +2,9 @@
  * `omp.assistant` / `omp.assistant.rewound` columns: the assistant's reply
  * as transcript rows.
  *
- * - Text: Markdown with the standard inset, code fences drawn literally at column 0;
- *   prose in the block's `tone` when set (`/live`'s spoken reply), else in
- *   `assistantMessageText` when the theme sets it.
+ * - Text: Markdown with the standard inset, code fences drawn literally at column 0,
+ *   and prose in `assistantMessageText` when the theme sets it. Spoken replies use
+ *   plain text with accent and italic styling.
  * - Thinking: italic Markdown in `thinkingText`, set off from what follows
  *   by a blank row. Hidden thinking draws nothing; while it streams, a
  *   pulsing `✻ Thinking` line (with tokens and speed when known) follows
@@ -21,13 +21,16 @@
  *   blank row.
  * - The settled request note (`omp.assistant.request.note`): a compact dim
  *   metadata line with standard horizontal padding and no rule or warning icon.
- * - Markers draw as dividers; the rewound tag and usage line are native-only.
+ * - The turn's usage footer (`omp.turn.usage`): an accent clock, then its
+ *   text dim, right under the reply; the copy action stays native.
+ * - Markers draw as dividers; the rewound tag is native-only.
  * - While a block streams, the rows before it and its finished head are
  *   reported stable.
  */
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type Hit, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { paintImage } from "@oh-my-pi/pi-tui/term/painters/image";
+import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { spinnerFrame } from "@oh-my-pi/pi-tui/term/painters/spinner";
 import { routedLinkSchemes } from "@oh-my-pi/pi-tui/term/painters/md";
 import {
@@ -39,6 +42,7 @@ import {
 import { replaceTabs, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { RichTextTermChip } from "../../../atoms";
 import { providerDisplayText } from "../../transcript/provider-text";
 import { terminalPaddingX } from "../terminal-padding";
@@ -128,7 +132,7 @@ interface MarkdownNode extends UiNode {
 }
 
 function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean): ReplyFrame {
-	const props = propsOf<{ text: string; stream: boolean; tone: string }>(child);
+	const props = propsOf<{ text: string; stream: boolean }>(child);
 	const term = termOf<ProseTerm>(child);
 	const { width, theme, hyperlinks } = cx;
 	const text = term.source ?? props.text ?? "";
@@ -136,7 +140,9 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 	const paddingX = terminalPaddingX();
 	const textStyle = thinking
 		? "thinkingText em"
-		: (props.tone ?? (theme.has("assistantMessageText") ? "assistantMessageText" : undefined));
+		: theme.has("assistantMessageText")
+			? "assistantMessageText"
+			: undefined;
 	const schemes = thinking ? undefined : routedLinkSchemes();
 	const look = markdownLook();
 	const links = thinking ? undefined : term.links;
@@ -253,7 +259,10 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 	for (const child of node.children()) {
 		const role = propsOf<{ role: string }>(child).role ?? "";
 		const key = child.key() ?? "";
-		if (role === "omp.figure.chart.pending") {
+		if (role === "omp.assistant.spoken") {
+			const { spans } = propsOf<{ spans: readonly TspSpan[] }>(child);
+			rows.push(...paddedText(styledText(theme, spans), cx.width));
+		} else if (role === "omp.figure.chart.pending") {
 			// A late chart goes here, not after prose already committed to scrollback.
 			deferredAt = Math.min(deferredAt, rows.length);
 			afterFigure = rendered;
@@ -336,6 +345,17 @@ function paintAssistant(node: UiNode, cx: PaintContext): Block {
 			const message = child.children().find(c => propsOf<{ role: string }>(c).role === "omp.error.message");
 			const lines = message ? propsOf<{ lines: number }>(message).lines : undefined;
 			rows.push("", ...errorRows(theme, term.preview ?? "", cx.width, lines ?? Number.POSITIVE_INFINITY));
+		} else if (role === "omp.turn.usage") {
+			pulse();
+			const label = child.children().find(c => c.key() === "text");
+			const text = label ? propsOf<{ text: string }>(label).text : undefined;
+			if (text)
+				rows.push(
+					...paddedText(
+						`${theme.fg("accent", theme.symbols.symbol("icon.time"))} ${theme.fg("dim", text)}`,
+						cx.width,
+					),
+				);
 		} else if (role.startsWith("omp.marker.")) {
 			pulse();
 			rows.push(...cx.paint(child, cx.width).rows);

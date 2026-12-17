@@ -1,7 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import type { KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Composer, type ComposerProps, NewSessionComposer, shouldSubmitOnEnter } from "../src/components/shell/Composer";
+import {
+	Composer,
+	type ComposerProps,
+	NewSessionComposer,
+	shouldSubmitOnEnter,
+} from "../src/components/shell/Composer";
 import { ModelPicker } from "../src/components/shell/ModelPicker";
 import { guestClient } from "./helpers/Ucollabweb1";
 
@@ -140,9 +145,7 @@ describe("Composer session metadata and controls", () => {
 			availableThinkingLevels: ["off", "auto", "low", "high"],
 		};
 
-		expect(renderToStaticMarkup(<Composer {...unavailable} />)).not.toContain(
-			'title="change thinking level"',
-		);
+		expect(renderToStaticMarkup(<Composer {...unavailable} />)).not.toContain('title="change thinking level"');
 		const readOnlyHtml = renderToStaticMarkup(<Composer {...readOnly} />);
 		expect(readOnlyHtml).toContain('title="change thinking level"');
 		expect(readOnlyHtml).toContain('class="sh-composer-picker-trigger" disabled=""');
@@ -153,12 +156,7 @@ describe("ModelPicker model states", () => {
 	it("renders the unloaded model state without treating a missing fixture field as an empty list", () => {
 		const snap = props(null);
 		const html = renderToStaticMarkup(
-			<ModelPicker
-				model={snap.state?.model}
-				models={snap.models}
-				onModelList={() => {}}
-				onModelChange={() => {}}
-			/>,
+			<ModelPicker model={snap.state?.model} models={snap.models} onModelList={() => {}} onModelChange={() => {}} />,
 		);
 
 		expect(snap.models).toBeNull();
@@ -175,17 +173,53 @@ describe("ModelPicker model states", () => {
 		};
 		snap.models = [snap.state.model!];
 		const html = renderToStaticMarkup(
-			<ModelPicker
-				model={snap.state.model}
-				models={snap.models}
-				onModelList={() => {}}
-				onModelChange={() => {}}
-			/>,
+			<ModelPicker model={snap.state.model} models={snap.models} onModelList={() => {}} onModelChange={() => {}} />,
 		);
 
 		expect(html).toContain("Opus");
 		expect(html).toContain('title="switch model"');
 	});
+});
+
+/** Each option row's marker, in order ("" for a row without one). */
+function markers(html: string): string[] {
+	return [...html.matchAll(/<span class="sh-ask-option-marker">([^<]*)<\/span>/g)].map(match => match[1]!);
+}
+
+it("fills the radio row the host preselected, as the terminal does", () => {
+	const html = render({
+		reqId: 3,
+		kind: "select",
+		title: "Pick one",
+		options: ["A", "B", "C"],
+		initialIndex: 1,
+		selectionMarker: "radio",
+	});
+	expect(markers(html)).toEqual(["○", "◉", "○"]);
+	expect(html.match(/sh-ask-option-checked/g)?.length).toBe(1);
+});
+
+it("leaves action rows after markableCount without a marker", () => {
+	const radio = render({
+		reqId: 4,
+		kind: "select",
+		title: "Pick one",
+		options: ["A", "B", "Other (type your own)", "Discuss in chat"],
+		initialIndex: 0,
+		selectionMarker: "radio",
+		markableCount: 2,
+	});
+	expect(markers(radio)).toEqual(["◉", "○", "", ""]);
+	const checkbox = render({
+		reqId: 5,
+		kind: "select",
+		title: "Pick some",
+		options: ["A", "B", "Next"],
+		selectionMarker: "checkbox",
+		checkedIndices: [1],
+		markableCount: 2,
+	});
+	expect(markers(checkbox)).toEqual(["☐", "☑", ""]);
 });
 
 it("preserves a whitespace-only host editor draft and keeps submit enabled", () => {
@@ -205,7 +239,14 @@ it("preserves a whitespace-only host editor draft and keeps submit enabled", () 
 });
 
 it("does not mark trailing form actions as checkbox options", () => {
-	const html = render({ reqId: 3, kind: "select", title: "Choices", options: ["A", "B", "Done"], selectionMarker: "checkbox", markableCount: 2 });
+	const html = render({
+		reqId: 3,
+		kind: "select",
+		title: "Choices",
+		options: ["A", "B", "Done"],
+		selectionMarker: "checkbox",
+		markableCount: 2,
+	});
 	expect(html.split("☐")).toHaveLength(3);
 	expect(html).toContain("Done");
 });

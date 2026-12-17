@@ -26,7 +26,7 @@ import {
 	TERN_LOGOS,
 	ternLogo,
 } from "../../../config/provider-icons";
-import { connectedProviderName } from "../../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { defaultProviderMark } from "../../../modes/view-model/overlays/model-browser";
 import { cancelKbd, confirmKbd } from "../../keys/hints";
 import { editLine, type LineState } from "../settings/line-edit";
@@ -104,7 +104,7 @@ export function ProviderIconSheet(props: ProviderIconSheetProps): JSXNode {
 	}));
 	const logoTiles: Tile[] = TERN_LOGOS.map(id => ({
 		id: `logo:${id}`,
-		title: connectedProviderName(id),
+		title: providerDisplayName(id),
 		icon: `provider:${id}`,
 		choice: { kind: "icon", name: `provider:${id}` },
 	}));
@@ -280,7 +280,7 @@ export function ProviderIconSheet(props: ProviderIconSheetProps): JSXNode {
 					<col key="name" gap="xs">
 						<text
 							key="provider"
-							spans={[{ s: "strong", t: connectedProviderName(props.providerId) }]}
+							spans={[{ s: "strong", t: providerDisplayName(props.providerId) }]}
 							wrap="none"
 						/>
 						<text key="caption" spans={() => [{ s: "muted", t: caption() }]} truncate="middle" lines={1} />

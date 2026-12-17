@@ -1,3 +1,4 @@
+import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { describe, expect, it } from "bun:test";
 import { generateKeyPairSync, sign } from "node:crypto";
 import * as fs from "node:fs/promises";
@@ -124,6 +125,18 @@ describe("Sign in with ChatGPT", () => {
 		} finally {
 			await fs.rm(dir, { recursive: true, force: true });
 		}
+	});
+
+	it("keeps Astra plan requests on text and images with extended context available", async () => {
+		const manager = siwcModelManagerOptions("access", async () =>
+			Response.json({
+				models: [{ slug: "gpt-6.3-astra", visibility: "list", input_modalities: ["text", "image", "audio"] }],
+			}),
+		);
+		const models = await manager.fetchDynamicModels!();
+		const model = buildModel(models![0]!);
+		expect(model.input).toEqual(["text", "image"]);
+		expect(resolveMaxContextWindow(model)).toBe(922000);
 	});
 
 	it("discovers listed models only and streams stateless Responses using the plan token", async () => {

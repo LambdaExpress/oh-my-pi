@@ -1,5 +1,6 @@
 auth "openai-codex" {
 	name "OpenAI Codex (OAuth)"
+	connected-name "OpenAI Codex"
 	org-scoped-identity #true
 	login "oauth-code" {
 		client-id "app_EMoamEEZ73f0CkXaXp7hrann"

@@ -2,8 +2,10 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { isContinuableStreamInterruption } from "@oh-my-pi/pi-agent-core";
 import { type CustomMessage, isUserTurnInitiator } from "./messages";
 import { isAdvisorCard } from "./advisor-cards";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { LIVE_MODEL } from "../../live/protocol";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { replaceTabs } from "../../utils/text-width";
 import { resolveAbortLabel, shouldRenderAbortReason } from "./messages";
@@ -439,6 +441,29 @@ export function collapseCompletedRuns<Context extends { messages: AgentMessage[]
 	};
 }
 
+const SPOKEN_USAGE: AssistantMessage["usage"] = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+/** Adapts voice text to the assistant presenter, not to the agent transcript or usage tally. */
+export function spokenAssistantMessage(text: string, timestamp: number): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: "openai-codex-responses",
+		provider: "openai-codex",
+		model: LIVE_MODEL,
+		usage: SPOKEN_USAGE,
+		stopReason: "stop",
+		timestamp,
+	};
+}
+
 /**
  * Whether an assistant turn has visible text, thinking, or image content — i.e.
  * content that closes the current read-tool run.
@@ -577,6 +602,14 @@ export function resolveAssistantErrorPresentation(
 		return { kind: "full", text: message.errorMessage, isError: true };
 	}
 	return { kind: "none" };
+}
+
+/**
+ * Whether the reply's view shows its full error presentation ({@link resolveAssistantErrorPresentation}):
+ * a reply that made tool calls shows none.
+ */
+export function assistantShowsError(message: AssistantAgentMessage): boolean {
+	return !message.content.some(content => content.type === "toolCall");
 }
 
 /**

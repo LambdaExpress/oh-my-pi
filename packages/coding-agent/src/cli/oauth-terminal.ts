@@ -12,9 +12,8 @@ import type { AuthStorage, OAuthLoginIdentity } from "@oh-my-pi/pi-ai";
 import { PASTE_CODE_LOGIN_PROVIDERS } from "@oh-my-pi/pi-ai/registry/derived";
 import type { OAuthProviderId, OAuthProviderInfo } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import { t } from "../i18n";
-import { providerLoginNotice, providerManageUrl } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName, providerLoginNotice, providerManageUrl } from "@oh-my-pi/pi-catalog/compat/auth";
 import { APP_NAME } from "@oh-my-pi/pi-utils";
-import { connectedProviderName } from "../modes/view-model/chrome/format";
 import { openPath } from "../utils/open";
 
 /**
@@ -223,7 +222,7 @@ export function loginFollowUps(
 		lines.push({
 			tone: "warning",
 			text: t("{provider} is off: the sign-in did not grant it. Run {command} to turn it on.", {
-				provider: connectedProviderName(providerId),
+				provider: providerDisplayName(providerId),
 				command: loginCommand,
 			}),
 		});

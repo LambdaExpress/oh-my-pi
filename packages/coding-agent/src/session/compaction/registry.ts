@@ -11,6 +11,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { t } from "../../i18n";
 import type { CompactionSettings } from "../context-settings";
+import { COMPACTION_LABELS, isCompactionMethod } from "./labels";
 import type {
 	AutoCompactionReason,
 	CompactMode,
@@ -24,7 +25,7 @@ import type {
 export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	{
 		value: "remote",
-		label: "Server compaction",
+		label: COMPACTION_LABELS.remote.pending,
 		description:
 			"Use provider-native server compaction (OpenAI Responses compact, Anthropic compaction beta, including on Bedrock) when the active route supports it",
 		modeDescription:
@@ -36,7 +37,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "snapcompact",
-		label: "Snapcompact",
+		label: COMPACTION_LABELS.snapcompact.pending,
 		description: "Archive history onto dense bitmap images the active vision model reads back; no LLM call",
 		modeDescription: "Archive history onto dense bitmap images the model reads back (no LLM call)",
 		requiresWarmPrefix: false,
@@ -47,7 +48,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "handoff",
-		label: "Handoff",
+		label: COMPACTION_LABELS.handoff.pending,
 		description: "Generate a handoff document and continue from it as the compaction summary",
 		modeDescription: "Generate a handoff summary in the background and compact in place",
 		requiresWarmPrefix: true,
@@ -58,7 +59,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "spotlight",
-		label: "Spotlight",
+		label: COMPACTION_LABELS.spotlight.pending,
 		description:
 			"Rank conversation context against the followup query with Spotlight and progressively trim to budget",
 		modeDescription: "Rank context against a followup query with Spotlight and progressively trim to budget",
@@ -69,7 +70,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "shake",
-		label: "Shake",
+		label: COMPACTION_LABELS.shake.pending,
 		description: "Progressively compact and elide recoverable heavy content in place without an LLM call",
 		modeDescription:
 			"Progressively compact and elide heavy tool results, arguments, and blocks in place (no LLM call)",
@@ -81,7 +82,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "smolscan",
-		label: "Smolscan",
+		label: COMPACTION_LABELS.smolscan.pending,
 		description: "Have the @smol model scan the turn index, mark key turns verbatim, and deliver a grounded digest",
 		modeDescription: "Use @smol to extract and mark key turns verbatim tailored to a followup query",
 		requiresWarmPrefix: false,
@@ -91,7 +92,7 @@ export const COMPACTION_METHOD_DEFS: readonly CompactionMethodDef[] = [
 	},
 	{
 		value: "soft",
-		label: "Soft compaction",
+		label: COMPACTION_LABELS.soft.pending,
 		description: "Summarize in place with a compaction model without using server compaction",
 		modeDescription: "Summarize locally with the active model (skip server compaction)",
 		requiresWarmPrefix: true,
@@ -134,11 +135,6 @@ export function getCompactionMethodDef(method: CompactionMethod): CompactionMeth
 /** Whether `method` requires the active model's warm prompt-cache prefix (and therefore runs on the idle timer instead of cold resumption). */
 export function requiresWarmPrefix(method: CompactionMethod): boolean {
 	return METHOD_DEF_BY_ID[method].requiresWarmPrefix;
-}
-
-/** Whether an unknown configuration value names a supported compaction method. */
-export function isCompactionMethod(value: unknown): value is CompactionMethod {
-	return typeof value === "string" && Object.hasOwn(METHOD_DEF_BY_ID, value);
 }
 
 /**

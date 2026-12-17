@@ -154,9 +154,10 @@ export const SEARCH_PROVIDER_OPTIONS = [
 	},
 ] as const satisfies readonly { value: SearchProviderId | "auto"; label: string; description: string }[];
 
-/** Label for a provider id; ids from older transcripts fall back to the raw id. */
-export function getSearchProviderLabel(id: SearchProviderId): string {
-	return SEARCH_PROVIDER_LABELS[id] ?? id;
+/** Label for a provider id or search family; ids from older transcripts and unknown families fall back to the raw id. */
+export function getSearchProviderLabel(id: string): string {
+	const labels: Readonly<Record<string, string>> = SEARCH_PROVIDER_LABELS;
+	return Object.hasOwn(labels, id) ? labels[id]! : id;
 }
 
 /** Source returned by search (all providers) */

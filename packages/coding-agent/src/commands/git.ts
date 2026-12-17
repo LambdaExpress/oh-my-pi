@@ -10,7 +10,7 @@ import { runGitTui } from "../cli/git-tui";
 import { Settings, settings } from "../config/settings";
 import { t } from "../i18n";
 
-import { cfgColorBlindMode, cfgSymbolPreset, cfgThemeDark, cfgThemeLight } from "../modes/settings";
+import { themePreferences } from "../modes/settings";
 import { initTheme } from "../ui/theme/service";
 
 export default class Git extends Command {
@@ -38,12 +38,7 @@ export default class Git extends Command {
 		// Load settings first so the user's configured theme/symbol preset apply
 		// exactly like interactive mode (bare initTheme falls back to built-ins).
 		await Settings.init({ cwd: getProjectDir() });
-		initTheme({
-			symbolPreset: cfgSymbolPreset.get(settings),
-			colorBlindMode: cfgColorBlindMode.get(settings),
-			dark: cfgThemeDark.get(settings),
-			light: cfgThemeLight.get(settings),
-		});
+		initTheme(themePreferences(settings));
 		await runGitTui({ cwd: flags.dir, revision: args.revision });
 	}
 }

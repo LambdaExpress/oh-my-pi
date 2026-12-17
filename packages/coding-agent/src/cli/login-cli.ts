@@ -11,7 +11,7 @@ import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/registry/oauth
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import { APP_NAME, getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
-import { connectedProviderName } from "../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { t } from "../i18n";
@@ -69,7 +69,7 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 		process.stdout.write(
 			chalk.green(
 				`\n${t("Logged in to {provider}{identity}", {
-					provider: connectedProviderName(info.id, info.name),
+					provider: providerDisplayName(info.id),
 					identity: who ? t(" as {who}", { who }) : "",
 				})}\n`,
 			),

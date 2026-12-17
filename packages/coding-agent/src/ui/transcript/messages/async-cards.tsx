@@ -35,6 +35,7 @@ import { FleetReceipt, receiptLine } from "../../fleet/thread";
 import type { Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
 import { formatMinimized } from "../../tools/run";
+import { notifySourceLabel } from "../../tools/wait";
 import { type FramedMessage, type FrameRenderer, MessageFrame } from "./frame";
 import { FoldedActivity, Notice, StatusBlock, type StatusRow } from "./notices";
 import { ToolActivity } from "./panel";
@@ -384,7 +385,7 @@ export function asyncNotifyRows(details: AsyncNotifyDetails | undefined): Status
 		},
 	});
 	for (const report of details?.reports ?? []) {
-		const label = t(report.type === "service" ? "Supervised process output" : "Background job output");
+		const label = notifySourceLabel(report);
 		const total = report.lines.length + report.omitted;
 		const tally = t(total === 1 ? "{count} line" : "{count} lines", { count: total });
 		rows.push({

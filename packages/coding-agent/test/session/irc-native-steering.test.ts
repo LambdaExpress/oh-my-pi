@@ -127,18 +127,12 @@ function completeText(socket: PeerSocket, responseId: string, text: string): voi
 
 function messageText(message: AgentMessage): string {
 	if (message.role === "assistant") {
-		return message.content
-			.filter(part => part.type === "text")
-			.map(part => part.text)
-			.join("");
+		return message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("");
 	}
 	if (message.role !== "user" && message.role !== "custom") return "";
 	return typeof message.content === "string"
 		? message.content
-		: message.content
-				.filter(part => part.type === "text")
-				.map(part => part.text)
-				.join("");
+		: message.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("");
 }
 
 function inputTexts(frame: Frame): string[] {

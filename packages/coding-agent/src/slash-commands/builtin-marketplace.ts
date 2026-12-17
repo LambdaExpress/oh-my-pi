@@ -14,7 +14,7 @@ import { parseMarketplaceInstallArgs, parsePluginScopeArgs } from "./marketplace
 import type { SlashCommandSpec } from "./types";
 
 // Lazy loaders: keep marketplace/plugin/MCP-controller modules off interactive-mode startup
-// until the user actually invokes `/marketplace`, `/plugins`, or `/reload-plugins`.
+// until the user actually invokes `/marketplace`, `/plugins`, or `/reload keep`.
 async function loadMarketplaceHelper() {
 	return await import("./helpers/marketplace-manager");
 }
@@ -26,8 +26,7 @@ async function loadPluginManager() {
  * Reload the interactive session's plugin runtime: invalidate fs/plugin-root
  * caches, rediscover skills, file slash commands, and task agents, reset the
  * capability cache, and reconnect MCP servers (rebinding the session's MCP
- * tools). Shared by `/reload-plugins`'s TUI handler and the `handle`-adapter's
- * `reloadPlugins` hook so both honor the command's documented reload scope.
+ * tools). Backs the TUI runtime's `reloadPlugins` hook (`/reload`, `/plugins`).
  * Extension hooks, tools, and modules are bound once at session creation and
  * are not rebuilt here; changing them requires restarting omp.
  */

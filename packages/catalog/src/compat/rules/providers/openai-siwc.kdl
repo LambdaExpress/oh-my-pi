@@ -8,6 +8,10 @@ provider "openai-siwc" {
 		max-context-window 922000
 	}
 	on-api "openai-responses" priority=10 {
+		// Plan sharing accepts text and images, even when the base model can hear audio.
+		models "gpt-6.3-astra*" priority=10 {
+			input-modalities "text" "image"
+		}
 		stateful-responses #false
 		store-responses #false
 		supports-sampling-params #false

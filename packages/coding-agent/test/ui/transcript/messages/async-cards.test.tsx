@@ -386,6 +386,7 @@ it("keeps live and rebuilt folded message faces consistent and never hides consu
 					throw error;
 				},
 				imageLinks: () => undefined,
+				audioFile: () => undefined,
 				skillPath: () => undefined,
 				actions: () => false,
 				hour12: () => undefined,

@@ -37,6 +37,7 @@ import {
 	getActiveClients,
 	getActiveOrPendingClient,
 	getLspClientKey,
+	getClientForFile,
 	getOrCreateClient,
 	isRustAnalyzerClient,
 	type LspServerStatus,
@@ -306,8 +307,8 @@ async function selectClientForAction(
 	candidates: Array<[string, ServerConfig]>,
 	action: string,
 	cwd: string,
+	filePath: string,
 	signal: AbortSignal | undefined,
-	filePath?: string,
 ): Promise<SelectedClient | { unsupported: string[] }> {
 	const provider = ACTION_PROVIDERS[action];
 	const notes: string[] = [];
@@ -315,10 +316,10 @@ async function selectClientForAction(
 	for (const [name, config] of candidates) {
 		let client: LspClient;
 		try {
-			client = await getOrCreateClient(
+			client = await getClientForFile(
 				config,
 				filePath ? getLspFileCwd(filePath, config, cwd) : cwd,
-				undefined,
+				filePath,
 				signal,
 			);
 		} catch (err) {
@@ -775,7 +776,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails> {
 							reportedServers.push(serverName);
 							continue;
 						}
-						const client = await getOrCreateClient(serverConfig, serverCwd, undefined, signal);
+						const client = await getClientForFile(serverConfig, serverCwd, resolved, signal);
 						diagnosticsClient = client;
 						// Sync open dependencies, then make the server compute the target's
 						// diagnostics against current disk state. A report cached from an earlier
@@ -1491,7 +1492,9 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails> {
 				const requestCwd = resolvedTarget
 					? this.#fileClientCwd(resolvedTarget, chosenName, chosenConfig)
 					: this.session.cwd;
-				const client = await getOrCreateClient(chosenConfig, requestCwd, undefined, signal);
+				const client = resolvedTarget
+					? await getClientForFile(chosenConfig, this.session.cwd, resolvedTarget, signal)
+					: await getOrCreateClient(chosenConfig, requestCwd, undefined, signal);
 				if (documentPath) {
 					await prepareFileForRequest(client, documentPath, { signal });
 					if (!hasExplicitPayload) {
@@ -1842,13 +1845,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails> {
 
 		let requestedClient: LspClient | undefined;
 		try {
-			const selected = await selectClientForAction(
-				candidates,
-				action,
-				this.session.cwd,
-				signal,
-				resolvedFile ?? undefined,
-			);
+			const selected = await selectClientForAction(candidates, action, this.session.cwd, resolvedFile!, signal);
 			if ("unsupported" in selected) {
 				const ext = path.extname(resolvedFile!) || path.basename(resolvedFile!);
 				const notes = selected.unsupported.map(note => `  ${note}`).join("\n");

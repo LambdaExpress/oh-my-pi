@@ -11,7 +11,7 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { isRecord, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, raiseOomScore, Snowflake } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import {
 	createWorkerHandle,
@@ -74,8 +74,6 @@ export interface VmRunState {
 	parentToolCallId?: string;
 	onText?: (chunk: string) => void;
 	onDisplay?: (output: EvalDisplayOutput) => void;
-	/** Shows the user `out://` replies of the run's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
 	/** Each file the run's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
 	/** Host-side collector, never serialized into the worker. */
@@ -334,6 +332,13 @@ export async function invokeJsTool(
 	}
 
 	return { ok: true, ...parseEvalToolDescriptors(envelope, "js") };
+}
+
+/** A retained (or starting) VM can still run timers that write its original workspace. */
+export function hasVmContextOwnedBy(owner: string): boolean {
+	for (const vm of sessions.values()) if (vm.ownerIds.has(owner)) return true;
+	for (const startup of startingSessions.values()) if (startup.ownerIds.has(owner)) return true;
+	return false;
 }
 
 /** Whether `sessionKey` has a retained, live JS worker. */
@@ -755,6 +760,13 @@ function handleSessionMessage(session: JsSession, msg: WorkerOutbound): void {
 		case "tool-call":
 			void handleToolCall(session, msg);
 			return;
+		case "tool-cancel":
+			// Abort just that call; the run, and its other calls, carry on.
+			session.pending
+				.get(msg.runId)
+				?.toolCalls.get(msg.id)
+				?.controller.abort(new Error("Tool call cancelled by the cell"));
+			return;
 		case "result":
 			settlePending(session, msg);
 			return;
@@ -816,7 +828,6 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			signal: ctrl.signal,
 			runInKernelContext: pending.runInKernelContext,
 			cellTimeoutMs: pending.cellTimeoutMs,
-			onReply: pending.runState.onReply,
 			onText: pending.runState.onText,
 			onFileChange: pending.runState.onFileChange,
 			touchLog: pending.runState.touchLog,
@@ -1052,6 +1063,7 @@ function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 		outbox: true,
 	});
 	const pid = spawned.proc.pid;
+	raiseOomScore(pid);
 	const board = registerOnBoard({
 		kind: "external",
 		scope: { kind: "session", id: sessionId || `process-${process.pid}` },

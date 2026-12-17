@@ -443,12 +443,8 @@ export class MCPCommandController {
 					userClientSecret: config.oauth?.clientSecret,
 				});
 			} catch (oauthError) {
-				if (oauthError instanceof MCPOAuthCancelledError) {
-					this.#ctx.showStatus(t('Add cancelled for "{name}"', { name }));
-				} else {
-					this.#ctx.showError(
-						t('OAuth flow failed for "{name}": {error}', { name, error: errorMessage(oauthError) }),
-					);
+				if (!(oauthError instanceof MCPOAuthCancelledError)) {
+					this.#ctx.showError(`OAuth flow failed for "${name}": ${errorMessage(oauthError)}`);
 				}
 			}
 		}
@@ -1087,12 +1083,8 @@ export class MCPCommandController {
 			}
 			return outcome.config;
 		} catch (error) {
-			if (options.silent) return;
-			if (error instanceof MCPOAuthCancelledError) {
-				this.#ctx.showStatus(t('Reauthorization cancelled for "{name}"', { name }));
-			} else {
-				this.#ctx.showError(t("Failed to reauthorize server: {error}", { error: errorMessage(error) }));
-			}
+			if (options.silent || error instanceof MCPOAuthCancelledError) return;
+			this.#ctx.showError(`Failed to reauthorize server: ${errorMessage(error)}`);
 		}
 	}
 
@@ -1164,7 +1156,7 @@ export class MCPCommandController {
 	}
 
 	/**
-	 * Reconnect every configured MCP server and rebind the session's MCP tools (also used by `/reload-plugins`).
+	 * Reconnect every configured MCP server and rebind the session's MCP tools (also used by `/reload keep`).
 	 * Discovery options come from settings so reload honors startup's opt-outs, notably `mcp.enableProjectConfig`.
 	 */
 	async reloadServers(): Promise<void> {

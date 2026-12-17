@@ -5,6 +5,18 @@
 ### Fixed
 
 - Fixed the extension build script failing on Windows when the checkout path contains spaces (Bun Shell could not spawn with a space-containing working directory; zipping now runs through `Bun.spawnSync`).
+## [19.7.1] - 2026-12-17
+
+### Fixed
+
+- Fixed a lagging cursor in the browser relay during clicks and drags, including after a drop ([#22967](https://github.com/can1357/oh-my-pi/pull/22967) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.6.0] - 2026-12-12
+
+### Added
+
+- Use `/fast` and `/ultrafast` in panel-owned chats to toggle speed, or add `on` or `off` to set it explicitly.
+
 ## [19.4.9] - 2026-12-08
 
 ### Fixed

@@ -2,6 +2,8 @@ import type { AssistantMessage, ImageContent, SessionEntry, TextContent, ToolRes
 import { ChevronRight } from "lucide-react";
 import type { ReactNode } from "react";
 import { Fragment, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { portableCompactionSymbols } from "../../../../coding-agent/src/session/compaction/portable-symbols";
+import { compactionEntryLabel } from "../../../../coding-agent/src/session/compaction/transcript-label";
 import type { ActiveTool, ConnectionPhase } from "../../lib/client";
 import { fmtTokens } from "../../lib/format";
 import type { ToolRenderHost } from "../../tool-render";
@@ -187,6 +189,23 @@ function entryRowEqual(prev: EntryRowProps, next: EntryRowProps): boolean {
 }
 
 const EntryRow = memo(function EntryRow({ entry, results, active, host, assistantMode }: EntryRowProps): ReactNode {
+	const compaction = compactionEntryLabel(entry, portableCompactionSymbols);
+	if (compaction && !(entry.type === "custom_message" && entry.customType === "handoff")) {
+		if (entry.type === "custom_message" && !entry.display) return null;
+		let label = compaction;
+		let title = entry.timestamp;
+		if (entry.type === "compaction") {
+			title = entry.shortSummary ?? entry.summary;
+			const after = entry.tokensAfter === undefined ? "" : ` → ${fmtTokens(entry.tokensAfter)}`;
+			label += ` · ${fmtTokens(entry.tokensBefore)}${after} tokens`;
+			if (entry.warning) label += ` · ${entry.warning}`;
+		}
+		return (
+			<div className="tr-divider" title={title}>
+				<span>{label}</span>
+			</div>
+		);
+	}
 	switch (entry.type) {
 		case "message": {
 			const msg = entry.message;
@@ -234,7 +253,7 @@ const EntryRow = memo(function EntryRow({ entry, results, active, host, assistan
 			return (
 				<Row kind="custom" speaker="system" title={entry.timestamp}>
 					<div className="tr-custom">
-						<span className="tr-marker-label">{entry.customType}</span>
+						<span className="tr-marker-label">{compaction ?? entry.customType}</span>
 						<MsgContent content={entry.content} />
 					</div>
 				</Row>

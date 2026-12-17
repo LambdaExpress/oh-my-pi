@@ -4,6 +4,7 @@
  * `<provider>/<credential id>` target, and map a redeem outcome code to a
  * human message.
  */
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { t } from "../../i18n";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome, ResetCreditTarget } from "../../session/auth-storage";
@@ -17,9 +18,7 @@ const CLAUDE_PROVIDER_ID = "anthropic";
 /** Provider name shown beside each exact saved-reset account option. */
 export function formatResetProviderName(provider: string): string {
 	if (provider === SIWC_PROVIDER) return t("Local Codex");
-	if (provider === CODEX_PROVIDER_ID) return "Codex";
-	if (provider === CLAUDE_PROVIDER_ID) return "Claude";
-	return provider;
+	return providerDisplayName(provider);
 }
 
 /** Strip control characters and fold line breaks so stored or provider text stays on one line. */

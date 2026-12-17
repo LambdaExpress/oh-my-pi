@@ -11,6 +11,22 @@
 - Added session-room thinking controls: state frames advertise the configured selector and current model's supported choices, and writable guests can select one with `thinking-change`.
 - Added session-room model frames: guest `model-list`/`model-change` variants and the host `model-list` reply carrying `WireModel[]`.
 - Added control-room wire contracts (`ControlGuestFrame`/`ControlHostFrame`/`SessionSummary`/`SessionStatus`) for multi-session core mode: guests can list, create, resume, and drop sessions through a `ctrl-` room, with read-only peers stripped of session links.
+## [19.7.1] - 2026-12-17
+
+### Added
+
+- TSP overlays now accept `meta` for muted text after the title and `end` for a child at the end of the title row.
+- TSP `editor` and `input` components can now use the `hold` prop to specify which keys to track. The terminal emits a `hold` event when a tracked key hold begins and again when it ends.
+
+## [19.7.0] - 2026-12-15
+
+### Added
+
+- Added TSP `live-audio` support so terminal viewers can host a program’s live voice audio. The feature adds `audio-endpoints`, `live-levels`, and `live-ended` events and `live-offer`, `live-answer`, `live-mute`, and `live-close` queries.
+- TSP `change` events now accept a string `value` when a pasted-text chip (`omp.composer.chip` with `kind: "paste"`) is edited.
+- TSP `diff` props now accept `stream` to indicate that a diff is still arriving. In automatic layout mode, Tern keeps the diff in a unified view until it is complete.
+- TSP `tool` props now accept `expired` for calls that time out without producing output. Tern displays a strikethrough on the tool icon for these calls.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

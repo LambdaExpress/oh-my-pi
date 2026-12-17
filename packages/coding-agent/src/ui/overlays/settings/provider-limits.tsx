@@ -4,6 +4,7 @@
  * "Clear all limits" once any is set), then a number field for the picked provider. Shown by the settings window as
  * an `omp.prefs.editor` child (no page control fits a per-provider map); its keys are the program's.
  */
+import { authPolicyFor, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type Accessor, type JSXNode, type KeyEvent, read, type Reactive, signal } from "@oh-my-pi/pi-tui";
 import type { SettingsHost } from "../../../config/settings-defs";
 import { t } from "../../../i18n";
@@ -15,6 +16,17 @@ import { bindingGlyph } from "../../styles/panels/common";
 const CLEAR_ALL = "__clear_all";
 /** Rows the provider list shows before it scrolls. */
 const LIST_ROWS = 12;
+
+/** The concurrent-request ceiling `provider`'s plan declares (auth rule `max-in-flight`); a setting can only lower it. */
+function planLimit(provider: string): number | undefined {
+	return authPolicyFor(provider)?.maxInFlight;
+}
+
+/** What actually bounds `provider`: the user's limit, capped by the plan's, or the plan's alone. */
+function limitDetail(configured: number | undefined, plan: number | undefined): string {
+	if (configured === undefined) return plan === undefined ? "Unlimited" : `Plan limit: ${plan}`;
+	return plan !== undefined && configured >= plan ? `Limit: ${plan} (plan limit)` : `Limit: ${configured}`;
+}
 
 /** An open limits editor. */
 export interface ProviderLimitsEditor {
@@ -63,14 +75,17 @@ export function createProviderLimitsEditor(
 		const ids = [...new Set([...providers, ...Object.keys(current)])].sort((a, b) => a.localeCompare(b));
 		const out: Choice[] = ids.map(id => ({
 			value: id,
-			label: id,
-			detail: () => (current[id] === undefined ? t("Unlimited") : t("Limit: {limit}", { limit: current[id] })),
+			label: providerDisplayName(id),
+			detail: () => limitDetail(current[id], planLimit(id)),
 		}));
 		if (Object.keys(current).length > 0)
 			out.push({
 				value: CLEAR_ALL,
-				label: () => t("Clear all limits"),
-				detail: () => t("Make every provider unlimited"),
+				label: t("Clear all limits"),
+				detail: () =>
+					ids.some(id => planLimit(id) !== undefined)
+						? "Remove every limit you set; plan limits still apply"
+						: "Make every provider unlimited",
 			});
 		return out;
 	};
@@ -95,6 +110,11 @@ export function createProviderLimitsEditor(
 			const limit = Number(value);
 			if (!Number.isFinite(limit) || limit <= 0) {
 				error.set("Limit must be a positive number.");
+				return;
+			}
+			const plan = planLimit(id);
+			if (plan !== undefined && Math.floor(limit) > plan) {
+				error.set(`The plan allows at most ${plan} concurrent request${plan === 1 ? "" : "s"}.`);
 				return;
 			}
 			next[id] = Math.max(1, Math.floor(limit));
@@ -150,13 +170,16 @@ export function createProviderLimitsEditor(
 		<col>
 			{() => {
 				const editing = provider();
-				if (editing !== null)
+				if (editing !== null) {
+					const plan = planLimit(editing);
 					return (
 						<Field
-							label={t("Max In-Flight Requests: {provider}", { provider: editing })}
-							description={t(
-								"Enter a positive number. Decimals round down. Clear the field to make this provider unlimited.",
-							)}
+							label={`Max In-Flight Requests: ${providerDisplayName(editing)}`}
+							description={
+								plan === undefined
+									? "Enter a positive number. Decimals round down. Clear the field to make this provider unlimited."
+									: `Enter a positive number up to the plan limit of ${plan}. Decimals round down. Clear the field to use the plan limit.`
+							}
 							control={
 								<input text={() => line().text} cursor={() => line().cursor} prompt="> " sendable={false} />
 							}
@@ -167,11 +190,12 @@ export function createProviderLimitsEditor(
 							})}
 						/>
 					);
+				}
 				return (
 					<Field
 						label={t("Max In-Flight Requests")}
 						description={t(
-							"Select a provider, enter a positive number to cap concurrent LLM requests, or clear it for unlimited.",
+							"Select a provider, enter a positive number to cap concurrent LLM requests, or clear it to remove your limit (a plan limit still applies).",
 						)}
 						control={
 							<col role="omp.select">

@@ -27,6 +27,7 @@ import { useModeHarness } from "../helpers/tcodingagen19";
 
 const ESCAPE = "\x1b[27u";
 const ENTER = "\r";
+const FORM = `<form><label><input type="radio" name="db" value="sqlite" checked> SQLite</label></form>`;
 
 interface NativeUi {
 	node(kind: string, key?: string): NativeNode;
@@ -107,7 +108,6 @@ describe("sheets Tern draws", () => {
 			"",
 			theme.style("strong", "Messages"),
 			`${theme.fg("dim", "User:")} 2`,
-			`${theme.fg("dim", "Append-Only:")} on`,
 			"",
 			theme.style("strong", "MCP Servers"),
 			theme.fg("dim", "None connected"),
@@ -116,15 +116,12 @@ describe("sheets Tern draws", () => {
 
 		const screen = expectLayout(ui, "sessionInfo", "md", "center", "Session info");
 		expect(screen.k).toBe("col");
-		// The id leads the identity fields; a provider fact printed with the counts joins the provider.
+		// The id leads the identity fields.
 		const [identity] = ui.children(screen);
 		expect(ui.children(identity!).map(field => field.id.split("/").at(-1))).toEqual(["id", "file"]);
 		expect(ui.node("kv").p).toMatchObject({
 			role: "omp.info.kv",
-			items: [
-				{ k: "Name", v: [{ s: "mono", t: "parity" }] },
-				{ k: "Append-only", v: [{ s: "mono", t: "on" }] },
-			],
+			items: [{ k: "Name", v: [{ s: "mono", t: "parity" }] }],
 		});
 		// A line that is no `Key: value` pair is a note of its group.
 		const servers = ui.children(screen).at(-2)!;
@@ -171,16 +168,21 @@ describe("sheets Tern draws", () => {
 		expect(ui.node("item", "ultrafast").p.icon).toBe("rocket");
 	});
 
-	it("mounts the jobs sheet as Background jobs and closes it from its Close control", async () => {
+	it("mounts the jobs sheet as Background jobs and closes it on Escape", async () => {
 		const { session } = harness;
 		await using ui = await nativeShell(mode.shell);
 		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
 		const closed = await overDraft(ui, () => mode.showJobsSheet());
 
-		const screen = expectLayout(ui, "jobs", "lg", "center", "Background jobs");
+		expect(sheetOf(ui).props).toEqual({
+			role: "omp.overlay.jobs",
+			size: "lg",
+			anchor: "center",
+			modal: true,
+			aria: "Background jobs",
+		});
 
-		const close = ui.children(ui.children(screen).at(-1)!).at(-1)!;
-		ui.send({ ev: "action", sf: ui.sf, id: close.id, act: "close" });
+		ui.type(ESCAPE);
 		closed();
 	});
 
@@ -207,10 +209,16 @@ describe("sheets Tern draws", () => {
 			Object.defineProperty(session, "isStreaming", { get: () => streaming, configurable: true });
 			try {
 				const closed = await overDraft(ui, () => ui.type(remap ? "\x1b[107;3u" : "\x1b[106;3u"));
-				expectLayout(ui, "jobs", "lg", "center", "Background jobs");
+				expect(sheetOf(ui).props).toEqual({
+					role: "omp.overlay.jobs",
+					size: "lg",
+					anchor: "center",
+					modal: true,
+					aria: "Background jobs",
+				});
 				if (withJobs) {
-					expect(ui.node("item", "shortcut-job").p.label).toEqual(
-						expect.arrayContaining([expect.objectContaining({ t: "shortcut job" })]),
+					expect(ui.node("tabs", "tabs").p.items).toContainEqual(
+						expect.objectContaining({ id: "shortcut-job", label: "shortcut job" }),
 					);
 				} else {
 					const title = ui.children(ui.node("col", "empty")).find(node => node.p.role === "omp.jobs.empty.title");
@@ -225,6 +233,30 @@ describe("sheets Tern draws", () => {
 			}
 		},
 	);
+
+	// Regression: the ask took the keys from under the modal sheet, so Esc cancelled the hidden ask and
+	// left the sheet open with no key reaching it.
+	it("leaves the keys with the jobs sheet while an ask arrives under it, then hands them to the ask", async () => {
+		const { session } = harness;
+		await using ui = await nativeShell(mode.shell);
+		await mode.initHooksAndCustomTools();
+		vi.spyOn(session, "getAsyncJobTree").mockReturnValue({ running: [], recent: [], agents: [] });
+		mode.showJobsSheet();
+		const sheet = mode.shell.focused();
+		const abort = new AbortController();
+		const form = mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
+		if (!form) throw new Error("the interactive mode offers no form dialog");
+		try {
+			expect(mode.shell.focused()).toBe(sheet);
+
+			ui.type(ESCAPE);
+			expect(mode.shell.overlays.open()).toBe(false);
+			expect(mode.shell.focused()?.props().role).toBe("omp.ask.card");
+		} finally {
+			abort.abort();
+			await form;
+		}
+	});
 
 	it("titles the plan review sheet by the plan's heading and cancels it on Escape", async () => {
 		const { session } = harness;

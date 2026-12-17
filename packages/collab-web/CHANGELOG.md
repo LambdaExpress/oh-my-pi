@@ -17,6 +17,12 @@
 - Completed turns now collapse intermediate thinking, tool calls, and progress text behind one expandable process summary while keeping the user prompt and final answer visible; abnormal runs stay expanded. Added motion-token-based transitions for transcript rows, process disclosure, session views, sidebars, Composer cards, model/thinking menus, and agent rails with reduced-motion support.
 - Added working keyboard shortcuts for new session, open project, project-sidebar toggle, Composer focus, and settings, with a reference panel in Settings. Settings now close when the desktop backdrop is clicked while preserving clicks inside the dialog.
 - Added Tauri-only custom window chrome with a unified draggable title bar and minimize, maximize/restore, and close-to-tray controls; ordinary browser sessions remain frameless.
+## [19.5.1] - 2026-12-11
+
+### Fixed
+
+- Web guests now see the preselected or recommended answer to a host’s question. Actions such as Other and Chat no longer display answer-choice markers ([#22250](https://github.com/can1357/oh-my-pi/issues/22250), [#22381](https://github.com/can1357/oh-my-pi/pull/22381) by [@itsvedantkumar](https://github.com/itsvedantkumar)).
+
 ## [19.4.10] - 2026-12-09
 
 ### Fixed

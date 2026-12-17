@@ -3,10 +3,19 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { t } from "../../i18n";
 import type { OAuthAccountIdentity } from "../../session/auth-storage";
 import { type AiuTotals, formatAiuCredits } from "../../session/aiu-billing";
-import { collapseSharedUsageReports, shownWindowLabel, summarizeUsageResetCredits } from "../../session/usage-display";
+import {
+	collapseSharedUsageReports,
+	formatAllowance,
+	formatLimitTitle,
+	formatModelShares,
+	shownWindowLabel,
+	summarizeUsageResetCredits,
+	usageUnavailable,
+} from "../../session/usage-display";
 import type { SlashCommandRuntime } from "../types";
 import { formatCodexUsageReportLabel, reportMatchesActiveAccount } from "./active-oauth-account";
-import { formatCoarseDuration, formatProviderName, renderAsciiBar } from "../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { formatCoarseDuration, renderAsciiBar } from "../../modes/view-model/chrome/format";
 import { oneLine } from "./reset-usage";
 import { formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
@@ -132,7 +141,7 @@ function renderUsageReports(
 	const grouped = Map.groupBy(displayReports, report => report.provider);
 	for (const provider of [...grouped.keys()].sort((left, right) => left.localeCompare(right))) {
 		const providerReports = grouped.get(provider)!;
-		lines.push("", formatProviderName(provider));
+		lines.push("", providerDisplayName(provider));
 		const reportingModels = usageModelSelectors.filter(selector => selector.startsWith(`${provider}/`));
 		if (reportingModels.length > 0) {
 			lines.push(t("  Models with usage data"), ...reportingModels.map(selector => `    ${sanitizeText(selector)}`));
@@ -154,16 +163,12 @@ function renderUsageReports(
 			}
 			for (const limit of report.limits) {
 				const window = limit.window?.label ?? limit.scope.windowId;
-				// Skip the tier suffix when the label already names it (e.g. Anthropic's
-				// "Claude 7 Day (Fable)" with scope.tier "fable") — mirrors limitTitle in usage-cli.
-				const tier =
-					limit.scope.tier && !limit.label.toLowerCase().includes(limit.scope.tier.toLowerCase())
-						? ` (${limit.scope.tier})`
-						: "";
+				const allowance = formatAllowance(limit);
+				const title = formatLimitTitle(limit);
 				lines.push(
-					`- ${limit.label}${tier}${formatWindowSuffix(limit.label, window)}`,
-					`  ${formatUsageReportAccount(report, providerReports, limit, reportIndex)}: ${formatUsageAmount(limit)}${inUse ? t("  ← in use by this session") : ""}`,
-					`  ${renderAsciiBar(limit.amount.usedFraction)}`,
+					`- ${title}${formatWindowSuffix(title, window)}`,
+					`  ${formatUsageReportAccount(report, providerReports, limit, reportIndex)}: ${allowance ?? formatUsageAmount(limit)}${inUse ? t("  ← in use by this session") : ""}`,
+					`  ${renderAsciiBar(limit.amount.usedFraction, { showPercent: !allowance })}`,
 				);
 				if (limit.window?.resetsAt && limit.window.resetsAt > nowMs) {
 					lines.push(
@@ -173,6 +178,7 @@ function renderUsageReports(
 						}),
 					);
 				}
+				for (const line of formatModelShares(limit)) lines.push(`  ${line}`);
 				if (limit.notes && limit.notes.length > 0) lines.push(`  ${limit.notes.map(oneLineNote).join(" • ")}`);
 			}
 		}
@@ -197,8 +203,12 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 			modelRegistry: runtime.session.modelRegistry,
 			fetchUsageReports: provider.fetchUsageReports.bind(provider),
 		});
+		const currentProvider = runtime.session.model?.provider;
+		const unavailable =
+			currentProvider === "google-ai-ultra" && !reports?.some(report => report.provider === currentProvider)
+				? `${providerDisplayName(currentProvider)}: ${usageUnavailable(currentProvider)}`
+				: undefined;
 		if (reports && reports.length > 0) {
-			const currentProvider = runtime.session.model?.provider;
 			const activeAccount = currentProvider
 				? runtime.session.modelRegistry.authStorage.oauth.identity(currentProvider, runtime.session.sessionId)
 				: undefined;
@@ -209,10 +219,10 @@ export async function buildUsageReportText(runtime: SlashCommandRuntime): Promis
 				providerId => (providerId === currentProvider ? activeAccount : undefined),
 				usageModelSelectors,
 			);
-			return sessionAiuLines.length > 0
-				? `${report}\n\n${t("Session spend")}\n${sessionAiuLines.join("\n")}`
-				: report;
+			const text = unavailable ? `${report}\n\n${unavailable}` : report;
+			return sessionAiuLines.length > 0 ? `${text}\n\n${t("Session spend")}\n${sessionAiuLines.join("\n")}` : text;
 		}
+		if (unavailable) return unavailable;
 	}
 
 	const stats = runtime.session.sessionManager.getUsageStatistics();

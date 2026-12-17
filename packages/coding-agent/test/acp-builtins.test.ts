@@ -246,16 +246,23 @@ describe("ACP builtin slash commands", () => {
 		expect(output).toEqual([]);
 	});
 
-	it("reports that /reload-plugins leaves extension hooks and tools for a restart", async () => {
+	it("reloads without folding on /reload keep and reports what stays for a restart", async () => {
 		const { output, runtime } = createRuntime();
 		let reloads = 0;
 		runtime.reloadPlugins = async () => {
 			reloads++;
 		};
-		expect(await run("/reload-plugins", runtime)).toEqual(CONSUMED);
+		let folds = 0;
+		Object.defineProperty(runtime.session, "headChangeHeld", { get: () => true, configurable: true });
+		spyOn(runtime.session, "foldHead").mockImplementation(async () => {
+			folds++;
+			return true;
+		});
+		expect(await run("/reload keep", runtime)).toEqual(CONSUMED);
 		expect(reloads).toBe(1);
+		expect(folds).toBe(0);
 		expect(output).toEqual([
-			"Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes.",
+			"Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.\nExtension hooks and tools are unchanged; restart omp to apply their changes.",
 		]);
 	});
 
@@ -293,7 +300,7 @@ describe("ACP builtin slash commands", () => {
 		});
 
 		expect(await run("/usage", runtime)).toEqual(CONSUMED);
-		expect(output[0]).toContain("Openai Codex");
+		expect(output[0]).toContain("OpenAI Codex");
 		expect(output[0]).toContain("5 hours (prolite)");
 		expect(output[0]).toContain("user@example.com: 0.24 unknown used (76.0% left)");
 		expect(output[0]).toContain("resets in");
@@ -786,6 +793,8 @@ describe("/move", () => {
 			expect(reloadForCwd).toHaveBeenCalledWith(targetDir);
 			expect(configNotified).toBe(1);
 			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+			// Nothing happened in the session yet: the model needs no notice.
+			expect(session.agent.state.messages).toEqual([]);
 			// Bash tools and discovery must run in the new project.
 			expect(getProjectDir()).toBe(path.resolve(targetDir));
 		} finally {

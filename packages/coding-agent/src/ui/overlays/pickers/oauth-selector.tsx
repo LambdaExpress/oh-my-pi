@@ -27,7 +27,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import type { TspPickerAction, TspPickerItem, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { t } from "../../../i18n";
-import { connectedProviderName } from "../../../modes/view-model/chrome/format";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerMark } from "../../../modes/view-model/overlays/model-browser";
 import { fuzzyFilter } from "../../../utils/fuzzy";
 import "../../styles/pickers/oauth";
@@ -167,7 +167,7 @@ export function OAuthSelector(props: OAuthSelectorProps): JSXNode {
 
 	const nameOf = (provider: OAuthProviderInfo): string =>
 		!login || (provider.loginGroup && auth.credentials.has(provider.storeCredentialsAs ?? provider.id))
-			? connectedProviderName(provider.id, provider.name)
+			? providerDisplayName(provider.id)
 			: provider.name;
 	const providerSearchText = (provider: OAuthProviderInfo): string => {
 		let text = `${nameOf(provider)} ${provider.name} ${provider.id}`;

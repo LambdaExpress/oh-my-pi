@@ -28,7 +28,8 @@ import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
-import { formatProviderName } from "../modes/view-model/chrome/format";
+import { formatResetProviderName } from "../slash-commands/helpers/reset-usage";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -50,9 +51,13 @@ import {
 } from "../session/reset-fence";
 import {
 	collapseSharedUsageReports,
+	formatAllowance,
 	formatLimitTitle,
+	formatModelShares,
+	isCriticalAllowance,
 	shownWindowLabel,
 	summarizeUsageResetCredits,
+	usageUnavailable,
 } from "../session/usage-display";
 import { reportMatchesStatus } from "../session/claude-auto-reset";
 import {
@@ -64,7 +69,6 @@ import {
 import { formatCodexUsageReportLabel, usageReportIdentity } from "../slash-commands/helpers/active-oauth-account";
 import {
 	describeRedeemOutcome,
-	formatResetProviderName,
 	formatResetUsageAccountLine,
 	normalizeResetProvider,
 	oneLine,
@@ -285,6 +289,8 @@ function localizedUnitSuffix(unit: UsageUnit): string {
 }
 
 function describeAmount(limit: UsageLimit): string {
+	const allowance = formatAllowance(limit);
+	if (allowance) return allowance;
 	const amount = limit.amount;
 	const parts: string[] = [];
 	const absoluteUnit = amount.unit !== "percent" && amount.unit !== "unknown";
@@ -322,12 +328,11 @@ function describeAmount(limit: UsageLimit): string {
 	return parts.join(" · ");
 }
 
-function renderBar(limit: UsageLimit): string {
+function renderBar(limit: UsageLimit, color: (text: string) => string): string {
 	const fraction = resolveUsedFraction(limit);
 	if (fraction === undefined) return chalk.dim("·".repeat(BAR_WIDTH));
 	const clamped = Math.min(Math.max(fraction, 0), 1);
 	const filled = Math.round(clamped * BAR_WIDTH);
-	const color = STATUS_COLOR[resolveStatus(limit)];
 	return color("█".repeat(filled)) + chalk.dim("░".repeat(BAR_WIDTH - filled));
 }
 
@@ -393,8 +398,8 @@ function formatAccountHeader(
 	nowMs: number,
 	redaction?: Map<string, string>,
 ): string {
-	const status = aggregateStatus(report.limits);
-	let header = `${STATUS_COLOR[status]("●")} ${formatReportIdentity(report, peers, index, redaction)}`;
+	const color = report.limits.some(isCriticalAllowance) ? chalk.red : STATUS_COLOR[aggregateStatus(report.limits)];
+	let header = `${color("●")} ${formatReportIdentity(report, peers, index, redaction)}`;
 	if (report.metadata?.daybreak === true) header += chalk.cyan(" · daybreak");
 	const resets = summarizeUsageResetCredits(report.resetCredits, nowMs);
 	if (resets && resets.bankedCount > 0) {
@@ -435,7 +440,7 @@ function formatAccountHeader(
 }
 
 function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number): string[] {
-	const status = resolveStatus(limit);
+	const color = isCriticalAllowance(limit) ? chalk.red : STATUS_COLOR[resolveStatus(limit)];
 	const title = limitTitle(limit);
 	const padded = title.padEnd(labelWidth);
 	const details: string[] = [describeAmount(limit)];
@@ -448,9 +453,8 @@ function formatLimitLine(limit: UsageLimit, labelWidth: number, nowMs: number): 
 			}),
 		);
 	}
-	const lines = [
-		`      ${STATUS_COLOR[status]("●")} ${padded}  ${renderBar(limit)}  ${chalk.dim(details.join(" · "))}`,
-	];
+	const lines = [`      ${color("●")} ${padded}  ${renderBar(limit, color)}  ${chalk.dim(details.join(" · "))}`];
+	for (const line of formatModelShares(limit)) lines.push(`        ${chalk.dim(line)}`);
 	if (limit.notes && limit.notes.length > 0) {
 		lines.push(`        ${chalk.dim(limit.notes.join(" · "))}`);
 	}
@@ -538,12 +542,9 @@ export interface ProviderWindowStat {
  * reporting it separately keeps a spent scoped cap visible next to the umbrella remainder.
  * Only Anthropic and Codex use `tier` for such a pool; other providers (Copilot, Devin, Muse Code)
  * put the subscription plan there, which must not split one window per plan. Codex meters that
- * carry no tier fall back to the limit-id slug. Google AI Ultra answers its allowance once per
- * model and the answers differ (a model spent on an account whose other models are untouched),
- * so each model id is its own meter.
+ * carry no tier fall back to the limit-id slug.
  */
 function meterForLimit(report: UsageReport, limit: UsageLimit): string | undefined {
-	if (report.provider === "google-ai-ultra") return limit.scope.modelId;
 	if (report.provider !== "anthropic" && report.provider !== "openai-codex") return undefined;
 	const tier = limit.scope.tier?.trim().toLowerCase();
 	if (tier) return tier;
@@ -557,9 +558,8 @@ function meterForLimit(report: UsageReport, limit: UsageLimit): string | undefin
  *
  * Limits are bucketed by window duration (5h, 7d, ...). Within a bucket each
  * account contributes its single highest used fraction. Limits that hold their
- * own pool inside a window keep their own bucket: a model-scoped tier cap,
- * Codex chat versus Spark, which can share a window duration, and each Google
- * AI Ultra model's allowance.
+ * own pool inside a window keep their own bucket: a model-scoped tier cap, or
+ * Codex chat versus Spark, which can share a window duration.
  */
 export function computeProviderWindowStats(reports: UsageReport[]): ProviderWindowStat[] {
 	const buckets = new Map<string, { window: string; durationMs?: number; meter?: string; fractions: number[] }>();
@@ -990,7 +990,7 @@ export function formatUsageBreakdown(
 		const accountCount = providerReports.length + providerUnreported.length;
 		lines.push("");
 		const accountWord = accountCount === 1 ? t("account") : t("accounts");
-		lines.push(`${chalk.bold.cyan(formatProviderName(provider))} ${chalk.dim(`— ${accountCount} ${accountWord}`)}`);
+		lines.push(`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`— ${accountCount} ${accountWord}`)}`);
 		// Provider-wide disclaimers render once per provider, not per limit.
 		const providerNotes = [...new Set(providerReports.flatMap(report => report.notes ?? []))];
 		for (const note of providerNotes)
@@ -1033,7 +1033,7 @@ export function formatUsageBreakdown(
 			lines.push(
 				rejected
 					? `  ${chalk.red(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${rejected}`)}`
-					: `  ${chalk.dim("○")} ${chalk.dim(t("{label} — no usage data", { label }))}`,
+					: `  ${chalk.dim("○")} ${chalk.dim(t("{label} — {message}", { label, message: t(usageUnavailable(provider)) }))}`,
 			);
 			if (policyOptions && account.type === "oauth" && policyProviders.has(provider)) {
 				lines.push(
@@ -1067,14 +1067,18 @@ export function formatUsageBreakdown(
 
 		const stats = computeProviderWindowStats(providerReports);
 		if (stats.length > 0) {
-			const limits = providerReports.flatMap(report => report.limits);
+			// A tenth of a percent is still usable allowance, not 0.00 accounts left.
+			const precision = provider === "google-ai-ultra" ? 3 : 2;
 			const parts = stats.map(stat => {
-				// A model's own allowance goes by its rows' title (`Carbon`), other meters by window and meter.
-				const model = stat.meter && limits.find(limit => !limit.scope.tier && limit.scope.modelId === stat.meter);
 				const meterLabel = stat.meter ? ` (${stat.meter.charAt(0).toUpperCase()}${stat.meter.slice(1)})` : "";
+				const model =
+					stat.meter &&
+					providerReports
+						.flatMap(report => report.limits)
+						.find(limit => !limit.scope.tier && limit.scope.modelId === stat.meter);
 				const name = model ? limitTitle(model) : `${stat.window}${meterLabel}`;
 				const accountWord = stat.accounts === 1 ? t("account") : t("accounts");
-				return `${name} → ${stat.usedAccounts.toFixed(2)}/${stat.accounts} ${t("{accounts} used ({remaining}× quota left)", { accounts: accountWord, remaining: stat.remainingAccounts.toFixed(2) })}`;
+				return `${name} → ${stat.usedAccounts.toFixed(precision)}/${stat.accounts} ${t("{accounts} used ({remaining}× quota left)", { accounts: accountWord, remaining: stat.remainingAccounts.toFixed(precision) })}`;
 			});
 			lines.push(`  ${chalk.dim(t("capacity: {parts}", { parts: parts.join(" · ") }))}`);
 		}
@@ -1202,7 +1206,7 @@ export function formatUsageHistory(
 		const accounts = providers.get(provider) ?? new Map<string, HistoryAccount>();
 		lines.push("");
 		const accountWord = accounts.size === 1 ? t("account") : t("accounts");
-		lines.push(`${chalk.bold.cyan(formatProviderName(provider))} ${chalk.dim(`— ${accounts.size} ${accountWord}`)}`);
+		lines.push(`${chalk.bold.cyan(providerDisplayName(provider))} ${chalk.dim(`— ${accounts.size} ${accountWord}`)}`);
 		const sortedAccounts = [...accounts.values()].sort((a, b) => a.label.localeCompare(b.label));
 		const reports = provider === "openai-codex" ? sortedAccounts.map(historyIdentityReport) : undefined;
 		for (const [index, account] of sortedAccounts.entries()) {
@@ -1319,7 +1323,7 @@ function formatOrgPolicyRejections(
 		...rejected.map(account => {
 			const label = accountIdentityLabel(account, redaction);
 			const wait = formatDuration(account.blockedUntilMs - nowMs);
-			return `  ${formatProviderName(account.provider)} · ${label} — ${chalk.red(account.status)} ${chalk.dim(`(retry in ${wait})`)}`;
+			return `  ${providerDisplayName(account.provider)} · ${label} — ${chalk.red(account.status)} ${chalk.dim(`(retry in ${wait})`)}`;
 		}),
 	].join("\n");
 }

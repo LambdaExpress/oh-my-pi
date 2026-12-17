@@ -119,7 +119,7 @@ describe("context injection recording", () => {
 		await createSession([{ path: "/project/AGENTS.md", content: AGENTS_MD }]);
 		expect(recordedInjections()).toHaveLength(1);
 
-		await session!.refreshBaseSystemPrompt();
+		await session!.proposeHeadRefresh();
 
 		expect(recordedInjections()).toHaveLength(1);
 	});

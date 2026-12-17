@@ -175,6 +175,7 @@ async function createContext(overrides: ContextOptions = {}) {
 		return cloneManager;
 	});
 	const ctx = createInteractiveModeContext({
+		dispatchTangent: vi.fn(() => ({ start: vi.fn(), [Symbol.dispose]: vi.fn() })),
 		session,
 		sessionManager,
 		settings,
@@ -405,6 +406,7 @@ describe("TanCommandController", () => {
 			},
 		);
 		expect(harness.register).toHaveBeenCalledWith("task", "/tan write the release note", expect.any(Function), {
+			startTime: expect.any(Number),
 			ownerId: MAIN_AGENT_ID,
 			scopeId: harness.scopeId,
 			agentId: harness.agentId,
@@ -418,7 +420,12 @@ describe("TanCommandController", () => {
 			expect.objectContaining({
 				content: "write the release note",
 				excludeFromContext: true,
-				details: { jobId: "job-123", work: "write the release note", sessionFile: harness.cloneFile },
+				details: {
+					jobId: "job-123",
+					agentId: harness.agentId,
+					work: "write the release note",
+					sessionFile: harness.cloneFile,
+				},
 			}),
 		]);
 		await harness.cloneManager.flush();

@@ -6,6 +6,8 @@ import { Marked } from "@oh-my-pi/pi-utils/marked";
 import { systemPythonCandidates } from "../../src/eval/py/venv";
 import { PYTHON_INTERRUPT_EVENT_ENV, WindowsInterruptEvent } from "../../src/eval/py/windows-interrupt";
 import type { EvalView } from "../../src/tools/details/eval";
+import { compactionEntryLabel } from "../../src/session/compaction/transcript-label";
+import { portableCompactionSymbols } from "../../src/session/compaction/portable-symbols";
 
 /** One NDJSON frame the Python eval runner writes to stdout. */
 export interface RunnerFrame {
@@ -204,6 +206,8 @@ export function renderExportViewer(
 		window,
 		document,
 		ompMarkdown: { Marked },
+		ompCompactionEntryLabel: (entry: Parameters<typeof compactionEntryLabel>[0]) =>
+			compactionEntryLabel(entry, portableCompactionSymbols),
 		hljs: { getLanguage: () => false, highlight: () => ({ value: "" }), highlightAuto: () => ({ value: "" }) },
 		URL,
 		URLSearchParams,

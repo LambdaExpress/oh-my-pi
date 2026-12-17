@@ -100,10 +100,10 @@ async function execute(params: LspParams, initOptions: FakeLspOptions): Promise<
 	return executeConfigured(params);
 }
 
-async function serverState() {
+async function serverState(root?: string) {
 	const config = getConfig(cwd).servers[SERVER_NAME]!;
 	const file = await workspaceDocumentPath(cwd, queriedFile);
-	const client = await getOrCreateClient(config, getLspFileCwd(file, config, cwd));
+	const client = await getOrCreateClient(config, root ?? getLspFileCwd(file, config, cwd));
 	return (await sendRequest(client, "test/state", {})) as {
 		didOpen: Record<string, number>;
 		didClose: string[];
@@ -265,6 +265,34 @@ it("does not label the directly initialized checkout unloaded for command-only c
 	expect(output).toContain("Run server command");
 	expect(output).not.toContain("cannot load the checkout");
 });
+
+it.each(["a linked worktree", "a copy borrowing the repository's objects"] as const)(
+	"serves %s of the session's repository from a server rooted there",
+	async kind => {
+		const gitDir = path.join(cwd, ".git");
+		await Bun.write(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+		await fs.mkdir(path.join(gitDir, "objects"), { recursive: true });
+		await fs.mkdir(path.join(gitDir, "refs", "heads"), { recursive: true });
+		if (kind === "a linked worktree") {
+			await Bun.write(path.join(gitDir, "worktrees", "feature", "HEAD"), "ref: refs/heads/feature\n");
+			await Bun.write(path.join(gitDir, "worktrees", "feature", "commondir"), "../..\n");
+		} else {
+			const copyGitDir = path.join(checkout, ".git");
+			await fs.rm(copyGitDir);
+			await Bun.write(path.join(copyGitDir, "HEAD"), "ref: refs/heads/main\n");
+			await fs.mkdir(path.join(copyGitDir, "refs", "heads"), { recursive: true });
+			await Bun.write(path.join(copyGitDir, "objects", "info", "alternates"), `${path.join(gitDir, "objects")}\n`);
+		}
+
+		const output = await references([location(queriedFile, 0, 4)], false);
+		expect(output).toContain(`${FILE}:1:5`);
+		expect(output).not.toContain("cannot load the checkout");
+		const checkoutClient = await getOrCreateClient(getConfig(cwd).servers[SERVER_NAME]!, checkout);
+		const state = (await sendRequest(checkoutClient, "test/state", {})) as { didOpen: Record<string, number> };
+		expect(Object.keys(state.didOpen)).toEqual([fileToUri(path.join(checkout, "src", FILE))]);
+		expect(Object.keys((await serverState(cwd)).didOpen)).toEqual([]);
+	},
+);
 
 it("opens a checkout alias under the canonical initialized root", async () => {
 	await references([]);

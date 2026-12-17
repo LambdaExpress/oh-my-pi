@@ -11,7 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { FileLock, Process } from "@oh-my-pi/pi-natives";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
-import { closeDaemonClient, probeDaemon } from "../../src/daemon/client";
+import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
 import { daemonLockPath } from "../../src/daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "../../src/daemon/protocol";
 
@@ -68,6 +68,22 @@ export class IsolatedDaemon {
 		process.env[DAEMON_DIR_ENV] = dir;
 		delete process.env[DAEMON_TCP_ENV];
 		return new IsolatedDaemon(dir, previousDir, previousTcp);
+	}
+
+	/** An isolated running daemon for clients that can probe but must not auto-start it. */
+	static async running(): Promise<IsolatedDaemon> {
+		const harness = await IsolatedDaemon.create();
+		try {
+			harness.track((await daemonClient()).welcome.daemon.pid);
+			return harness;
+		} catch (error) {
+			await harness.dispose();
+			throw error;
+		}
+	}
+
+	[Symbol.asyncDispose](): Promise<void> {
+		return this.dispose();
 	}
 
 	/** Processes to kill on teardown if they are still alive (daemon, units). */

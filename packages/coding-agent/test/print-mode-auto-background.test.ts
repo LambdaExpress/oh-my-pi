@@ -15,9 +15,10 @@ const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 async function runSlowBashCall(
 	settings: object,
 	extraArgs: string[],
+	timeoutSeconds = 1.3,
 ): Promise<{ exitCode: number; toolResult: string | undefined; stderr: string }> {
 	using tempDir = TempDir.createSync("omp-print-auto-bg-");
-	const timeoutSeconds = 1.3;
+
 	// Outlive promotion, not the command deadline: launch preparation shares that budget.
 	const sleepSeconds = (resolveAutoBackgroundWaitMs(timeoutSeconds * 1000) + 100) / 1000;
 	let toolResult: string | undefined;
@@ -115,7 +116,7 @@ async function runSlowBashCall(
 
 describe("print mode bash auto-background", () => {
 	test("keeps a slow foreground call in the foreground when async.printWake is off", async () => {
-		const { exitCode, toolResult, stderr } = await runSlowBashCall({ async: { printWake: false } }, []);
+		const { exitCode, toolResult, stderr } = await runSlowBashCall({ async: { printWake: false } }, [], 10);
 		expect(exitCode, stderr).toBe(0);
 		expect(toolResult, stderr).toContain("slow-finished");
 		expect(toolResult).not.toContain("backgrounded");

@@ -1,3 +1,4 @@
+import * as fsSync from "node:fs";
 import { describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -9,6 +10,7 @@ import { postProcessToolResult } from "@oh-my-pi/pi-coding-agent/tools/output-me
 import { formatOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { FileType } from "@oh-my-pi/pi-natives";
 import { formatGroupedPaths } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { Settings } from "../../src/config/settings";
 import type { ToolSession } from "../../src/tools";
 import { GlobTool, type GlobToolInput } from "../../src/tools/glob";
@@ -232,6 +234,59 @@ describe("GlobTool.execute", () => {
 		controller.abort();
 		releaseResult.resolve();
 		await expect(execution).rejects.toBeInstanceOf(ToolAbortError);
+	});
+});
+
+describe("GlobTool `!glob` exclusions", () => {
+	function workspace(files: string[]): { root: TempDir; tool: GlobTool } {
+		const root = TempDir.createSync("pi-glob-exclude-");
+		for (const file of files) {
+			fsSync.mkdirSync(path.dirname(path.join(root.path(), file)), { recursive: true });
+			fsSync.writeFileSync(path.join(root.path(), file), "");
+		}
+		const session: ToolSession = {
+			cwd: root.path(),
+			hasUI: false,
+			settings: Settings.isolated({}),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+		};
+		return { root, tool: new GlobTool(session) };
+	}
+
+	const FILES = ["src/a.ts", "src/a.test.ts", "src/gen/b.ts", "gen/c.ts", "docs/x.md"];
+
+	test.each([
+		{ path: "**/*.ts;!**/*.test.ts", files: ["gen/c.ts", "src/a.ts", "src/gen/b.ts"] },
+		{ path: "**/*.ts !**/*.test.ts", files: ["gen/c.ts", "src/a.ts", "src/gen/b.ts"] },
+		// A slashless name matches at any depth; `./gen` is anchored to cwd and leaves `src/gen` alone.
+		{ path: "**/*.ts;!gen", files: ["src/a.test.ts", "src/a.ts"] },
+		{ path: "**/*.ts;!./gen", files: ["src/a.test.ts", "src/a.ts", "src/gen/b.ts"] },
+		// Rebased onto a deeper search root.
+		{ path: "src/**/*.ts;!src/gen", files: ["src/a.test.ts", "src/a.ts"] },
+		// Only exclusions: the whole workspace minus them.
+		{ path: "!src;!gen", files: ["docs/", "docs/x.md"] },
+	])("$path", async ({ path: searchPath, files }) => {
+		const { root, tool } = workspace(FILES);
+		using _root = root;
+		const result = await tool.execute("glob-exclude", { path: searchPath });
+		expect(result.details?.files?.toSorted()).toEqual([...files]);
+	});
+
+	test("an absolute exclusion applies to the roots it lies under", async () => {
+		const { root, tool } = workspace(FILES);
+		using _root = root;
+		const result = await tool.execute("glob-exclude-abs", {
+			path: `**/*.ts;!${path.join(root.path(), "src", "gen")}`,
+		});
+		expect(result.details?.files?.toSorted()).toEqual(["gen/c.ts", "src/a.test.ts", "src/a.ts"]);
+	});
+
+	test("an existing path whose name starts with `!` is globbed, not excluded", async () => {
+		const { root, tool } = workspace(["!keep/a.md", "b.md"]);
+		using _root = root;
+		const result = await tool.execute("glob-bang-dir", { path: "!keep" });
+		expect(result.details?.files).toEqual(["!keep/a.md"]);
 	});
 });
 

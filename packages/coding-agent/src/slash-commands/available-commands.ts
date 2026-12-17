@@ -56,9 +56,10 @@ export async function buildAvailableSlashCommands(
 			aliases: command.aliases,
 			description: t(command.acpDescription ?? command.description),
 			input: hint ? { hint } : undefined,
-			subcommands: command.subcommands?.map(subcommand => ({
-				...subcommand,
-				description: t(subcommand.description),
+			subcommands: command.subcommands?.map(({ name, description, usage }) => ({
+				name,
+				description: t(description),
+				usage,
 			})),
 			source: "builtin",
 		});

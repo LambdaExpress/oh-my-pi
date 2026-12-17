@@ -1,3 +1,4 @@
+import { isLocalAgentSession } from "../../src/session/agent-session-handle";
 /**
  * Shared `InteractiveModeContext` fixture for controller tests that drive
  * controllers (`EventController`, `MCPCommandController`, `ExtensionUiController`,
@@ -59,6 +60,7 @@ import {
 	cfgReadToolResultPreview,
 	cfgTerminalShowImages,
 	type ToolActivityMode,
+	usageItems,
 } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type {
 	InteractiveModeContext,
@@ -344,6 +346,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		editorAreaDialogOpen: vi.fn(() => editorAreaDialog !== undefined && !editorAreaDialog.closed),
 		closeLinkBrowser: vi.fn(),
 		syncComposerShape: vi.fn(),
+		syncComposerState: vi.fn(),
 		syncExtensionLinks: vi.fn(),
 		rerenderInLinkBrowser: vi.fn(),
 		redrawTranscriptBlocks: vi.fn(),
@@ -394,6 +397,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		get viewSession() {
 			return viewSession ?? this.session;
 		},
+		commandSession: () => (viewSession ? (isLocalAgentSession(viewSession) ? viewSession : undefined) : session),
 		sessionManager,
 		focusedAgentId: undefined,
 		settings: contextSettings,
@@ -532,6 +536,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		recordCompletedRunCollapse: vi.fn(() => false),
 		recoverCompletedRunCollapses: vi.fn(() => false),
 		renderInitialMessages: vi.fn(async () => {}),
+		parkView: vi.fn(),
 		updatePendingMessagesDisplay: vi.fn(),
 		updateEditorBorderColor: vi.fn(),
 		syncIdleMaintenanceView: vi.fn(),
@@ -577,6 +582,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				shellVisualization: signal(true),
 				mcpMarkdown: signal(false),
 				readPreview: signal(cfgReadToolResultPreview.get(contextSettings)),
+				usageItems: signal(usageItems(contextSettings)),
 			},
 			pendingShellRuns: new ViewList(),
 			linkTargets: () => getAssistantMessageLinkTargets(built),
@@ -588,6 +594,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 				renderer: customType => built.viewSession.extensionRunner?.getMessageRenderer(customType),
 				onRenderError: () => {},
 				imageLinks: () => undefined,
+				audioFile: () => undefined,
 				skillPath: () => undefined,
 				actions: () => false,
 				hour12: () => undefined,
