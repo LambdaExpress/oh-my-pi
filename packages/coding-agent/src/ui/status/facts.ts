@@ -75,6 +75,8 @@ export interface StatusContext {
 
 /** Subscription quota windows of the active account (the `usage` segment). */
 export interface StatusQuota {
+	/** Local Codex windows are distinct from an SIWC app cap. */
+	readonly source?: "codex-app-server";
 	readonly tier?: string;
 	readonly fiveHour?: { readonly percent: number; readonly resetMinutes?: number };
 	readonly daily?: { readonly percent: number; readonly resetMinutes?: number };

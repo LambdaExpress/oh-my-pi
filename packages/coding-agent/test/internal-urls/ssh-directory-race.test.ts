@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { ShellFsFileType } from "@oh-my-pi/pi-natives";
+import { ptree } from "@oh-my-pi/pi-utils";
 import { parseInternalUrl } from "../../src/internal-urls/parse";
 import { SshProtocolHandler } from "../../src/internal-urls/ssh-protocol";
 import * as fileTransfer from "../../src/ssh/file-transfer";
@@ -59,6 +60,14 @@ describe("SSH read directory classification", () => {
 		const read = vi.spyOn(fileTransfer, "readRemoteFile").mockRejectedValue(error);
 		await expect(new SshProtocolHandler().resolve(url, context)).rejects.toBe(error);
 		expect(read).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not replace a transfer timeout with a later directory listing", async () => {
+		const error = new ptree.TimeoutError(30_000, "");
+		vi.spyOn(fileTransfer, "statRemotePath").mockResolvedValueOnce("file").mockResolvedValueOnce("directory");
+		vi.spyOn(fileTransfer, "readRemoteFile").mockRejectedValue(error);
+		vi.spyOn(fileTransfer, "listRemoteDir").mockResolvedValue([]);
+		await expect(new SshProtocolHandler().resolve(url, context)).rejects.toBe(error);
 	});
 
 	it("does not retry a failed regular-file read", async () => {

@@ -662,7 +662,9 @@ export function resetAccountLockKey(identity: {
 }): string | undefined {
 	const account = (identity.accountId ?? identity.email)?.trim().toLowerCase();
 	if (!account) return undefined;
-	return `${identity.provider}|${identity.orgId?.trim().toLowerCase() ?? "-"}|${account}`;
+	// Both access paths can spend the same Codex account's inventory.
+	const provider = identity.provider === "openai-siwc" ? "openai-codex" : identity.provider;
+	return `${provider}|${identity.orgId?.trim().toLowerCase() ?? "-"}|${account}`;
 }
 
 /** One attempt per (account, weekly-reset-minute) block episode. */

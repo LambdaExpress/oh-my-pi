@@ -48,7 +48,12 @@ import type {
 	ModelRoleSelectionScope,
 	ScopedModelItem,
 } from "../../../modes/view-model/overlays/model-hub";
-import { AUTO_THINKING, getConfiguredThinkingLevelMetadata } from "../../../thinking/levels";
+import {
+	AUTO_THINKING,
+	concreteThinkingLevel,
+	getConfiguredThinkingLevelMetadata,
+	toReasoningEffort,
+} from "../../../thinking/levels";
 import { END_SLICE, runSlicedWork, type SlicedWork } from "../../../utils/sliced-work";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { hubGeometry } from "../../styles/pickers/hub-frame";
@@ -690,8 +695,9 @@ export class ModelHubState {
 			case "scope":
 				return [{ s: chip.scope === "project" ? "accent" : "muted", t: t(chip.label) }];
 			case "thinking": {
-				const level = chip.thinkingLevel === undefined ? "" : thinkingGlyph(chip.thinkingLevel, symbol);
-				return level ? [{ s: "accent", t: level }, { t: ` ${t(chip.label)}` }] : [{ t: t(chip.label) }];
+				const glyph = chip.thinkingLevel === undefined ? "" : thinkingGlyph(chip.thinkingLevel, symbol);
+				const label = toReasoningEffort(concreteThinkingLevel(chip.thinkingLevel)) ? chip.label : t(chip.label);
+				return glyph ? [{ s: "accent", t: glyph }, { t: ` ${label}` }] : [{ t: label }];
 			}
 			case "fallbackModel":
 			case "fallbackProvider":

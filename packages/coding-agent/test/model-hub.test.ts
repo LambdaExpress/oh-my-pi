@@ -18,6 +18,7 @@ import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { initTheme, setSymbolPreset } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
+import { setLocale } from "../src/i18n";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
 import {
 	buildBrowserItems,
@@ -727,6 +728,17 @@ describe("ModelHub", () => {
 			press(hub, ENTER, ENTER, ENTER);
 			expect(assignment(onAssign)).toMatchObject({ model, thinking: ThinkingLevel.Inherit });
 			expectText(footer(hub), shown, hidden);
+		});
+
+		test("Chinese thinking strip keeps effort names in English while localizing controls", () => {
+			setLocale("zh-CN");
+			try {
+				const { hub } = createHub([GPT_56], { scoped: true });
+				press(hub, ENTER, ENTER, ENTER);
+				expect(footer(hub)).toMatch(/继承.*禁用.*自动.*\blow\b.*\bmedium\b.*\bhigh\b.*\bxhigh\b.*\bmax\b/);
+			} finally {
+				setLocale(null);
+			}
 		});
 
 		// #21016: the strip resolved level glyphs from the unicode table, ignoring the theme's preset.

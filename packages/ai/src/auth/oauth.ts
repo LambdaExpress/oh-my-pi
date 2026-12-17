@@ -95,7 +95,12 @@ export class OAuthAccounts implements OAuthApi {
 			);
 			if (answer.trim().toLowerCase() !== "yes") throw new AIError.LoginCancelledError();
 		}
+		const previous = this.#getStoredOAuthSelections(provider).find(row => row.credential.siwcClientId)?.credential;
 		const result = await def.login({
+			registration:
+				previous?.siwcClientId && previous.accountId
+					? { clientId: previous.siwcClientId, subject: previous.accountId }
+					: undefined,
 			onAuth: ctrl.onAuth,
 			onProgress: ctrl.onProgress,
 			onPrompt: ctrl.onPrompt,

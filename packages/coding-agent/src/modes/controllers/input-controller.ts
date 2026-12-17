@@ -4078,9 +4078,6 @@ export class InputController {
 		// An explicit display gesture: rebuild terminal history so the change also applies to rows
 		// already retired from the viewport (#10177).
 		this.#replayTranscriptDisplay();
-		this.ctx.showStatus(
-			t("Thinking blocks: {state}", { state: this.ctx.hideThinkingBlock ? t("hidden") : t("visible") }),
-		);
 	}
 
 	async openExternalEditor(): Promise<void> {

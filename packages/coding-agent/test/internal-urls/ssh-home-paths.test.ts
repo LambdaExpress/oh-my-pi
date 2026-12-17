@@ -62,6 +62,17 @@ describe.skipIf(process.platform === "win32")("ssh:// remote-account HOME paths"
 		expect(transport.commands.filter(({ command }) => command.includes("$HOME"))).toHaveLength(1);
 	});
 
+	it("rejects oversized regular files during classification, including through symlinks", async () => {
+		fakeSshTransport(() => home);
+		const file = path.join(home, "large log");
+		await fs.writeFile(file, "");
+		await fs.truncate(file, 1024 * 1024 + 1);
+		await fs.symlink(file, path.join(home, "latest"));
+		await expect(handler.resolve(parseInternalUrl(`ssh://${host}/~/latest`))).rejects.toThrow(
+			/1048577 bytes.*exceeds the 1 MiB limit/,
+		);
+	});
+
 	it("keeps percent-decoded metacharacters literal and preserves remote path traversal semantics", async () => {
 		fakeSshTransport(() => home);
 		const filename = "space #?% ' $(touch INJECTED);.txt";

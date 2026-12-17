@@ -94,6 +94,43 @@ describe.skipIf(process.platform !== "win32" || !POWERSHELL)("PowerShell SSH tra
 		});
 	}
 
+	it("reads through the byte limit in one request and rejects larger logs without transferring a prefix", async () => {
+		const file = path.join(directory, "ROM Services", "[driver] O'Brien.jsonl");
+		const url = parseInternalUrl(
+			`ssh://fixture/${file.replaceAll("\\", "/").split("/").map(encodeURIComponent).join("/")}`,
+		);
+		const handler = new SshProtocolHandler();
+		const context = { sshHosts: [] };
+		const limit = 1024 * 1024;
+		await fs.mkdir(path.dirname(file));
+		const content = "x".repeat(limit);
+		await fs.writeFile(file, content);
+		let requests = 0;
+		redirectScripts(script => {
+			if (++requests > 1) throw new Error("relay cannot open a second connection");
+			return script;
+		});
+		expect((await handler.resolve(url, context)).content).toBe(content);
+		requests = 0;
+		await fs.appendFile(file, "x");
+		await expect(handler.resolve(url, context)).rejects.toThrow(/1048577 bytes.*exceeds the 1 MiB limit/);
+	}, 30_000);
+
+	it("distinguishes empty, metadata-like and binary files from path classification", async () => {
+		redirectScripts();
+		const url = parseInternalUrl(
+			`ssh://fixture/${source.replaceAll("\\", "/").split("/").map(encodeURIComponent).join("/")}`,
+		);
+		const handler = new SshProtocolHandler();
+		const context = { sshHosts: [] };
+		for (const text of ["", "size:2048576", "directory"]) {
+			await fs.writeFile(source, text);
+			expect((await handler.resolve(url, context)).content).toBe(text);
+		}
+		await fs.writeFile(source, "\0directory");
+		await expect(handler.resolve(url, context)).rejects.toThrow(/binary or non-UTF-8/);
+	}, 30_000);
+
 	it("round-trips short UTF-8 without a final newline through the complete PowerShell login command", async () => {
 		const host: SSHHost = {
 			name: `framed-powershell-${crypto.randomUUID()}`,

@@ -1,0 +1,16 @@
+// https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations
+provider "openai-siwc" {
+	default-model "gpt-5.5"
+	dynamic-models-authoritative #true
+	omit-max-output-tokens #true
+	// Use the same opt-in input budget as Codex for Astra 6.3 and its worker route.
+	models "gpt-6.3-astra" "gpt-6.3-astra-wm" {
+		max-context-window 922000
+	}
+	on-api "openai-responses" priority=10 {
+		stateful-responses #false
+		store-responses #false
+		supports-sampling-params #false
+		supports-long-prompt-cache-retention #false
+	}
+}

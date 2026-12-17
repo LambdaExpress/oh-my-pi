@@ -346,6 +346,56 @@ describe("InteractiveMode completed-run collapse", () => {
 		expect(rendered).not.toContain("※ collapsed:");
 	});
 
+	it("extends a folded provider error through the work and final answer after F5", async () => {
+		const initial = { role: "user", content: "check both files", timestamp: 1 } as const;
+		const read = (path: string, timestamp: number) => {
+			session.sessionManager.appendMessage(
+				assistant(
+					[
+						{ type: "text", text: `checking ${path}` },
+						{ type: "toolCall", id: path, name: "read", arguments: { path } },
+					],
+					"toolUse",
+					timestamp,
+				),
+			);
+			session.sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: path,
+				toolName: "read",
+				content: [{ type: "text", text: "file contents" }],
+				isError: false,
+				timestamp: timestamp + 1,
+			});
+		};
+		session.sessionManager.appendMessage(initial);
+		read("first.txt", 2);
+		const failure = assistant([], "error", 4);
+		failure.errorMessage = "403 openai_error";
+		session.sessionManager.appendMessage(failure);
+		await mode.renderInitialMessages({ recoverCompletedRuns: true });
+		expect(transcriptText(mode.shell)).toContain("※ collapsed: 1 agent text segment · 1 tool call");
+
+		// F5 continues the same request without appending another user message.
+		read("second.txt", 5);
+		session.sessionManager.appendMessage(assistant([{ type: "text", text: "both checked" }], "stop", 7));
+		mode.toggleCompletedRunCollapse();
+		const folded = transcriptText(mode.shell);
+		expect(folded.match(/※ collapsed:/g)).toHaveLength(1);
+		expect(folded).toContain("2 agent text segments · 2 tool calls");
+		expect(folded).toContain("check both files");
+		expect(folded).toContain("both checked");
+		expect(folded).not.toContain("403 openai_error");
+		expect(folded).not.toContain("first.txt");
+		expect(folded).not.toContain("second.txt");
+
+		mode.toggleCompletedRunCollapse();
+		const expanded = transcriptText(mode.shell);
+		expect(expanded).toContain("checking first.txt");
+		expect(expanded).toContain("403 openai_error");
+		expect(expanded).toContain("checking second.txt");
+	});
+
 	it("recovers and toggles a completed run after a persisted upstream stream interruption", async () => {
 		const initial = { role: "user", content: "original request", timestamp: 1 } as const;
 		const loop = assistant(

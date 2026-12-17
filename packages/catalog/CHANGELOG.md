@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added account-specific model discovery for Sign in with ChatGPT (SIWC).
+
+### Changed
+
+- Raised the GPT-6.3 Astra input window from 872K to 922K with extended context enabled on Codex OAuth and SIWC, preserving higher advertised limits.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added

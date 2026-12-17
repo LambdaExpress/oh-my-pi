@@ -56,6 +56,36 @@ const storedOpencodeGo = {
 } as unknown as OAuthSelectorAuthSource;
 
 describe("OAuth selector", () => {
+	it.each([
+		["openai", 0],
+		["openai-codex", 1],
+		["openai-codex-device", 2],
+		["openai-siwc", 3],
+	] as const)("selects %s from the OpenAI group at index %i", (provider, index) => {
+		const selected: string[] = [];
+		const term = mountOverlay(
+			() =>
+				OAuthSelector({
+					mode: "login",
+					auth: authStorage,
+					onSelect: id => selected.push(id),
+					onCancel: () => {},
+				}),
+			{ columns: 90 },
+		);
+		try {
+			term.type("OpenAI");
+			expect(term.screen().join("\n")).not.toContain("Device Code");
+			term.press("enter");
+			expect(selected).toEqual([]);
+			for (let i = 0; i < index; i++) term.press("down");
+			term.press("enter");
+			expect(selected).toEqual([provider]);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	it("fuzzy-filters overflowing provider lists from typed input", () => {
 		const providers = getOAuthProviders();
 		expect(providers.length).toBeGreaterThan(10);

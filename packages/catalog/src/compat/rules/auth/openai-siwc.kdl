@@ -1,0 +1,12 @@
+auth "openai-siwc" {
+	name "Sign in with ChatGPT (SIWC)"
+	connected-name "OpenAI SIWC"
+	logo "openai"
+	login "custom" hook="openai-siwc"
+	refresh hook="openai-siwc" {
+		window-ms 60000
+	}
+	required-scope "chatgpt.tokens.use.direct"
+	org-scoped-identity #true
+	device-bound #true
+}

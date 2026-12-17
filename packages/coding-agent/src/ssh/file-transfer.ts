@@ -410,6 +410,30 @@ async function executeRemoteEditCommand(
 	return raw;
 }
 
+/** Read up to one byte past the limit, including when a FileStream read returns short. */
+function powerShellReadBytes(maxBytes: number, framed = false): string {
+	const checkSize = framed
+		? `$size = $stream.Length
+	if ($size -gt ${maxBytes}) { [Console]::Out.Write("size:$size"); exit 0 }`
+		: "";
+	return `
+$stream = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
+try {
+	${checkSize}
+	$bytes = [byte[]]::new(${maxBytes + 1})
+	$count = 0
+	while ($count -lt $bytes.Length) {
+		$read = $stream.Read($bytes, $count, $bytes.Length - $count)
+		if ($read -eq 0) { break }
+		$count += $read
+	}
+	$out = [Console]::OpenStandardOutput()
+	${framed ? "$out.WriteByte(0)" : ""}
+	$out.Write($bytes, 0, $count)
+} finally { $stream.Dispose() }
+`;
+}
+
 /**
  * Fetch an existing regular file's bytes for an edit, refusing symbolic links,
  * directories, and special files ({@link RemoteEditPathError}) in the same
@@ -432,17 +456,7 @@ export async function readRemoteFileForEdit(
 					wrapPowerShellTransferScript(`
 $p = ${quotePowerShellString(normalizePowerShellSshPath(remotePath))}
 ${POWERSHELL_EDIT_REGULAR_FILE_GUARD}
-$stream = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
-try {
-	$bytes = [byte[]]::new(${opts.maxBytes + 1})
-	$count = 0
-	while ($count -lt $bytes.Length) {
-		$read = $stream.Read($bytes, $count, $bytes.Length - $count)
-		if ($read -eq 0) { break }
-		$count += $read
-	}
-	[Console]::OpenStandardOutput().Write($bytes, 0, $count)
-} finally { $stream.Dispose() }
+${powerShellReadBytes(opts.maxBytes)}
 `),
 				);
 	const raw = await executeRemoteEditCommand(target, command, remotePath, opts);
@@ -532,12 +546,7 @@ export async function readRemoteFile(
 $p = ${quotePowerShellString(normalizePowerShellSshPath(remotePath))}
 try { $item = Get-Item -LiteralPath $p -Force -ErrorAction Stop }
 catch [System.Management.Automation.ItemNotFoundException] { exit ${REMOTE_MISSING_EXIT} }
-$fs = [System.IO.File]::Open($p, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete)
-try {
-	$buf = [byte[]]::new(${opts.maxBytes + 1})
-	$read = $fs.Read($buf, 0, $buf.Length)
-	[Console]::OpenStandardOutput().Write($buf, 0, $read)
-} finally { $fs.Dispose() }
+${powerShellReadBytes(opts.maxBytes)}
 `),
 		);
 	}
@@ -757,33 +766,43 @@ Move-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop
 /** Classification of a remote path, used by the read handler's directory dispatch. */
 export type RemotePathKind = "file" | "directory" | "other" | "missing";
 
+type RemoteReadProbe = RemotePathKind | { size: number } | RemoteFileReadResult;
+
 /**
- * Classify a remote path with POSIX `test` (portable across Linux/BSD/macOS):
- * `directory`, regular `file`, `other` (special file), or `missing`.
+ * With a read budget, return an oversized file's size instead of transferring
+ * a discarded prefix. PowerShell also returns in-budget bytes in this request
+ * so an unmultiplexed client needs only one login per file.
  */
+export function statRemotePath(
+	target: SSHConnectionTarget,
+	remotePath: string,
+	opts: RemoteFileReadOptions,
+): Promise<RemoteReadProbe>;
+export function statRemotePath(
+	target: SSHConnectionTarget,
+	remotePath: string,
+	opts?: { signal?: AbortSignal; timeoutMs?: number },
+): Promise<RemotePathKind>;
 export async function statRemotePath(
 	target: SSHConnectionTarget,
 	remotePath: string,
-	opts: { signal?: AbortSignal; timeoutMs?: number } = {},
-): Promise<RemotePathKind> {
+	opts: Partial<RemoteFileReadOptions> = {},
+): Promise<RemoteReadProbe> {
 	const mode = await resolveRemoteTransferMode(target);
+	const { maxBytes } = opts;
+	let out: string;
 	if (mode.kind === "posix") {
 		const p = quotePosixArgument(remotePath);
-		const command = `if [ -d ${p} ]; then echo directory; elif [ -f ${p} ]; then echo file; elif [ -e ${p} ]; then echo other; else echo missing; fi`;
-		const invocation = await buildRemoteCommandInvocation(target, wrapInPosixShell(mode.shell, command));
-		try {
-			using child = ptree.spawn([invocation.executable ?? "ssh", ...invocation.args], {
-				signal: ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
-				env: invocation.env,
-			});
-			const out = new TextDecoder().decode(await child.bytes()).trim();
-			await child.exitedCleanly;
-			return out === "directory" || out === "file" || out === "other" ? out : "missing";
-		} finally {
-			await invocation.cleanup?.();
-		}
-	}
-	const script = wrapPowerShellTransferScript(`
+		// Follow symlinks like test -f. If neither GNU nor BSD stat is available,
+		// the bounded head read remains authoritative (also for growing files).
+		const file =
+			maxBytes === undefined
+				? "echo file"
+				: `if size=$(stat -Lc %s ${p} 2>/dev/null || stat -Lf %z ${p} 2>/dev/null); then echo "size:$size"; else echo file; fi`;
+		const command = `if [ -d ${p} ]; then echo directory; elif [ -f ${p} ]; then ${file}; elif [ -e ${p} ]; then echo other; else echo missing; fi`;
+		out = (await runRemotePosixText(target, mode.shell, command, opts)).trim();
+	} else {
+		const script = wrapPowerShellTransferScript(`
 $p = ${quotePowerShellString(normalizePowerShellSshPath(remotePath))}
 $item = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
 if ($null -eq $item) {
@@ -791,12 +810,22 @@ if ($null -eq $item) {
 } elseif ($item.PSIsContainer) {
 	[Console]::Out.WriteLine('directory')
 } elseif ($item -is [System.IO.FileInfo]) {
-	[Console]::Out.WriteLine('file')
+	${maxBytes === undefined ? "[Console]::Out.WriteLine('file')" : powerShellReadBytes(maxBytes, true)}
 } else {
 	[Console]::Out.WriteLine('other')
 }
 `);
-	const out = (await runRemotePowerShellText(target, mode.executable, script, opts)).trim();
+		const raw = await runRemotePowerShellBytes(target, mode.executable, script, opts);
+		// A NUL tag separates arbitrary bytes (even an empty file) from text metadata.
+		if (maxBytes !== undefined && raw[0] === 0) {
+			return { bytes: raw.subarray(1, maxBytes + 1), truncated: raw.length > maxBytes + 1 };
+		}
+		out = new TextDecoder().decode(raw).trim();
+	}
+	if (maxBytes !== undefined && out.startsWith("size:")) {
+		const size = parseTransferSize(out.slice(5), remotePath);
+		return size > maxBytes ? { size } : "file";
+	}
 	return out === "directory" || out === "file" || out === "other" || out === "missing" ? out : "missing";
 }
 

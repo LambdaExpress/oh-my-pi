@@ -2,7 +2,7 @@ import { logger, once } from "@oh-my-pi/pi-utils";
 import { buildModel } from "../build";
 import { apiRouteFor } from "../compat/behavior";
 import { providerEntry, seedModels } from "../compat/providers";
-import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/codex";
+import { type CodexModelDiscoveryResult, fetchCodexModels, fetchSiwcModels } from "../discovery/codex";
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { fetchKiroModels } from "../discovery/kiro";
 import { fetchPiNativeModels, type PiNativeModelDiscoveryOptions } from "../discovery/pi-native";
@@ -26,6 +26,16 @@ import { resolveModelCacheProviderId } from "./cache-provider-id";
 // ---------------------------------------------------------------------------
 // OpenAI Codex
 // ---------------------------------------------------------------------------
+
+export function siwcModelManagerOptions(apiKey: string, fetchFn?: FetchImpl): ModelManagerOptions<"openai-responses"> {
+	const providerId = "openai-siwc";
+	return {
+		providerId,
+		cacheProviderId: resolveModelCacheProviderId(providerId, { apiKey }),
+		dynamicModelsAuthoritative: providerEntry(providerId)?.dynamicModelsAuthoritative === true,
+		fetchDynamicModels: signal => fetchSiwcModels(apiKey, fetchFn, signal),
+	};
+}
 
 /** One Codex OAuth account to fetch a catalog for. */
 export interface OpenAICodexAccount {

@@ -2,7 +2,7 @@
 // (and does not set `show-in-login-list #false`) must appear here; providers
 // without a login flow sort alphabetically after this list. Keep a group's
 // members together, in menu order.
-login-order "google-ai-ultra" "google" "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-lived" \
+login-order "google-ai-ultra" "google" "openai" "openai-codex" "openai-codex-device" "openai-siwc" "anthropic" "anthropic-long-lived" \
 	"zai" "zai-coding-plan" "zhipu-coding-plan" "kimi-code-global" "kimi-code" "moonshot" "openrouter" "github-copilot" \
 	"cursor" "devin" "devin-cli" "devin-windsurf" "antigravity-cli" "xai" "xai-oauth" "kiro" "gitlab-duo" "gitlab-duo-agent" \
 	"alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" "aiand" "abliteration" "arkanecloud" "refuseless" "umans" "sakana" \
@@ -19,7 +19,7 @@ login-order "google-ai-ultra" "google" "openai-codex" "openai-codex-device" "ant
 // `/login` picker, placed where the first member sits in login-order; opening it
 // lists the members in the order given.
 login-group "google-ai-ultra" "google" title="Google" label="Google (Google AI Ultra plan or Gemini API key)"
-login-group "openai-codex" "openai-codex-device" title="OpenAI" label="OpenAI (ChatGPT Plus/Pro subscription)"
+login-group "openai" "openai-codex" "openai-codex-device" "openai-siwc" title="OpenAI" label="OpenAI"
 login-group "anthropic" "anthropic-long-lived" title="Anthropic" label="Anthropic (Claude Pro/Max)"
 login-group "zai" "zai-coding-plan" "zhipu-coding-plan" title="Z.AI" label="Z.AI / Zhipu (GLM Coding Plan)"
 login-group "kimi-code-global" "kimi-code" "moonshot" title="Kimi" label="Kimi (Kimi Code or Moonshot API)"

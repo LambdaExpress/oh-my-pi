@@ -1,5 +1,5 @@
 auth "openai-codex" {
-	name "ChatGPT Plus/Pro (Codex Subscription)"
+	name "OpenAI Codex (OAuth)"
 	org-scoped-identity #true
 	login "oauth-code" {
 		client-id "app_EMoamEEZ73f0CkXaXp7hrann"

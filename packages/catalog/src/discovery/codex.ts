@@ -1,4 +1,5 @@
 import { type } from "@oh-my-pi/omptype";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { compareRevision, parseRevision } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { getBundledModels } from "../models";
@@ -326,6 +327,47 @@ interface ParsedCodexModelEntry {
 	priority: number;
 	/** Advertised tier ids; `undefined` when the entry has no `service_tiers` array. */
 	serviceTiers: string[] | undefined;
+}
+
+/** SIWC uses the Codex catalog shape but only listed slugs are selectable.
+ * No Codex version headers, synthetic aliases, or bundled model fallback. */
+export async function fetchSiwcModels(
+	access: string,
+	fetchFn?: FetchImpl,
+	signal?: AbortSignal,
+): Promise<ModelSpec<"openai-responses">[] | null> {
+	const baseUrl = "https://api.openai.com/v1";
+	const response = await discoveryFetch(fetchFn)(baseUrl + "/models", {
+		headers: { Authorization: "Bearer " + access },
+		signal,
+		redirect: "error",
+	});
+	if (!response.ok) return null;
+	const payload = codexModelsResponseSchema(await response.json());
+	if (payload instanceof type.errors || !payload.models) return null;
+	const models: ModelSpec<"openai-responses">[] = [];
+	for (const entry of payload.models) {
+		if (!isRecord(entry) || entry.visibility !== "list" || !toNonEmptyString(entry.slug)) continue;
+		const parsed = parseCodexModelEntry(entry);
+		if (!parsed) continue;
+		const contextWindow = parsed.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+		models.push({
+			id: parsed.slug,
+			name: parsed.name,
+			api: "openai-responses",
+			provider: "openai-siwc",
+			baseUrl,
+			input: parsed.input,
+			reasoning: parsed.reasoning,
+			contextWindow,
+			maxContextWindow: parsed.maxContextWindow ?? undefined,
+			maxTokens: Math.min(DEFAULT_MAX_TOKENS, contextWindow),
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			priority: models.length,
+			serviceTiers: parsed.serviceTiers,
+		});
+	}
+	return models;
 }
 
 function parseCodexModelEntry(entry: unknown): ParsedCodexModelEntry | null {

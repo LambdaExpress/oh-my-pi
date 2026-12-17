@@ -4,9 +4,11 @@
  * declarative grammar.
  */
 import { loginMistralVibeSignIn } from "../oauth/mistral-vibe";
+import { loginSiwc, refreshSiwc } from "../oauth/openai-siwc";
 import type { Lazy, LoginHook, RefreshHook, SignOutHook } from "./types";
 
 export const CUSTOM_LOGIN_HOOKS: Record<string, Lazy<LoginHook>> = {
+	"openai-siwc": async () => loginSiwc,
 	"github-copilot": () => import("../oauth/github-copilot").then(module => module.loginGitHubCopilotHook),
 	cursor: () => import("../oauth/cursor").then(module => module.loginCursorHook),
 	perplexity: () => import("../oauth/perplexity").then(module => module.loginPerplexity),
@@ -19,6 +21,7 @@ export const CUSTOM_LOGIN_HOOKS: Record<string, Lazy<LoginHook>> = {
 	"kiro-login": () => import("../oauth/kiro").then(module => module.loginKiroHook),
 };
 export const CUSTOM_REFRESH_HOOKS: Record<string, Lazy<RefreshHook>> = {
+	"openai-siwc": async () => refreshSiwc,
 	"github-copilot": () => import("../oauth/github-copilot").then(module => module.refreshGitHubCopilotHook),
 	cursor: () => import("../oauth/cursor").then(module => module.refreshCursorHook),
 	snowflake: () => import("../oauth/snowflake").then(module => module.refreshSnowflakeToken),

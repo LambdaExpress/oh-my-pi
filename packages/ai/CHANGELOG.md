@@ -4,6 +4,8 @@
 
 ### Added
 
+- Added Sign in with ChatGPT (SIWC) with dynamic OAuth registration and rotating refresh tokens.
+
 - Added Codex extra usage credit balances and server-provided local/cloud message estimates to usage reports, separately from subscription quota windows and saved resets.
 - Added Command Code subscription quota reporting, so `/usage` and the status line show the five-hour and weekly credit windows (with reset countdowns) instead of a spend estimate for `commandcode` models.
 

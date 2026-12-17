@@ -9,12 +9,14 @@ import { t } from "../../i18n";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome, ResetCreditTarget } from "../../session/auth-storage";
 import type { ResetUsageAccount } from "../../modes/view-model/overlays/reset-usage-selector";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
+import { SIWC_PROVIDER } from "../../session/codex-app-usage";
 
 const CODEX_PROVIDER_ID = "openai-codex";
 const CLAUDE_PROVIDER_ID = "anthropic";
 
 /** Provider name shown beside each exact saved-reset account option. */
 export function formatResetProviderName(provider: string): string {
+	if (provider === SIWC_PROVIDER) return t("Local Codex");
 	if (provider === CODEX_PROVIDER_ID) return "Codex";
 	if (provider === CLAUDE_PROVIDER_ID) return "Claude";
 	return provider;
@@ -28,6 +30,9 @@ export function oneLine(value: string): string {
 /** Provider id a saved-reset target names; `claude` and `codex` are aliases. */
 export function normalizeResetProvider(value: string): string | undefined {
 	switch (value.trim().toLowerCase()) {
+		case SIWC_PROVIDER:
+		case "siwc":
+			return SIWC_PROVIDER;
 		case "anthropic":
 		case "claude":
 			return CLAUDE_PROVIDER_ID;
@@ -54,7 +59,7 @@ export function parseResetUsageTarget(arg: string, command: string): ResetUsageT
 	const provider = normalizeResetProvider(text.slice(0, slash));
 	if (!provider) {
 		return {
-			error: t('Unknown reset provider "{name}". Use anthropic or openai-codex.', {
+			error: t('Unknown reset provider "{name}". Use anthropic, openai-codex or openai-siwc.', {
 				name: oneLine(text.slice(0, slash)),
 			}),
 		};

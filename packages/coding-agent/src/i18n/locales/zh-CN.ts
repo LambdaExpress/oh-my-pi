@@ -8512,7 +8512,6 @@ export const zhCN: Record<string, string> = {
 	"Thin chevron": "细 V 形符号",
 	Thinking: "思考",
 	"Thinking Level": "思考级别",
-	"Thinking blocks: {state}": "思考块：{state}",
 	"Thinking effort for {selector} · {confirm} / click pick · {cancel} back":
 		"{selector} 的思考强度 · {confirm} / 点击选择 · {cancel} 返回",
 	"Thinking effort for {selector} · {pick} / click pick · {back} back":
@@ -8896,8 +8895,23 @@ export const zhCN: Record<string, string> = {
 	"Unknown plugin command: {action}": "未知的插件命令：{action}",
 	'Unknown provider "{provider}". Run "omp models" to see available providers/models.':
 		'未知提供商 "{provider}"。运行 "omp models" 查看可用提供商和模型。',
-	'Unknown reset provider "{name}". Use anthropic or openai-codex.':
-		"未知的重置提供商“{name}”。请使用 anthropic 或 openai-codex。",
+	'Unknown reset provider "{name}". Use anthropic, openai-codex or openai-siwc.':
+		"未知的重置提供商“{name}”。请使用 anthropic、openai-codex 或 openai-siwc。",
+	"Local Codex": "本机 Codex",
+	"Local Codex usage unavailable": "本机 Codex 额度暂不可用",
+	"Codex extra credits": "Codex 额外积分",
+	"Codex CLI not found. Check your installation and PATH.": "未找到 Codex CLI，请检查安装位置和 PATH。",
+	"Could not query the Codex desktop installation. Check your Codex CLI path.":
+		"无法查询 Codex 桌面应用的安装位置，请检查 Codex CLI 路径。",
+	"Sign in to Codex CLI with ChatGPT to see Codex usage.": "请先在 Codex CLI 中用 ChatGPT 登录，再查看 Codex 用量。",
+	"The local Codex and SIWC email addresses must match.": "本机 Codex 和 SIWC 的登录邮箱不一致，无法显示额度。",
+	"Could not verify the active Codex workspace. Check your Codex login.":
+		"无法核实当前 Codex 工作区，请检查 Codex 登录状态。",
+	"Local Codex account only. Check SIWC app limits at https://chatgpt.com/settings/usage":
+		"仅显示本机 Codex 账号额度。SIWC 应用限额见 https://chatgpt.com/settings/usage",
+	"Codex did not return saved reset information.": "Codex 未返回重置卡信息。",
+	"Local Codex usage unavailable. Check Codex CLI and its ChatGPT login.":
+		"本机 Codex 额度暂不可用，请检查 Codex CLI 和 ChatGPT 登录状态。",
 	"Unknown security cloud option: {token}": "未知的安全云选项：{token}",
 	"Unknown security finding: {findingId}": "未知的安全发现：{findingId}",
 	"Unknown security operation: {operationId}": "未知的安全操作：{operationId}",

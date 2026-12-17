@@ -142,6 +142,8 @@ export function mergeRefreshedCredential<T extends OAuthCredential>(current: T, 
 		access: refreshed.access,
 		refresh: refreshed.refresh,
 		expires: refreshed.expires,
+		// A rotated grant may lose plan access even when the account remains signed in.
+		scope: refreshed.scope ?? current.scope,
 		accountId: refreshed.accountId ?? current.accountId,
 		email: refreshed.email ?? current.email,
 		projectId: refreshed.projectId ?? current.projectId,

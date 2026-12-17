@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { jsx } from "@oh-my-pi/pi-tui";
 import type { CustomMessage, SkillPromptDetails } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -537,7 +538,14 @@ describe("libkitty end-to-end", () => {
 			const hidden = () => !buffer().some(row => row.includes(marker));
 			await term.waitFor(hidden);
 			expect(hidden()).toBe(true);
-			if (kind === "tool activity") expect(mode.toolActivity).toBe("hidden");
+			if (kind === "thinking") {
+				expect(buffer().join("\n")).not.toMatch(/Thinking blocks:|思考块：/);
+				term.press("ctrl+t");
+				await term.waitFor(() => !hidden());
+				expect(buffer().join("\n")).not.toMatch(/Thinking blocks:|思考块：/);
+			} else {
+				expect(mode.toolActivity).toBe("hidden");
+			}
 			expect(viewport().some(row => row.includes(draft))).toBe(true);
 		},
 	);
@@ -592,4 +600,94 @@ describe("libkitty end-to-end", () => {
 		await term.waitFor(screen => !screen.some(row => row.includes("Option 7")));
 		expect(misplaced()).toEqual([]);
 	});
+});
+
+describe("retry transcript folding", () => {
+	const fixture = interactiveFixture("pi-retry-fold-e2e-", { columns: 120, rows: 32 }, ["read"]);
+
+	it("F5 retry folds earlier and resumed tool work while keeping the final answer visible", async () => {
+		const { mode, session, term, dir } = fixture;
+		session.settings.set("display.collapseCompletedRuns", true);
+		const resumedFile = dir.join("second.txt");
+		await Bun.write(resumedFile, "SECOND_FILE_CONTENT");
+		const initial = { role: "user", content: "check both files", timestamp: 1 } as const;
+		const firstAttempt: AssistantMessage = {
+			...createAssistantMessage(""),
+			content: [
+				{ type: "text", text: "BEFORE_F5_PROGRESS" },
+				{ type: "toolCall", id: "before-f5", name: "read", arguments: { path: "first.txt" } },
+			],
+			stopReason: "toolUse",
+			timestamp: 2,
+		};
+		const firstResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "before-f5",
+			toolName: "read",
+			content: [{ type: "text", text: "first file" }],
+			isError: false,
+			timestamp: 3,
+		};
+		const failure: AssistantMessage = {
+			...createAssistantMessage(""),
+			content: [],
+			stopReason: "error",
+			errorMessage: "403 openai_error (type=bad_response_status_code param=bad_response_status_code)",
+			timestamp: 4,
+		};
+		const history = [initial, firstAttempt, firstResult, failure];
+		for (const message of history) session.sessionManager.appendMessage(message);
+		session.agent.replaceMessages(history);
+		await session.sessionManager.flush();
+		const retryModel = createMockModel({
+			responses: [
+				{
+					content: [
+						"AFTER_F5_PROGRESS",
+						{ type: "toolCall", id: "after-f5", name: "read", arguments: { path: resumedFile } },
+					],
+				},
+				{ content: ["POST_RETRY_REPLY"] },
+			],
+		});
+		session.agent.streamFn = retryModel.stream;
+
+		await mode.init({ suppressWelcomeIntro: true });
+		await mode.renderInitialMessages({ recoverCompletedRuns: true });
+		void mode.getUserInput();
+		await term.waitFor(() => term.text().includes("403 openai_error"));
+		term.feed("\x1b[15~");
+		await term.waitFor(() => term.text().includes("POST_RETRY_REPLY"));
+		await session.waitForIdle();
+		await mode.eventController.runSerialized(async () => {});
+		expect(term.text()).toContain("AFTER_F5_PROGRESS");
+		expect(retryModel.calls).toHaveLength(2);
+		const retriedRead = session.agent.state.messages.findLast(
+			(message): message is ToolResultMessage => message.role === "toolResult" && message.toolCallId === "after-f5",
+		);
+		expect(retriedRead?.content.some(content => content.type === "text" && content.text.includes("SECOND_FILE_CONTENT"))).toBe(
+			true,
+		);
+
+		term.feed("\x1bo");
+		await term.waitFor(() => {
+			const text = term.text();
+			return (
+				text.includes("2 agent text segments · 2 tool calls") &&
+				!text.includes("BEFORE_F5_PROGRESS") &&
+				!text.includes("AFTER_F5_PROGRESS") &&
+				!text.includes("403 openai_error") &&
+				text.includes("POST_RETRY_REPLY")
+			);
+		});
+		expect(term.text().match(/※ collapsed:/g)).toHaveLength(1);
+
+		term.feed("\x1bo");
+		await term.waitFor(() =>
+			term.text().includes("BEFORE_F5_PROGRESS") &&
+			term.text().includes("AFTER_F5_PROGRESS") &&
+			term.text().includes("403 openai_error"),
+		);
+		expect(term.text()).toContain("POST_RETRY_REPLY");
+	}, 30_000);
 });

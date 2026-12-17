@@ -9,6 +9,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
+import { t } from "../../i18n";
 import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets";
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
@@ -532,42 +533,55 @@ function quotaColor(percent: number): string {
 	return percent >= 80 ? "error" : percent >= 50 ? "warning" : "muted";
 }
 
-function resetSpan(value: number, unit: "m" | "h"): string {
+function resetSpan(value: number, unit: "m" | "h", compact = false): string {
 	if (unit === "m") {
 		if (value < 60) return `${value}m`;
 		const minutes = value % 60;
-		const hours = resetSpan(Math.floor(value / 60), "h");
-		return minutes > 0 ? `${hours} ${minutes}m` : hours;
+		const hours = resetSpan(Math.floor(value / 60), "h", compact);
+		return !compact && minutes > 0 ? `${hours} ${minutes}m` : hours;
 	}
 	if (value < 24) return `${value}h`;
 	const hours = value % 24;
-	return hours > 0 ? `${Math.floor(value / 24)}d ${hours}h` : `${Math.floor(value / 24)}d`;
+	return !compact && hours > 0 ? `${Math.floor(value / 24)}d ${hours}h` : `${Math.floor(value / 24)}d`;
 }
 
-function usageSeg(input: SegInput): SegView | null {
+function usageSeg(input: SegInput, compact: boolean): SegView | null {
 	const quota = input.facts.quota;
-	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
+	const localCodex = quota?.source === "codex-app-server";
+	if (compact && !localCodex) return null;
+	const resets = compact || input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
 	const limited = quota?.limitedAccounts;
 	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
-	if (quota.tier) {
+	if (localCodex && !compact) {
+		groups.push([span("Codex", nativeAccent(input, "accent"))]);
+	} else if (!compact && quota.tier) {
 		const tier = sanitizeStatusText(quota.tier);
 		if (tier) groups.push([span(tier.length > 40 ? `${tier.slice(0, 39)}…` : tier, nativeAccent(input, "accent"))]);
 	}
-	const window = (label: string, percent: number, reset: number | undefined, unit: "m" | "h", floor: boolean) => {
+	const window = (label: string, percent: number, reset: number | undefined, floor: boolean) => {
 		const whole = floor ? Math.floor(percent) : Math.round(percent);
-		const spans = [span(`${label} `), span(`${whole}%`, quotaColor(percent))];
-		if (reset !== undefined) spans.push(span(` (${resetSpan(reset, unit)})`, "muted"));
+		const remaining = Math.max(0, 100 - whole);
+		if (compact) {
+			const spans: TspSpan[] = [];
+			if (reset !== undefined) spans.push(span(`${resetSpan(reset, "m", true)} `));
+			spans.push(span(`${remaining}%`, quotaColor(percent)));
+			groups.push(spans);
+			return;
+		}
+		const text = localCodex ? t("{pct}% left", { pct: remaining }) : `${whole}%`;
+		const spans = [span(`${label} `), span(text, quotaColor(percent))];
+		if (reset !== undefined) spans.push(span(` (${resetSpan(reset, "m")})`, "muted"));
 		groups.push(spans);
 	};
 	const minutesUntil = (at: number | undefined): number | undefined =>
-		at === undefined ? undefined : Math.max(0, Math.round((at - input.facts.now) / 60_000));
-	if (quota.fiveHour) window("5h", quota.fiveHour.percent, quota.fiveHour.resetMinutes, "m", false);
-	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
-	if (quota.sevenDay) window("7d", quota.sevenDay.percent, minutesUntil(quota.sevenDay.resetsAt), "m", false);
-	if (quota.monthly) window("mo", quota.monthly.percent, minutesUntil(quota.monthly.resetsAt), "m", true);
+		at === undefined ? undefined : Math.max(0, (compact ? Math.floor : Math.round)((at - input.facts.now) / 60_000));
+	if (quota.fiveHour) window("5h", quota.fiveHour.percent, quota.fiveHour.resetMinutes, false);
+	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, false);
+	if (quota.sevenDay) window("7d", quota.sevenDay.percent, minutesUntil(quota.sevenDay.resetsAt), false);
+	if (quota.monthly) window("mo", quota.monthly.percent, minutesUntil(quota.monthly.resetsAt), true);
 	if (limited) {
 		const spans = [
 			span("limited "),
@@ -822,7 +836,7 @@ export function segmentView(
 			return view(input, [span(name)], pieces, facts.pinned ? "pin" : undefined);
 		}
 		case "usage":
-			return usageSeg(input);
+			return usageSeg(input, (settings.preset ?? "default") === "default");
 		case "collab": {
 			const collab = facts.collab;
 			if (!collab) return null;

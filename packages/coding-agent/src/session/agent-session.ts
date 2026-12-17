@@ -568,6 +568,7 @@ import {
 } from "./queued-messages";
 import { isAdvisorCard } from "./transcript/advisor-cards";
 import { checkCodexBalance, logResetSpend, readResetMarker, resetLockPath, withResetFence } from "./reset-fence";
+import { readCodexAppUsage, redeemCodexAppReset, SIWC_PROVIDER } from "./codex-app-usage";
 import type { ServingModel } from "./retry-fallback-chains";
 import {
 	type AdvisorCatchupOptions,
@@ -18602,11 +18603,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async redeemResetCredit(target: ResetCreditTarget, signal?: AbortSignal): Promise<ResetCreditRedeemOutcome> {
 		let outcome: ResetCreditRedeemOutcome;
 		try {
-			outcome = await this.#modelRegistry.authStorage.resets.redeem({
-				target,
-				baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
-				signal,
-			});
+			const auth = this.#modelRegistry.authStorage;
+			if (target.provider === SIWC_PROVIDER) {
+				const key = resetAccountLockKey(target);
+				if (!key) return { ok: false, provider: target.provider, code: "no_account" };
+				outcome = await withResetFence<ResetCreditRedeemOutcome>(
+					resetLockPath(key),
+					async () => ({ ok: false, provider: target.provider, code: "reset_in_progress" }),
+					async mark => (await mark(() => redeemCodexAppReset(auth, target, signal))).outcome,
+				);
+			} else {
+				outcome = await auth.resets.redeem({
+					target,
+					baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
+					signal,
+				});
+			}
 		} catch (error) {
 			logResetSpend({ trigger: "manual", target, code: "error", error: String(error) });
 			throw error;
@@ -18631,14 +18643,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			baseUrlResolver: (candidate: string) => this.#modelRegistry.getProviderBaseUrl?.(candidate),
 			signal,
 		};
+		if (provider === SIWC_PROVIDER) {
+			const local = await readCodexAppUsage(this.#modelRegistry.authStorage, signal, this.sessionId);
+			return local ? [local.status] : [];
+		}
 		if (provider) {
 			return this.#modelRegistry.authStorage.resets.list({ ...options, provider });
 		}
-		const [codex, claude] = await Promise.all([
+		const [codex, claude, local] = await Promise.all([
 			this.#modelRegistry.authStorage.resets.list({ ...options, provider: "openai-codex" }),
 			this.#modelRegistry.authStorage.resets.list({ ...options, provider: "anthropic" }),
+			readCodexAppUsage(this.#modelRegistry.authStorage, signal, this.sessionId),
 		]);
-		return [...codex, ...claude];
+		return local ? [...codex, ...claude, local.status] : [...codex, ...claude];
 	}
 	/**
 	 * Ask before spending resets whose governing window is unset and return the

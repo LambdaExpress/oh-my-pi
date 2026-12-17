@@ -40,6 +40,7 @@ import { t } from "../i18n";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
 import { resetAccountLockKey } from "../session/codex-auto-reset";
+import { readCodexAppUsage, redeemCodexAppReset, SIWC_PROVIDER } from "../session/codex-app-usage";
 import {
 	checkCodexBalance,
 	logResetSpend,
@@ -1552,7 +1553,7 @@ async function runUsageResetCommand(
 	settings: Settings,
 	authStorage: AuthStorage,
 ): Promise<void> {
-	let providers = ["openai-codex", "anthropic"];
+	let providers = ["openai-codex", "anthropic", SIWC_PROVIDER];
 	if (cmd.target) {
 		const target = parseResetUsageTarget(cmd.target, RESET_COMMAND);
 		if ("error" in target) {
@@ -1570,7 +1571,7 @@ async function runUsageResetCommand(
 		const provider = normalizeResetProvider(cmd.provider);
 		if (!provider) {
 			failUsageReset(
-				"Saved resets exist only for Codex and Claude accounts. Use --provider openai-codex or anthropic.",
+				"Saved resets exist only for Codex and Claude accounts. Use --provider openai-codex, openai-siwc or anthropic.",
 			);
 			return;
 		}
@@ -1582,13 +1583,17 @@ async function runUsageResetCommand(
 	// bounds each request), so a stalled endpoint cannot hang a script.
 	const statuses = (
 		await Promise.all(
-			providers.map(provider =>
-				authStorage.resets.list({
+			providers.map(async provider => {
+				if (provider === SIWC_PROVIDER) {
+					const local = await readCodexAppUsage(authStorage);
+					return local ? [local.status] : [];
+				}
+				return authStorage.resets.list({
 					provider,
 					baseUrlResolver,
 					signal: provider === "openai-codex" ? AbortSignal.timeout(10_000) : undefined,
-				}),
-			),
+				});
+			}),
 		)
 	).flat();
 	const redaction = cmd.redact
@@ -1702,6 +1707,7 @@ async function runUsageResetCommand(
 			const { outcome } = await markedRedeem(async () => {
 				try {
 					// Bounded like the session executor's redeem: the fence is held until it settles.
+					if (provider === SIWC_PROVIDER) return await redeemCodexAppReset(authStorage, target);
 					return await authStorage.resets.redeem({ target, baseUrlResolver, signal: AbortSignal.timeout(15_000) });
 				} catch (error) {
 					// A transport failure can land after the provider applied the reset.
@@ -1875,10 +1881,16 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			getAccountPolicy: (provider, identity) => authStorage.oauth.policy(provider, identity),
 		};
 		const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
-		const reports =
-			(await authStorage.usage.reports({
-				baseUrlResolver: provider => modelRegistry.getProviderBaseUrl(provider),
-			})) ?? [];
+		const wanted = cmd.provider?.toLowerCase();
+		const [regular, local] = await Promise.all([
+			wanted === SIWC_PROVIDER
+				? undefined
+				: authStorage.usage.reports({
+						baseUrlResolver: provider => modelRegistry.getProviderBaseUrl(provider),
+					}),
+			!wanted || wanted === SIWC_PROVIDER ? readCodexAppUsage(authStorage) : undefined,
+		]);
+		const reports = local ? [...(regular ?? []), local.report] : (regular ?? []);
 		const storedAccounts = collectStoredAccounts(authStorage);
 		let accounts = selectReportableAccounts(
 			storedAccounts,

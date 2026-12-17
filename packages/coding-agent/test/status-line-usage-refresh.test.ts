@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
+import { cfgUsageRefreshInterval } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { codexUsage } from "@oh-my-pi/pi-coding-agent/modes/codex-usage";
 import type { SessionStatusLine } from "@oh-my-pi/pi-coding-agent/modes/interactive/status-line";
 import { cfgTuiCodexResetFireworks } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { CodexResetFireworksEvent } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/codex-reset-fireworks";
@@ -160,6 +163,73 @@ describe("status line usage refresh", () => {
 		disposeStatusLines();
 		vi.useRealTimers();
 		resetSettingsForTest();
+	});
+
+	function siwcFixture(untilReset = HOUR) {
+		let credentialId = 1;
+		const oauth = { accounts: () => [{ credentialId }] };
+		const s = session(async () => [], "openai-siwc", {
+			modelRegistry: { isUsingSubscription: () => true, authStorage: { oauth } },
+		});
+		const source = codexUsage(s.modelRegistry.authStorage);
+		const report: UsageReport = {
+			provider: "openai-siwc",
+			fetchedAt: Date.now(),
+			metadata: { source: "codex-app-server", credentialId },
+			limits: [
+				{
+					...limit("openai-siwc", "7d", 2, Date.now() + untilReset),
+					amount: { unit: "percent", usedFraction: 0.02 },
+				},
+			],
+		};
+		return { line: statusLine(s, { preset: "default" }), source, report, switchAccount: () => credentialId++ };
+	}
+
+	it("shows remaining Codex quota after a slow SIWC poll and hides it on credential change", async () => {
+		const { line, source, report, switchAccount } = siwcFixture(148 * HOUR);
+		const pending = Promise.withResolvers<void>();
+		const read = vi.spyOn(source, "read").mockImplementation(async () => {
+			await pending.promise;
+			source.report.set(report);
+			return report;
+		});
+		try {
+			await refreshTimingOut(line);
+			expect(read).toHaveBeenCalledTimes(1);
+			expect(lineText(line)).not.toContain("98%");
+			pending.resolve();
+			await flushStatus();
+			const bar = lineText(line, 120);
+			expect(bar).toContain("6d 98%");
+			expect(bar).not.toMatch(/Codex|7d|98% (left|剩余)/);
+			switchAccount();
+			line.refresh();
+			expect(lineText(line)).not.toContain("98%");
+		} finally {
+			read.mockRestore();
+		}
+	});
+
+	it("allows a manual SIWC dashboard refresh while automatic Codex polling is off", async () => {
+		cfgUsageRefreshInterval.set(Settings.instance, "off");
+		const { line, source, report } = siwcFixture(24 * HOUR + 30_000);
+		const read = vi.spyOn(source, "read").mockResolvedValue(undefined);
+		try {
+			await refresh(line);
+			expect(read).not.toHaveBeenCalled();
+			source.report.set(report);
+			expect(lineText(line)).toContain("1d 98%");
+			vi.advanceTimersByTime(60_000);
+			expect(lineText(line)).toContain("23h 98%");
+			vi.advanceTimersByTime(23 * HOUR);
+			expect(lineText(line)).toContain("59m 98%");
+			expect(read).not.toHaveBeenCalled();
+			source.report.set(undefined);
+			expect(lineText(line)).not.toContain("98%");
+		} finally {
+			read.mockRestore();
+		}
 	});
 
 	it("fetches usage only after the post-paint delay, never after disposal", async () => {

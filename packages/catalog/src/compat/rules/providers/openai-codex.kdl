@@ -184,6 +184,11 @@ provider "openai-codex" {
 		}
 		max-context-window 922000
 	}
+	// Match upstream 94bc2f293a for extended context. The documented 1.05M total
+	// includes 128K output (https://developers.openai.com/api/docs/models/gpt-6.3-astra).
+	models "gpt-6.3-astra" "gpt-6.3-astra-wm" {
+		max-context-window 922000
+	}
 	// GPT-6.2 included usage bills Fast at 2x and Ultrafast at 6x Standard
 	// (https://learn.chatgpt.com/docs/pricing#speed-multipliers, 2026-11-17).
 	models "gpt-6.2-astra" "gpt-6.2-astra-wm" "gpt-6.2-sol" "gpt-6.2-sol-wm" {

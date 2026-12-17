@@ -41,6 +41,8 @@ import {
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
+import { codexUsage } from "../codex-usage";
+import { siwcAccount, SIWC_PROVIDER } from "../../session/codex-app-usage";
 import type { LoopConditionConfig, LoopLimitRuntime } from "../view-model/status-line/loop";
 import {
 	type CodexResetFireworksEvent,
@@ -720,6 +722,10 @@ export class SessionStatusLine implements StatusLineModel {
 		const model = session.state.model ?? session.model;
 		const segments = this.#segments();
 		const stats = session.sessionManager.getUsageStatistics();
+		const quota =
+			model?.provider === SIWC_PROVIDER && segments.includes("usage")
+				? this.#codexQuota(session, now)
+				: this.#quota();
 		const collab = this.#collab();
 		const autoCompact = this.#autoCompact();
 
@@ -825,7 +831,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(this.#brandEdgeAt !== undefined ? { brandEdgeAt: this.#brandEdgeAt } : {}),
 			...(this.#awaiting() ? { awaitingAnswer: true } : {}),
 			...(this.#focusedAgentId === undefined ? { treePosition: this.#treePosition() } : {}),
-			...(this.#quota() ? { quota: this.#quota() } : {}),
+			...(quota ? { quota } : {}),
 			hooks: [...this.#hooks()].sort(([a], [b]) => a.localeCompare(b)).map(([, text]) => text),
 		};
 	}
@@ -984,6 +990,19 @@ export class SessionStatusLine implements StatusLineModel {
 
 	// ─── Usage quota ────────────────────────────────────────────────────────
 
+	#codexQuota(session: StatusSession, now: number): StatusFacts["quota"] {
+		const storage = session.modelRegistry?.authStorage;
+		if (!storage) return undefined;
+		const report = codexUsage(storage).report();
+		if (!report || report.metadata?.source !== "codex-app-server") return undefined;
+		// Session affinity can be empty before the first turn or after logout.
+		const account = siwcAccount(storage, session.sessionId);
+		if (!account || report.metadata.credentialId !== account.credentialId) return undefined;
+		const identity = statusLineHost.activeAccount(session, SIWC_PROVIDER);
+		const quota = quotaFromReports([report], { provider: SIWC_PROVIDER, identity }, statusLineHost, now);
+		return quota ? { ...quota, source: "codex-app-server" } : undefined;
+	}
+
 	/** Compare the account's Codex snapshot with the previous refresh's; a celebration-worthy change fires the handler. */
 	#noteCodexResets(reports: readonly UsageReport[], context: Parameters<typeof quotaFromReports>[1]): void {
 		const snapshot = codexResetSnapshot(reports, context.identity);
@@ -1027,6 +1046,23 @@ export class SessionStatusLine implements StatusLineModel {
 		context: Parameters<typeof quotaFromReports>[1],
 	): Promise<void> {
 		const sequence = ++this.#usageSequence;
+		// Starting the local CLI often takes longer than the normal 2s usage
+		// deadline. It has its own 15s bound and publishes independently.
+		if (
+			!this.#disposed &&
+			session === this.#session &&
+			key === this.#usageKey &&
+			context.provider === SIWC_PROVIDER &&
+			this.#segments().includes("usage") &&
+			statusLineHost.usageRefreshIntervalMs() !== null &&
+			session.modelRegistry?.authStorage
+		) {
+			void codexUsage(session.modelRegistry.authStorage)
+				.read()
+				.catch(() => {
+					// Background failures are retried on the next usage poll.
+				});
+		}
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
 		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.

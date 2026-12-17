@@ -8,6 +8,10 @@
 
 ### Added
 
+- Show the Codex reset countdown and remaining quota percentage next to cost in the default SIWC status bar. The countdown shows only the largest time unit.
+- Added on-demand local Codex quota, credit and saved reset details to `/usage` and `omp usage` for SIWC, with manual redemption through Codex App Server.
+- Grouped OpenAI API Key, Codex OAuth, Codex Device Code and Sign in with ChatGPT (SIWC) under OpenAI in `/login`.
+
 - Added `composer.predictionDisabledProviders` and `recap.disabledProviders` to skip composer predictions and idle recaps for listed providers or exact `provider/model` selectors while keeping them enabled for other providers.
 - Added `goal.askAutoSelect` (enabled by default): active goal-mode questions show a one-minute inactivity countdown and automatically select recommended answers when it expires, while ordinary and plan-mode prompting remain unchanged.
 - Added live `Browser`/`Eval` classification for folded eval rows, retained across failed, interrupted, and background executions without distinguishing scripting languages or browser connections.
@@ -17,11 +21,15 @@
 ### Changed
 
 - Rendered settled request notes (provider retries, long stream silences, and slow first tokens) as compact dim footer text without divider rules or warning icons, and packed note-only tool turns inline under `display.foldToolRows`.
-- Stopped appending a "Tool output expansion: enabled/disabled" status notice to the transcript when toggling tool output expansion.
+- `Ctrl+O` and `Ctrl+T` now toggle tool output and thinking blocks without adding status lines to the transcript.
 - Included TTSR rule injection notices and late LSP diagnostics in `display.toolActivity: concise`, rendering them as compact one-line activity rows that expand to their full notices on toggle.
 
 ### Fixed
 
+- Fixed SIWC usage and saved reset discovery in Windows terminals where the Codex desktop app's bundled CLI is absent from PATH.
+- Kept reasoning effort names in English in the `/models` thinking selector while retaining translated controls.
+- Fixed completed-run folding stopping at a provider error after `F5` retry. The summary now includes work from both attempts and keeps the final reply visible.
+- Fixed `ssh://` reads timing out while fetching oversized files, including JSONL queries. Windows file reads now need only one SSH request, and oversized files report the 1 MiB input limit before filtering.
 - Fixed replies disappearing when a settings-triggered transcript rebuild runs after generation stops but before the final reply is saved and displayed.
 - Fixed context injection notices appearing below model replies when a request starts before its prompt reaches the interface, including user-invoked skills.
 - Added missing Simplified Chinese translations for settings, model and agent pickers, command help, usage panels, and session notices.

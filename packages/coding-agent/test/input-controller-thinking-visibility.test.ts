@@ -38,7 +38,7 @@ describe("InputController thinking visibility", () => {
 			expect(ctx.hideThinkingBlock).toBe(true);
 			expect(cfgHideThinkingBlock.get(settings)).toBe(true);
 			expect(replayHistory).toHaveBeenCalledTimes(1);
-			expect(showStatus).toHaveBeenCalledWith("Thinking blocks: hidden");
+			expect(showStatus).not.toHaveBeenCalled();
 			return;
 		}
 		expect(ctx.hideThinkingBlock).toBe(opts.hide);

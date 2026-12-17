@@ -82,6 +82,7 @@ export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"refreshExpires?": "number",
 	"scope?": "string",
 	"kiroClientId?": "string",
+	"siwcClientId?": "string",
 	"kiroClientSecret?": "string",
 	"kiroOidcRegion?": "string",
 	"kiroProfileArn?": "string",
@@ -110,6 +111,7 @@ export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = ty
 	"refreshExpires?": "number",
 	"scope?": "string",
 	"kiroClientId?": "string",
+	"siwcClientId?": "string",
 	// Redacted by `redactCredentialForWire`; a snapshot carrying it is rejected.
 	"kiroClientSecret?": "undefined",
 	"kiroOidcRegion?": "string",

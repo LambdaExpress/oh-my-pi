@@ -10,6 +10,8 @@ export type OAuthCredentials = {
 	projectId?: string;
 	email?: string;
 	accountId?: string;
+	/** Dynamic OAuth registration bound to the selected ChatGPT account and workspace. */
+	siwcClientId?: string;
 	apiEndpoint?: string;
 	/**
 	 * GitHub Copilot: the account meters usage in AI credits
@@ -133,6 +135,8 @@ export type OAuthBrowserSessionRequest = {
 };
 
 export interface OAuthController {
+	/** Only public registration metadata for this provider, never stored tokens. */
+	registration?: { clientId: string; subject: string };
 	onAuth?(info: OAuthAuthInfo): void;
 	onProgress?(message: string): void;
 	/** Request pasted callback input; stop any visible prompt when `signal` aborts. */

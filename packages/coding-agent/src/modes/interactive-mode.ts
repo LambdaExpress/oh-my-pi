@@ -1676,20 +1676,20 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	#recordRecoveredCompletedRunCollapse(collapse: CompletedRunCollapse): boolean {
-		// Persisted messages cannot distinguish a manual continuation from an
-		// Enter force-flush. Only the controller may extend an explicit live span;
-		// inferred recovery must not merge independently recorded force-flush runs.
-		const known = this.#completedRunCollapses.get(this.viewSession);
-		if (
-			known?.some(
-				item =>
-					isSameTranscriptMessage(item.collapse.firstMessage, collapse.firstMessage) &&
-					isSameTranscriptMessage(item.collapse.initialUserMessage, collapse.initialUserMessage),
-			)
-		) {
-			return false;
-		}
-		return this.recordCompletedRunCollapse(collapse);
+		const recorded = this.#completedRunCollapses.get(this.viewSession)?.find(
+			item =>
+				isSameTranscriptMessage(item.collapse.firstMessage, collapse.firstMessage) &&
+				isSameTranscriptMessage(item.collapse.initialUserMessage, collapse.initialUserMessage),
+		);
+		if (!recorded) return this.recordCompletedRunCollapse(collapse);
+
+		// F5 resumes without a new request, so the transcript can supersede a folded error.
+		// Only the live controller can distinguish an interrupted span from an Enter force-flush.
+		const previous = recorded.collapse.finalAssistantMessage;
+		const next = collapse.finalAssistantMessage;
+		if (previous?.stopReason !== "error" || !next || isSameTranscriptMessage(previous, next)) return false;
+		recorded.collapse = collapse;
+		return true;
 	}
 
 	recoverCompletedRunCollapses(options: { includeLatest: boolean; replaceExisting?: boolean }): boolean {

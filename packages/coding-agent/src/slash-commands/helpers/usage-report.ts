@@ -12,6 +12,7 @@ import { formatRemainingOnlyTotal } from "./usage-amounts";
 import type { Settings } from "../../config/settings";
 import { usageRefreshIntervalMs } from "../../config/model-settings";
 import type { AuthStorage } from "../../session/auth-storage";
+import { codexUsage } from "../../modes/codex-usage";
 
 /**
  * Usage reports for a user who asked for them (`/usage`, the dashboard's refresh). With
@@ -23,7 +24,11 @@ export async function requestUsageReports(session: {
 	fetchUsageReports(): Promise<UsageReport[] | null>;
 }): Promise<UsageReport[] | null> {
 	if (usageRefreshIntervalMs(session.settings) === null) await session.modelRegistry.authStorage.usage.invalidate();
-	return session.fetchUsageReports();
+	const [reports, codex] = await Promise.all([
+		session.fetchUsageReports(),
+		session.modelRegistry?.authStorage ? codexUsage(session.modelRegistry.authStorage).read() : undefined,
+	]);
+	return codex ? [...(reports ?? []), codex] : reports;
 }
 
 function formatWindowSuffix(label: string, windowLabel: string | undefined): string {

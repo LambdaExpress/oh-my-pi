@@ -99,6 +99,8 @@ import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/
 import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
+import { codexUsage } from "../codex-usage";
+import { SIWC_PROVIDER } from "../../session/codex-app-usage";
 import {
 	accountIdentityLabel,
 	collectStoredAccounts,
@@ -2944,6 +2946,11 @@ export class SelectorController {
 		if (outcome.ok) {
 			this.ctx.showStatus(message);
 			// Refresh the status-line usage so the freshly-reset window shows.
+			if (account.provider === SIWC_PROVIDER) {
+				void codexUsage(this.ctx.session.modelRegistry.authStorage)
+					.read()
+					.catch(() => {});
+			}
 			this.ctx.statusLine.refresh();
 		} else {
 			this.ctx.showWarning(message);

@@ -21,6 +21,7 @@ export interface ModelCacheProviderIdOptions extends AccountScope {
 
 const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = {
 	arkanecloud: true,
+	"openai-siwc": true,
 	"opencode-go": true,
 	"opencode-zen": true,
 	"github-copilot": true,
@@ -89,6 +90,8 @@ export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | un
 		case "meta":
 		case "muse-code":
 			return "https://api.meta.ai/v1";
+		case "openai-siwc":
+			return "https://api.openai.com/v1";
 		case "ollama":
 			return "http://127.0.0.1:11434";
 		case "litellm":
@@ -230,6 +233,7 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		// and rates) behind a configurable endpoint: scope by both so switching
 		// either re-runs discovery.
 		case "muse-code":
+		case "openai-siwc":
 		case "otari":
 		case "arkanecloud":
 		case "bifrost":

@@ -16,7 +16,7 @@
  * observe the same session and persistent aliases.
  */
 import { type ShellFsDirEntry, ShellFsFileType } from "@oh-my-pi/pi-natives";
-import { $which } from "@oh-my-pi/pi-utils";
+import { $which, ptree } from "@oh-my-pi/pi-utils";
 import type { SSHConnectionTarget } from "../ssh/connection-manager";
 import { cfgSshMultiplexing } from "../ssh/settings";
 import {
@@ -468,18 +468,16 @@ export class SshProtocolHandler implements ProtocolHandler {
 		// special file must fail fast. Only a regular file is read; a directory lists.
 		// Missing paths and failed probes must not fall through to a file read:
 		// a clone can create a directory between that probe and `head`.
-		const kind = await statRemotePath(target, remotePath, { signal: context?.signal });
-		if (kind !== "file") {
-			return this.#resolveNonFile(kind, target, remotePath, url, context);
+		const options = { maxBytes: SSH_TEXT_MAX_BYTES, signal: context?.signal };
+		const probe = await statRemotePath(target, remotePath, options);
+		if (typeof probe === "string" && probe !== "file") {
+			return this.#resolveNonFile(probe, target, remotePath, url, context);
 		}
-		let fileResult: RemoteFileReadResult;
+		let fileResult: RemoteFileReadResult | { size: number };
 		try {
-			fileResult = await readRemoteFile(target, remotePath, {
-				maxBytes: SSH_TEXT_MAX_BYTES,
-				signal: context?.signal,
-			});
+			fileResult = probe === "file" ? await readRemoteFile(target, remotePath, options) : probe;
 		} catch (error) {
-			if (context?.signal?.aborted) throw error;
+			if (context?.signal?.aborted || error instanceof ptree.AbortError) throw error;
 			// A previously regular file can still be replaced after stat. Recheck
 			// its type once, without retrying the transfer or masking its error.
 			let currentKind: RemotePathKind;
@@ -491,9 +489,10 @@ export class SshProtocolHandler implements ProtocolHandler {
 			if (currentKind === "file") throw error;
 			return this.#resolveNonFile(currentKind, target, remotePath, url, context);
 		}
-		if (fileResult.truncated) {
+		if ("size" in fileResult || fileResult.truncated) {
+			const size = "size" in fileResult ? ` (${fileResult.size} bytes)` : "";
 			throw new Error(
-				`ssh://: ${remotePath} exceeds the 1 MiB limit; ssh:// supports text files up to 1 MiB — use an sshfs mount for larger files`,
+				`ssh://: ${remotePath}${size} exceeds the 1 MiB limit before filtering or paging; use an SSH command to select a smaller sample or mount the file with sshfs`,
 			);
 		}
 		const content = decodeUtf8Text(fileResult.bytes);

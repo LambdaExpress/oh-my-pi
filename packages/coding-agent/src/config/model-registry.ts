@@ -91,6 +91,7 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 	resolvePiNativeModelCacheProviderId,
+	siwcModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
@@ -4178,6 +4179,11 @@ export class ModelRegistry {
 						},
 						fetch: this.#fetch,
 					}),
+			},
+			{
+				providerId: "openai-siwc",
+				resolveKey: value => value,
+				createOptions: accessToken => siwcModelManagerOptions(accessToken, this.#fetch),
 			},
 			{
 				providerId: "openai-codex",

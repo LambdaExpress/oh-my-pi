@@ -40,7 +40,7 @@ const IPV6_COMPANION_ATTEMPTS = 4;
  */
 const LAUNCH_PATH = "/launch";
 
-export type CallbackResult = { code: string; state: string };
+export type CallbackResult = { code: string; state: string; clientId?: string };
 
 /**
  * Subset of {@link Bun.Server} this flow depends on, so a `localhost` flow can
@@ -241,7 +241,12 @@ export abstract class OAuthCallbackFlow {
 	 * @param redirectUri - The actual redirect URI used (must match authorization request)
 	 * @returns OAuth credentials
 	 */
-	abstract exchangeToken(code: string, state: string, redirectUri: string): Promise<OAuthCredentials>;
+	abstract exchangeToken(
+		code: string,
+		state: string,
+		redirectUri: string,
+		clientId?: string,
+	): Promise<OAuthCredentials>;
 
 	/**
 	 * Generate CSRF state token. Override if provider needs custom state generation.
@@ -343,7 +348,7 @@ export abstract class OAuthCallbackFlow {
 			this.ctrl.onProgress?.("Finishing sign-in…");
 			this.#throwIfCancelled();
 
-			return await this.exchangeToken(callback.code, state, redirectUri);
+			return await this.exchangeToken(callback.code, state, redirectUri, callback.clientId);
 		} finally {
 			this.#pendingAuthUrl = undefined;
 			receiverAbort.abort("OAuth login finished");
@@ -660,7 +665,11 @@ export abstract class OAuthCallbackFlow {
 		if (resultState.ok) {
 			const resolve = this.#callbackResolve;
 			queueMicrotask(() => {
-				resolve?.({ code: resultState.code, state: resultState.state });
+				resolve?.({
+					code: resultState.code,
+					state: resultState.state,
+					clientId: url.searchParams.get("client_id") ?? undefined,
+				});
 			});
 		} else if (error && genuine) {
 			// The redirect carries our state nonce, so it came from the genuine

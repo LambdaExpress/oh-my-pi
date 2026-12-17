@@ -16,6 +16,7 @@ export const STATUS_LINE_PRESETS: Record<StatusLinePreset, PresetDef> = {
 			"pr",
 			"context_pct",
 			"cost",
+			"usage",
 		],
 		rightSegments: ["session_name"],
 		separator: "powerline-thin",

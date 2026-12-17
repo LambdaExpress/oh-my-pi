@@ -1,3 +1,8 @@
 auth "openai" {
-	name "OpenAI"
+	name "OpenAI API Key"
+	login "api-key" {
+		auth-url "https://platform.openai.com/api-keys"
+		instructions "Create or copy your OpenAI API key."
+		prompt "Paste your OpenAI API key" placeholder="sk-..."
+	}
 }
