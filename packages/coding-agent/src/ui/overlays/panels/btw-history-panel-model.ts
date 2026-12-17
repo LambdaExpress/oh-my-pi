@@ -18,6 +18,7 @@ import {
 	getBtwTurns,
 } from "../../../session/btw-history-model";
 import { type BtwInjectParts, splitBtwInject } from "../../../session/btw-inject";
+import type { BtwLookupRow } from "./btw-lookups";
 import type { DictationTarget } from "../../../stt";
 import { editLine } from "../settings/line-edit";
 import type { LineValue } from "./common";
@@ -37,6 +38,7 @@ export interface BtwHistoryInject {
 
 export interface BtwHistoryOptions {
 	readonly records: readonly BtwHistoryRecord[];
+	readonly lookupsFor?: (id: string) => readonly BtwLookupRow[] | undefined;
 	readonly showImages?: Accessor<boolean>;
 	readonly onClose: () => void;
 	readonly onCopy: (record: BtwHistoryRecord) => void;

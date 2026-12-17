@@ -129,6 +129,7 @@ import {
 	type OpenAIPromptCacheOptions,
 	type OpenAIStrictToolsScope,
 	type OpenAIStrictToolsState,
+	pauseResponsesForUserSteering,
 	processResponsesStream,
 	replaysEncryptedReasoning,
 	resolveOpenAICompatPolicy,
@@ -831,10 +832,17 @@ async function primeResponsesWebSocketStream(
 const streamOpenAIResponsesOnce = (
 	model: Model<"openai-responses">,
 	context: Context,
-	options: OpenAIResponsesOptions | undefined,
+	requestOptions: OpenAIResponsesOptions | undefined,
 	attemptContext: ResponsesAttemptContext,
 ): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
+	const steer = requestOptions?.userSteeringSignal;
+	const options = steer
+		? {
+				...requestOptions,
+				signal: requestOptions.signal ? AbortSignal.any([requestOptions.signal, steer]) : steer,
+			}
+		: requestOptions;
 
 	// Start async processing
 	(async () => {
@@ -842,6 +850,8 @@ const streamOpenAIResponsesOnce = (
 		let firstTokenTime: number | undefined;
 
 		const output: AssistantMessage = createInitialAssistantMessage(model.api, model.provider, model.id);
+		const nativeOutputItems: Array<Record<string, unknown>> = [];
+		const completedBlocks = steer ? new Set<number>() : undefined;
 		let rawRequestDump: RawHttpRequestDump | undefined;
 		let chainState: OpenAIResponsesChainState | undefined;
 		let sentPreviousResponseId: string | undefined;
@@ -1365,7 +1375,6 @@ const streamOpenAIResponsesOnce = (
 			if (premiumRequestsTotal !== undefined) output.usage.premiumRequests = premiumRequestsTotal;
 			stream.push({ type: "start", partial: output });
 
-			const nativeOutputItems: Array<Record<string, unknown>> = [];
 			let transientStreamRetryAttempt = 0;
 			while (true) {
 				let sawReplayUnsafeOutput = false;
@@ -1373,10 +1382,22 @@ const streamOpenAIResponsesOnce = (
 				const attemptStream = new AssistantMessageEventStream();
 				let forwardAttemptLive = false;
 				const forwardAttemptEvents = () => {
-					for (const event of attemptStream.queue) stream.push(event);
+					for (const event of attemptStream.queue) {
+						if (
+							completedBlocks &&
+							(event.type === "text_end" ||
+								event.type === "thinking_end" ||
+								event.type === "toolcall_end" ||
+								event.type === "image_end")
+						) {
+							completedBlocks.add(event.contentIndex);
+						}
+						stream.push(event);
+					}
 					attemptStream.queue.length = 0;
 				};
 				nativeOutputItems.length = 0;
+				completedBlocks?.clear();
 				const timedOpenaiStream = useWebSocket ? openaiStream : timeResponsesStream(openaiStream);
 				const observedOpenaiStream = (async function* (): AsyncGenerator<ResponseStreamEvent> {
 					for await (const event of timedOpenaiStream) {
@@ -1722,6 +1743,14 @@ const streamOpenAIResponsesOnce = (
 				webSocketLease?.markSseOnly();
 			}
 			webSocketLease?.session.close();
+			if (completedBlocks && steer?.aborted && !requestOptions?.signal?.aborted) {
+				pauseResponsesForUserSteering(output, index => completedBlocks.has(index));
+				output.providerPayload = createOpenAIResponsesHistoryPayload(model.provider, nativeOutputItems);
+				stampStreamTiming(output, startTime, firstTokenTime);
+				stream.push({ type: "done", reason: "stop", message: output });
+				stream.end();
+				return;
+			}
 			const classifiedError =
 				attemptContext.mode === "websocket" &&
 				failure instanceof ResponsesWebSocketTransportError &&

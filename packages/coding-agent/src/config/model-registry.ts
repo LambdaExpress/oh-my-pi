@@ -677,6 +677,7 @@ export class ModelRegistry {
 	#commandConfigsByProvider: Map<string, Set<string>> = new Map();
 	#keylessProviders: Set<string> = new Set();
 	#discoverableProviders: DiscoveryProviderConfig[] = [];
+	#configuredProviders: ReadonlySet<string> = new Set();
 	/** models.yml providers whose endpoint type may be fingerprinted, keyed by provider; rebuilt per load. */
 	#configEndpointProbes: Map<string, EndpointProbeTarget> = new Map();
 	/** Runtime-registered providers likewise; they survive static reloads. */
@@ -2019,6 +2020,7 @@ export class ModelRegistry {
 			error: configError,
 		} = logger.time("modelRegistry:loadCustomModels", () => this.#loadCustomModels());
 		this.#configError = configError;
+		this.#configuredProviders = configuredProviders;
 		this.#keylessProviders = keylessProviders;
 		this.#discoverableProviders = discoverableProviders;
 		this.#customModelOverlays = customModels;
@@ -5473,6 +5475,16 @@ export class ModelRegistry {
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
 		if (this.#mirrorFullSnapshotPending) this.#ensureFullSnapshot();
 		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+	}
+
+	/** Include configured endpoints while discovery is pending, even before their first chat model arrives. */
+	getConfiguredProviderIds(): string[] {
+		const ids = new Set(this.getAvailable().map(model => model.provider));
+		for (const id of this.#configuredProviders) ids.add(id);
+		for (const id of this.#runtimeModelManagers.keys()) ids.add(id);
+		for (const { provider } of this.authStorage.credentials.list()) ids.add(provider);
+		const disabled = getDisabledProviderIdsFromSettings(this.#settings);
+		return [...ids].filter(id => !disabled.has(id)).sort((a, b) => a.localeCompare(b));
 	}
 
 	/**

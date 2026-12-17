@@ -3,12 +3,12 @@ import { describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { shouldSendServiceTier } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { fetchCodexModels } from "@oh-my-pi/pi-catalog/discovery/codex";
+import { fetchCodexModels, fetchSiwcModels } from "@oh-my-pi/pi-catalog/discovery/codex";
 import { Effort, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache, writeModelCacheAsync } from "@oh-my-pi/pi-catalog/model-cache";
 import { createModelManager, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getSupportedEfforts, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type OpenAICodexAccount, openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import { type Model, modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
@@ -77,6 +77,31 @@ const twoAccounts = (a: string, b: string): OpenAICodexAccount[] => [
 ];
 
 describe("Codex model discovery", () => {
+	it("prices listed SIWC routes at their API equivalents without guessing a price for unlisted SKUs", async () => {
+		const slugs = ["gpt-6.3-astra", "gpt-6.3-astra-wm", "gpt-5.5", "gpt-9.9-mystery"];
+		const models = slugs.map(slug => ({ slug, visibility: "list" }));
+		const specs = await fetchSiwcModels(
+			"test-token",
+			stubFetch(() => Response.json({ models })),
+		);
+		const [astra, worker, other, unknown] = specs!.map(spec => buildModel(spec));
+		expect(other.cost).toEqual(getBundledModel("openai", "gpt-5.5").cost);
+		expect(unknown.cost).toEqual(ZERO_COST);
+		expect(worker.cost).toEqual(astra.cost);
+		// Cached input counts toward the whole-request tier boundary.
+		const bill = (input: number) =>
+			calculateCost(astra, {
+				input,
+				output: 1_000,
+				cacheRead: 72_000,
+				cacheWrite: 0,
+				totalTokens: input + 73_000,
+				cost: { ...ZERO_COST, total: 0 },
+			}).total;
+		expect(bill(200_000)).toBeCloseTo(1.6688, 8);
+		expect(bill(200_001)).toBeCloseTo(3.317616, 8);
+	});
+
 	it("normalizes optional maximum context windows separately from the default window", async () => {
 		const byId = await discover([
 			{ slug: "gpt-6-astra", context_window: 272_000, max_context_window: 872_000 },

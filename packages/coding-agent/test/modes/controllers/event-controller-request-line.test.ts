@@ -145,7 +145,10 @@ describe("EventController pending replies", () => {
 		});
 		await controller.dispatchSessionEvent({
 			type: "context_injected",
-			items: [{ kind: "skill", label: "Skills", count: 3 }],
+			items: [
+				{ kind: "context-file", label: "AGENTS.md" },
+				{ kind: "skill", label: "Skills", count: 3 },
+			],
 		});
 		const reply = assistantMessage([{ type: "text", text: "ORDER_RESPONSE" }]);
 		await controller.dispatchSessionEvent({ type: "message_start", message: reply });

@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /** Sources injected by the harness: a display-only inventory, never a model message. */
-import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { t } from "../../../i18n";
@@ -17,7 +17,7 @@ export function InjectNotice(props: {
 	rowsFolded: Reactive<boolean>;
 	visible: Reactive<boolean>;
 }): JSXNode {
-	const items = () => normalizeContextInjectionItems(read(props.items));
+	const items = computed(() => normalizeContextInjectionItems(read(props.items)));
 	const { expanded, toggle } = cardExpansion(props.expanded);
 	const label = (item: ContextInjectionItem): string =>
 		sanitizeDisplaySingleLine(
@@ -28,6 +28,7 @@ export function InjectNotice(props: {
 				: item.label,
 		);
 	const summary = () => {
+		if (items().length === 0) return t("None");
 		const counts = new Map<string, number>();
 		for (const item of items()) {
 			const name = label(item);
@@ -37,7 +38,7 @@ export function InjectNotice(props: {
 	};
 	return () =>
 		read(props.rowsFolded) && !expanded() ? (
-			<FoldedActivity label="Inject" detail={summary} visible={() => read(props.visible) && items().length > 0} />
+			<FoldedActivity label="Inject" detail={summary} visible={props.visible} />
 		) : (
 			<section
 				role="omp.inject"
@@ -45,9 +46,9 @@ export function InjectNotice(props: {
 					{ t: "Inject: ", s: "toolTitle" },
 					{ t: summary(), s: "accent" },
 				]}
-				collapsible
+				collapsible={() => items().length > 0}
 				collapsed={() => !expanded()}
-				hidden={() => (read(props.visible) && items().length > 0 ? undefined : true)}
+				hidden={() => (read(props.visible) ? undefined : true)}
 				onToggle={toggle}
 			>
 				{() =>

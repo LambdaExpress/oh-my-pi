@@ -109,7 +109,11 @@ For live English transcription, select **Nemotron 0.6B (live streaming, English)
 
 ## Sending while the agent works
 
-`Enter` during a run queues the message as a steer, which the model picks up at its next step boundary. Pressing `Enter` again while messages are still queued releases them immediately: the in-flight turn is interrupted and the queue — plus the text just submitted — starts the next turn instead of waiting for that boundary. `Ctrl+Enter` (`app.message.followUp`) always queues for after the run finishes, and `Alt+Up` pulls a queued message back into the editor.
+`Enter` during a run sends a steering message. In `/settings`, open **Instant Steering** and use Space, Enter or a click to toggle each provider. Changes apply to the next request. Codex and Sign in with ChatGPT (SIWC) are selected by default.
+
+Selected providers stop generation and continue the same run with your new input. Completed work stays in the conversation. Unfinished output is discarded and undispatched tool calls are skipped. **Interrupt Mode** still controls running tools.
+
+For unselected providers, steering normally takes effect at the next step boundary. Pressing `Enter` again while messages are still queued interrupts the turn and releases the queue together with the text just submitted. `Ctrl+Enter` (`app.message.followUp`) queues for after the run finishes, and `Alt+Up` pulls a queued message back into the editor.
 
 ## Recover a cleared prompt
 

@@ -1602,6 +1602,15 @@ describe("ModelRegistry", () => {
 	});
 
 	describe("disabled provider filtering", () => {
+		test("provider settings include a configured discovery endpoint before its models arrive", () => {
+			writeConfig({
+				"private-server": { ...discoveryProvider("ollama", "http://127.0.0.1:11434/v1"), auth: "none" },
+			});
+			const registry = create();
+			expect(registry.getAvailable().some(model => model.provider === "private-server")).toBe(false);
+			expect(registry.getConfiguredProviderIds()).toContain("private-server");
+		});
+
 		test("a disabled provider is hidden from pools, discovery, find and key lookup", async () => {
 			// Every `resolved.model ?? find(...)` fallback (retry fallback candidates, advisors,
 			// restored and CLI models) and every request path goes through find() and getApiKey():
@@ -1616,6 +1625,8 @@ describe("ModelRegistry", () => {
 
 			expect(registry.getAvailable().some(model => model.provider === "github-copilot")).toBe(false);
 			expect(registry.getDiscoverableProviders()).not.toContain("ollama");
+			expect(registry.getConfiguredProviderIds()).not.toContain("ollama");
+			expect(registry.getConfiguredProviderIds()).not.toContain("github-copilot");
 			expect(registry.find("github-copilot", bundled.id)).toBeUndefined();
 			expect(await registry.getApiKey(bundled)).toBeUndefined();
 			expect(await registry.getApiKeyForProvider("github-copilot")).toBeUndefined();

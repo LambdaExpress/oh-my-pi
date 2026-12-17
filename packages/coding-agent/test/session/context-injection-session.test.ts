@@ -179,30 +179,50 @@ describe("context injection recording", () => {
 		}
 	});
 
-	it("re-reads the injected instruction files after a command the user ran", async () => {
+	it("refreshes changed file content after a user command without announcing the same file", async () => {
 		await Bun.write(path.join(tempDir.path(), "AGENTS.md"), "# v1\n");
 		await createSession();
 		const before = recordedInjections();
 		expect(before).toHaveLength(1);
 		expect(before[0]!.some(item => item.preview === "# v1")).toBe(true);
 
-		// The command is the user's own: whatever it rewrote on disk — here the
-		// instruction file, in practice also rules or an MCP config — has to reach
-		// the transcript as a fresh notice.
 		await Bun.write(path.join(tempDir.path(), "AGENTS.md"), "# v2\n\nRun bun check before pushing.\n");
-		const reDerived = Promise.withResolvers<void>();
-		// The rebuild runs off-band: wait on the session's own event rather than on
-		// a guess about how long discovery takes.
-		const unsubscribe = session!.subscribe(event => {
-			if (event.type === "context_injected") reDerived.resolve();
-		});
 		await session!.executeBash("echo ok");
-		await reDerived.promise;
-		unsubscribe();
+		await session!.runToolRegistryMutation(async () => {});
+		expect(session!.systemPrompt.join("\n")).toContain("Run bun check before pushing.");
+		expect(recordedInjections()).toEqual(before);
+	});
 
-		const after = recordedInjections();
-		expect(after).toHaveLength(2);
-		expect(after[1]!.some(item => item.preview === "# v2\n\nRun bun check before pushing.")).toBe(true);
+	it("only announces inventory changes, including removal and return of the last source", async () => {
+		await createSession([]);
+		const memory: ContextInjectionItem = { kind: "memory", label: "Memory", detail: "707B" };
+		const refreshed = { ...memory, detail: "5.6KB", preview: "new instructions" };
+		const skills: ContextInjectionItem = { kind: "skill", label: "Skills", count: 31 };
+		const events: ContextInjectionItem[][] = [];
+		const done = Promise.withResolvers<void>();
+		const stop = session!.subscribe(event => {
+			if (event.type !== "context_injected") return;
+			events.push(event.items);
+			if (event.items[0]?.label === "MCP server") done.resolve();
+		});
+		const server: ContextInjectionItem = { kind: "guidance", label: "MCP server" };
+		const changes = [[memory, skills], [refreshed], [], [refreshed], [server, refreshed]];
+		try {
+			session!.recordContextInjection([memory, skills]);
+			session!.recordContextInjection([refreshed, skills]);
+			session!.recordContextInjection([refreshed, { ...skills, count: 32 }]);
+			session!.recordContextInjection([refreshed]);
+			await session!.proposeHeadRefresh();
+			expect(recordedInjections().at(-1)).toEqual([]);
+			session!.recordContextInjection([]);
+			session!.recordContextInjection([refreshed]);
+			session!.recordContextInjection([server, refreshed]);
+			await done.promise;
+			expect(events).toEqual(changes);
+			expect(recordedInjections()).toEqual(changes);
+		} finally {
+			stop();
+		}
 	});
 	it("stays silent when a reconnect reorders the same MCP and non-MCP source set", async () => {
 		await createSession([{ path: "/project/AGENTS.md", content: AGENTS_MD }]);

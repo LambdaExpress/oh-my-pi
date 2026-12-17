@@ -796,6 +796,11 @@ export interface StreamOptions {
 	 * with the caller for its next request.
 	 */
 	liveSteering?: LiveSteering;
+	/**
+	 * New user input should preempt this generation. The caller keeps the input
+	 * for the next request and the run's cancellation signal stays independent.
+	 */
+	userSteeringSignal?: AbortSignal;
 	/** Canonical Codex compaction classification; ignored by other providers. */
 	codexCompaction?: CodexCompactionRequestContext;
 	/**
@@ -1742,6 +1747,11 @@ export interface RefusalTimeline {
 	/** Epoch milliseconds at this response's clock origin (performance.timeOrigin + monotonic start). */
 	readonly startedAt: number;
 	readonly events: readonly RefusalStreamEvent[];
+}
+
+/** A user interrupted inference before the provider committed the batch for execution. */
+export function pausedForUserSteering(message: AssistantMessage): boolean {
+	return message.stopDetails?.type === "pause_turn" && message.stopDetails.category === "user_steering";
 }
 
 export interface AssistantMessage {

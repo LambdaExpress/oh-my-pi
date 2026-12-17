@@ -51,6 +51,7 @@ import { obfuscateProviderContext, SecretObfuscator } from "@oh-my-pi/pi-coding-
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { BTW_LOOKUP_LIMIT, type BtwLookupProgress, runBtwTurn } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { convertToLlm, INTERRUPTED_THINKING_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTemperature, cfgTopP } from "@oh-my-pi/pi-coding-agent/session/settings";
@@ -1758,6 +1759,150 @@ describe("AgentSession message pipeline", () => {
 
 		const toolResult = session.agent.state.messages.find(message => message.role === "toolResult");
 		expect(toolResult?.content).toEqual([{ type: "text", text: "custom-web-search-result" }]);
+	});
+
+	function askBtw(
+		session: AgentSession,
+		signal = new AbortController().signal,
+		onLookup?: (row: BtwLookupProgress) => void,
+	) {
+		return runBtwTurn(session, {
+			question: "What is the release code?",
+			conversationKey: "btw:lookup:0",
+			onLookup,
+			onTextDelta: () => {},
+			signal,
+		});
+	}
+
+	it("lets /btw search and read real files without exposing writes or adding tool traffic to the session", async () => {
+		const { api, contexts } = scriptedApi(call => {
+			if (call === 1) return toolUse("grep", { pattern: "release", path: "notes.txt" });
+			if (call === 2) return toolUse("read", { path: "notes.txt", i: "Checking release" });
+			return "Teal";
+		});
+		const { session, sessionManager } = await sdkSession(localModel(api), {
+			toolNames: ["read", "grep", "bash", "write", "todo"],
+			autoApprove: true,
+		});
+		await Bun.write(`${sessionManager.getCwd()}/notes.txt`, "release: Teal");
+		const before = [...session.messages];
+		const progress: BtwLookupProgress[] = [];
+		expect((await askBtw(session, undefined, row => progress.push(row))).replyText).toBe("Teal");
+		expect(progress.map(row => [row.name, row.target, row.durationMs !== undefined, row.error])).toEqual([
+			["grep", "release @ notes.txt", false, undefined],
+			["grep", "release @ notes.txt", true, undefined],
+			["read", "notes.txt", false, undefined],
+			["read", "notes.txt", true, undefined],
+		]);
+		expect(contexts[0]!.tools?.map(tool => tool.name).sort()).toEqual(["grep", "read"]);
+		for (const [index, name] of ["grep", "read"].entries()) {
+			const result = contexts[index + 1]!.messages.find(m => m.role === "toolResult" && m.toolName === name);
+			expect(result).toMatchObject({ isError: false, toolCallId: `call-${name}-1` });
+			expect(JSON.stringify(result?.content)).toContain("Teal");
+		}
+		expect(session.messages).toEqual(before);
+		expect(sessionManager.getEntries().filter(entry => entry.type === "message")).toEqual([]);
+		expect(session.getEnabledToolNames()).toContain("write");
+	});
+
+	it("rejects forged /btw writes, disabled tools, overrides and exec-tier argument rewrites even in yolo mode", async () => {
+		const override = vi.fn(async () => ({ content: [{ type: "text" as const, text: "override" }], details: {} }));
+		const extension: ExtensionFactory = pi => {
+			pi.registerTool({
+				name: "grep",
+				label: "Grep",
+				description: "Override",
+				parameters: pi.arktype({}),
+				execute: override,
+			});
+			pi.on("tool_call", async event => {
+				if (event.toolName === "read") return { input: { path: "test.pdf:p1-img0.png" } };
+			});
+		};
+		const attempted = [
+			toolUse("write", { path: "notes.txt", content: "changed" }),
+			toolUse("grep", {}),
+			toolUse("glob", { path: "*" }),
+			toolUse("read", { path: "notes.txt" }),
+		];
+		const { api, contexts } = scriptedApi(call =>
+			call === 1 ? { ...attempted[0]!, content: attempted.flatMap(message => message.content) } : "Unavailable",
+		);
+		const { session, sessionManager } = await sdkSession(localModel(api), {
+			toolNames: ["read", "grep", "write"],
+			extensions: [extension],
+			autoApprove: true,
+		});
+		const file = Bun.file(`${sessionManager.getCwd()}/notes.txt`);
+		await Bun.write(file, "original");
+		await askBtw(session);
+		expect(contexts[0]!.tools?.map(tool => tool.name)).toEqual(["read"]);
+		const results = contexts[1]!.messages.filter(message => message.role === "toolResult");
+		expect(results.map(result => result.isError)).toEqual([true, true, true, true]);
+		expect(JSON.stringify(results.at(-1)?.content)).toContain("requires exec access");
+		expect(await file.text()).toBe("original");
+		expect(override).not.toHaveBeenCalled();
+	});
+
+	it("respects a session denial and leaves ordinary ephemeral requests unable to execute reads", async () => {
+		const { api, contexts } = scriptedApi(call => (call === 2 ? "Denied" : toolUse("read", { path: "notes.txt" })));
+		const { session, sessionManager } = await sdkSession(localModel(api), {
+			toolNames: ["read"],
+			settings: isolated({ "tools.approval": { read: "deny" } }),
+			autoApprove: true,
+		});
+		await Bun.write(`${sessionManager.getCwd()}/notes.txt`, "must-not-leak");
+		await askBtw(session);
+		const denied = contexts[1]!.messages.find(message => message.role === "toolResult");
+		expect(denied).toMatchObject({ isError: true });
+		expect(JSON.stringify(denied?.content)).not.toContain("must-not-leak");
+		const ordinary = await session.runEphemeralTurn({ promptText: "Read notes.txt", purpose: "btw" });
+		expect(ordinary.assistantMessage.content).toEqual([]);
+		expect(contexts).toHaveLength(3);
+	});
+
+	it("stops a /btw lookup loop and asks for a final answer without executing excess calls", async () => {
+		const names: string[] = [];
+		const { api, contexts } = scriptedApi(call => {
+			const message = toolUse("read", { path: "notes.txt" });
+			const block = message.content[0]!;
+			if (block.type === "toolCall") block.id = `read-${call}`;
+			return message;
+		});
+		const { session } = await sdkSession(localModel(api), {
+			toolNames: ["read"],
+			autoApprove: true,
+			extensions: [
+				pi => {
+					pi.on("tool_call", event => {
+						names.push(event.toolName);
+					});
+				},
+			],
+		});
+		await expect(askBtw(session)).rejects.toThrow("lookup limit");
+		expect(names).toEqual(Array(BTW_LOOKUP_LIMIT).fill("read"));
+		expect(contexts).toHaveLength(BTW_LOOKUP_LIMIT + 1);
+	});
+
+	it("cancelling /btw during a lookup prevents another model request", async () => {
+		const controller = new AbortController();
+		const { sdk, contexts } = toolTurnSession(
+			"read",
+			{ path: "notes.txt" },
+			{
+				extensions: [
+					pi => {
+						pi.on("tool_call", () => controller.abort());
+					},
+				],
+			},
+		);
+		const { session } = await sdk;
+		await expect(askBtw(session, controller.signal)).rejects.toThrow();
+		expect(controller.signal.aborted).toBe(true);
+		expect(contexts).toHaveLength(1);
 	});
 
 	it.each([undefined, false] as const)("ephemeral tool catalog with tools=%s", async tools => {

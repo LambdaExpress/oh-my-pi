@@ -315,7 +315,15 @@ The original question template stays in the same position across follow-ups.
 History is snapshotted before asynchronous conversion and uses the normal
 provider normalization and secret-obfuscation pipeline.
 
-The viewed session's prompt-cache key and static system/tool prefix are retained. Each BTW
+When the conversation is insufficient, `/btw` can make up to four lookups per question using
+the viewed session's available built-in `read`, `grep`, `glob`, `ast_grep` and `web_search` tools.
+Only read-tier operations that need no new approval can run. Shell commands, writes, and
+extension replacements are unavailable. The panel shows each lookup's target, status, time and
+any failure while answering. The rows disappear when the turn ends. Only the answer is saved
+and replayed in follow-ups.
+
+The viewed session's prompt-cache key and system prompt are retained. The smaller tool catalog
+can reduce prompt-cache reuse. Each BTW
 topic has its own stable provider-side conversation identity, separate from the
 owning session's conversation and other topics. Successful serialized follow-ups reuse it;
 after a cancelled, failed, or interrupted turn the next request uses a new

@@ -122,6 +122,36 @@ const liveSteeredTexts = (transcript: AgentMessage[]) =>
 		.map(message => textOf(message as Message));
 
 describe("agent loop live steering", () => {
+	it("signals fresh user steering independently of tool interruption and run cancellation", async () => {
+		const mock = createMockModel({
+			responses: [{ content: ["first"] }, { content: ["second"] }, { content: ["last"] }],
+		});
+		const observed: boolean[] = [];
+		const agent = new Agent({
+			initialState: { model: mock },
+			steeringMode: "all",
+			interruptMode: "wait",
+			streamFn: (model, context, options) => {
+				const steer = options?.userSteeringSignal;
+				if (!steer) throw new Error("Expected a per-request steering signal");
+				if (mock.calls.length === 0) {
+					agent.followUp(createUserMessage("later"));
+					agent.steer({ ...createUserMessage("peer"), attribution: "agent" });
+					observed.push(steer.aborted);
+					agent.steerBatch([createUserMessage("change"), createUserMessage("now")]);
+					observed.push(steer.aborted);
+				} else {
+					observed.push(steer.aborted);
+				}
+				return mock.stream(model, context, options);
+			},
+		});
+		await agent.prompt("start");
+		expect(observed).toEqual([false, true, false, false]);
+		expect(mock.calls[1]?.context.messages.map(textOf)).toEqual(["start", "first", "peer", "change", "now"]);
+		expect(mock.calls[2]?.context.messages.map(textOf).at(-1)).toBe("later");
+	});
+
 	it("records accepted steering right after the steered response and holds later input for the next boundary", async () => {
 		let claimedView: string[] | undefined;
 		const { contexts, transcript } = await runSteered(async (live, queue) => {

@@ -308,6 +308,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 * an already active loop without changing the static config contract.
 	 */
 	getInterruptMode?: () => "immediate" | "wait";
+	/** Each inference watches new user steering only, independently of run cancellation. */
+	getUserSteeringSignal?: () => AbortSignal;
 
 	/**
 	 * Optional session identifier forwarded to LLM providers.

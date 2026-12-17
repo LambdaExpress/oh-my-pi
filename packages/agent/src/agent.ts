@@ -460,6 +460,7 @@ export class Agent {
 	#sentToolDefinitions = new SentToolDefinitions();
 	#standbyTools: AgentTool[] = [];
 	#steeringQueue: AgentMessage[] = [];
+	#userSteering?: AbortController;
 	#followUpQueue: AgentMessage[] = [];
 	/** Messages enqueued together must remain one delivery unit even when the
 	 * queue policy otherwise consumes one user submission per turn. */
@@ -1738,7 +1739,7 @@ export class Agent {
 		this.#followUpQueue = followUp.slice();
 		this.#cancelQueuedMessagePreparation("followUp");
 		this.#steeringQueue.push(...promoted);
-		this.#notifySteeringWaiters();
+		this.#notifySteeringWaiters(promoted);
 		this.#emitQueueChanged();
 	}
 
@@ -1779,7 +1780,7 @@ export class Agent {
 		this.#queuedMessageBatch.delete(m);
 		this.#steeringQueue.push(m);
 		if (options?.interruptImmediately) this.#immediateSteeringMessages.add(m);
-		this.#notifySteeringWaiters();
+		this.#notifySteeringWaiters([m]);
 		this.#emitQueueChanged();
 	}
 
@@ -1796,7 +1797,7 @@ export class Agent {
 		if (options?.interruptImmediately) {
 			for (const message of messages) this.#immediateSteeringMessages.add(message);
 		}
-		this.#notifySteeringWaiters();
+		this.#notifySteeringWaiters(messages);
 		this.#emitQueueChanged();
 	}
 
@@ -2116,7 +2117,12 @@ export class Agent {
 		});
 	}
 
-	#notifySteeringWaiters(): void {
+	#notifySteeringWaiters(added?: readonly AgentMessage[]): void {
+		// Only fresh user submissions preempt sampling. Queue restores, the
+		// remaining one-at-a-time backlog and agent notifications must not.
+		if (added && this.#userSteering && steeringQueueState(added).source === "user") {
+			this.#userSteering.abort();
+		}
 		const waiters = [...this.#steeringWaiters];
 		for (const resolve of waiters) resolve();
 	}
@@ -2546,6 +2552,10 @@ export class Agent {
 			},
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getInterruptMode: () => this.#interruptMode,
+			getUserSteeringSignal: () => {
+				this.#userSteering = new AbortController();
+				return this.#userSteering.signal;
+			},
 			getServiceTier: this.#serviceTierResolver,
 			getSteeringMessages: async signal => {
 				if (skipInitialSteeringPoll) {
@@ -2817,6 +2827,7 @@ export class Agent {
 			resolveRun?.();
 			if (this.#detachController === detachController) this.#detachController = undefined;
 			if (this.#abortController === loopAbortController) {
+				this.#userSteering = undefined;
 				this.#state.isStreaming = false;
 				this.#state.streamMessage = null;
 				this.#state.pendingToolCalls.clear();

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added interruptible Codex and SIWC responses. Codex Responses Lite WebSockets can retain the connection and final usage when the server acknowledges the interruption.
 - Added Sign in with ChatGPT (SIWC) with dynamic OAuth registration and rotating refresh tokens.
 
 - Added Codex extra usage credit balances and server-provided local/cloud message estimates to usage reports, separately from subscription quota windows and saved resets.
@@ -16,7 +17,7 @@
 ### Fixed
 
 - Fixed Codex WebSocket connections ignoring custom CA bundles used by HTTP requests, while preserving certificate and hostname verification.
-- Fixed Codex native turns being interrupted by mid-response user input or queued messages; these messages now wait for the next request boundary instead of sending unsupported `response.steer` commands.
+- Fixed native Codex turns failing on unsupported `response.steer` commands. The next request carries the queued input.
 - Fixed unrelated native-lane errors replaying an admitted Codex response or incorrectly disabling live steering.
 - Fixed malformed OpenAI tool arguments finalized only by a terminal event bypassing pre-output recovery; incomplete argument diagnostics remain non-executable.
 - Fixed older Codex usage snapshots hiding extra credit balances by retiring the previous cached report format.

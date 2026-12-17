@@ -17,6 +17,9 @@ const PROVIDER = "openai-siwc";
 
 // Both peek (model discovery) and live request selection use this encoder.
 export const siwcTransport: ProviderTransport = {
+	// Plan requests are stateless. An interrupted generation resumes with the
+	// user's correction in the next ordinary Responses request.
+	mapSimpleOptions: options => ({ userSteeringSignal: options.userSteeringSignal }),
 	prepareRequest(model, options) {
 		if (model.baseUrl.replace(/\/+$/, "") !== RESOURCE || model.api !== "openai-responses")
 			throw invalid("ChatGPT plan credentials require the official Responses API endpoint.");

@@ -15,8 +15,6 @@ import {
 	type ContextInjectionItem,
 	CONTEXT_INJECTION_MESSAGE_TYPE,
 	contextInjectionItemsFromMessage,
-	mergeContextInjectionItems,
-	normalizeContextInjectionItems,
 } from "../../session/transcript/context-injection";
 import { InjectNotice } from "../../ui/transcript/messages/inject-notice";
 import { logoIcon } from "../../config/provider-icons";
@@ -382,14 +380,14 @@ export class UiHelpers {
 	/** Status, warning and error lines: a keyed status updates in place only with these below it. */
 	readonly #notices = new WeakSet<TranscriptBlock>();
 
-	#deferredInjectItems: ContextInjectionItem[] | undefined;
+	#deferredInjectItems: readonly ContextInjectionItem[] | undefined;
 	#lastInjectNotice: { block: TranscriptBlock; items: Signal<readonly ContextInjectionItem[]> } | undefined;
 	#userSubmittedHere = false;
 
 	presentInjectNotice(items: readonly ContextInjectionItem[]): void {
-		if (items.length === 0) return;
+		// Events and journal entries are full snapshots. A union would resurrect removed sources.
 		if (!this.#userSubmittedHere || this.#deferredInjectItems) {
-			this.#deferredInjectItems = mergeContextInjectionItems(this.#deferredInjectItems ?? [], items);
+			this.#deferredInjectItems = items;
 			return;
 		}
 		this.#publishInjectNotice(items);
@@ -397,9 +395,10 @@ export class UiHelpers {
 
 	#publishInjectNotice(items: readonly ContextInjectionItem[]): void {
 		const previous = this.#lastInjectNotice;
+		if (!previous && items.length === 0) return;
 		const transcript = this.ctx.shell.transcript;
 		if (previous && this.#isTailInjectNotice(previous.block) && !transcript.retired(previous.block)) {
-			previous.items.set(mergeContextInjectionItems(previous.items.peek(), items));
+			previous.items.set(items);
 			this.ctx.shell.host?.redescribe(previous.block.node);
 			return;
 		}
@@ -417,8 +416,7 @@ export class UiHelpers {
 	}
 
 	#mountInjectNotice(items: readonly ContextInjectionItem[]): void {
-		const sources = signal<readonly ContextInjectionItem[]>(normalizeContextInjectionItems(items));
-		if (sources.peek().length === 0) return;
+		const sources = signal(items);
 		const block = this.ctx.present(
 			() =>
 				jsx(InjectNotice, {

@@ -409,6 +409,77 @@ test("keeps the selected job and exact input when it moves from running into ret
 	}
 });
 
+test("fullscreen jobs window keeps long inputs and retained output reachable across pane changes and resizes", () => {
+	const recent = Array.from({ length: 100 }, (_, index): JobsPanelJob => ({
+		id: `retained-${index}`,
+		label: `calculation ${index}`,
+		type: "eval",
+		status: "completed",
+		startTime: NOW + index,
+		endTime: NOW + index + 5,
+		input: `calculate(${index})\n${LONG_COMMAND}`,
+		resultText: `first result ${index}\n${"more output\n".repeat(40)}last result ${index}`,
+	}));
+	const source: JobsPanelSource = { load: () => ({ running: [], recent }), inspect: () => undefined, close() {} };
+	const view = mountLayer(() => <JobsPanel source={source} hub />, { fullscreen: true, columns: 100, rows: 15 });
+	try {
+		expect(view.text()).toContain("calculate(0)");
+		view.press("end");
+		expect(view.text()).toContain("calculate(99)");
+		expect(view.text()).not.toContain("calculation 0");
+		view.press("pageDown");
+		expect(view.text()).toContain("echo step 15");
+		view.press("tab", "end");
+		expect(view.text()).toContain("last result 99");
+		expect(view.text(50)).toContain("last result 99");
+		view.press("home");
+		expect(view.text()).toContain("calculate(99)");
+		view.press("tab");
+		expect(view.text()).toContain("calculation 99");
+		view.press("up");
+		expect(view.text(100)).toContain("calculate(98)");
+	} finally {
+		view.dispose();
+	}
+});
+
+test("fullscreen jobs track arrivals, guard cancellation and follow live output only at the end", () => {
+	const refresh = signal(0);
+	let snapshot: JobsPanelSnapshot = { running: [], recent: [] };
+	const cancel = vi.fn((_id: string) => {});
+	const source: JobsPanelSource = {
+		load: () => snapshot,
+		inspect: id => ({ pids: [], output: `${id} first\n${"progress\n".repeat(30)}tail ${refresh()}` }),
+		cancel,
+		close() {},
+	};
+	const view = mountLayer(() => <JobsPanel source={source} hub refresh={refresh} />, { fullscreen: true, rows: 16 });
+	try {
+		view.render();
+		snapshot = GROUPED_JOBS;
+		refresh.set(1);
+		expect(view.text()).toContain("audit-1 first");
+		view.press("x");
+		expect(cancel).not.toHaveBeenCalled();
+		const row = view.lines().findIndex(line => line.includes("run suite"));
+		view.handleInput(`\x1b[<0;4;${row + 1}M`);
+		expect(view.text()).toContain("main first");
+		view.handleInput("\x1b[<65;90;6M");
+		expect(view.text()).not.toContain("Owner: root");
+		view.press("right", "end");
+		expect(view.text()).toContain("tail 1");
+		refresh.set(2);
+		expect(view.text()).toContain("tail 2");
+		view.press("pageUp");
+		refresh.set(3);
+		expect(view.text()).not.toContain("tail 3");
+		view.press("x");
+		expect(cancel.mock.calls).toEqual([["main"]]);
+	} finally {
+		view.dispose();
+	}
+});
+
 test("releases the closed jobs view's refresh computations", () => {
 	const refresh = signal(0);
 	const load = vi.fn((): JobsPanelSnapshot => ({ running: [], recent: [] }));

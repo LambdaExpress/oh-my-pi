@@ -2247,6 +2247,8 @@ export class ExtensionRunner {
 						const onTextDelta = options.onTextDelta;
 						const request = {
 							...options,
+							// Only the built-in /btw command may opt into tool execution.
+							toolCatalogMode: undefined,
 							// Unnamed extension turns still journal their spend.
 							purpose: options.purpose ?? "extension",
 							onTextDelta: onTextDelta

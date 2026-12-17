@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- New user steering can interrupt an in-flight model request while keeping the run active and skipping its undispatched tools.
+
 ## [19.7.0] - 2026-12-15
 
 ### Breaking Changes

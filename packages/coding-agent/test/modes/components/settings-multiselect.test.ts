@@ -4,6 +4,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgContextFilesExtra } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { cfgProvidersInstantSteering } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { setLocale } from "../../../src/i18n";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import { cfgDevAutoqa } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import type { TestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
@@ -15,6 +17,34 @@ const restoreTheme = currentTheme();
 afterAll(() => setCurrentTheme(restoreTheme));
 
 const mountSettingsWindow = setupSettingsWindow();
+
+describe("instant steering provider selection", () => {
+	it("enables a custom provider and disables only Codex through the Chinese settings menu", () => {
+		setLocale("zh-CN");
+		try {
+			const term = mountSettingsWindow({ context: { providers: ["local-bridge", "openai-codex", "openai-siwc"] } });
+			term.type("即时插入");
+			term.press("enter");
+			expect(settingsScreen(term)).toContain("local-bridge");
+			term.press("space");
+			expect(cfgProvidersInstantSteering.get(settings)).toEqual(["local-bridge", "openai-codex", "openai-siwc"]);
+			clickLabel(term, "OpenAI Codex");
+			term.press("escape");
+			expect(cfgProvidersInstantSteering.get(settings)).toEqual(["local-bridge", "openai-siwc"]);
+		} finally {
+			setLocale(null);
+		}
+	});
+
+	it("preserves choices for providers absent from the current workspace", () => {
+		const term = mountSettingsWindow({ context: { providers: ["openai-siwc"] } });
+		term.type("providers.instantSteering");
+		term.press("enter");
+		term.press("space");
+		term.press("escape");
+		expect(cfgProvidersInstantSteering.get(settings)).toEqual(["openai-codex"]);
+	});
+});
 
 /** Left press and release on the first cell row showing `label`. */
 function clickLabel(term: TestTerminal, label: string): void {

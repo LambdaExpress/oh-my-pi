@@ -1849,6 +1849,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "openai-codex-responses":
 			return castApi<"openai-codex-responses">({
 				...base,
+				userSteeringSignal: options?.userSteeringSignal,
 				reasoning: resolveMappedReasoningEffort(model, options),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,

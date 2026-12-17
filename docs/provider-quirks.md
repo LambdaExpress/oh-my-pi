@@ -112,7 +112,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/open
 
 ### Stream behavior
 
-- **In-flight steering admission**: Native `openai-codex-responses` lanes override the GPT-6 class's `supportsSteering` to `false` in KDL. User input is queued for the next request rather than sent as `response.steer`, avoiding `unsupported_native_inflight_message` while preserving WebSocket streaming and tool-result chaining. Only a custom endpoint known to accept the message should opt in.
+- Native `openai-codex-responses` lanes override the GPT-6 class's `supportsSteering` to `false` in KDL to avoid `unsupported_native_inflight_message`. Providers selected in `providers.instantSteering` interrupt generation and send the correction in the next request. This takes precedence over `providers.openaiLiveSteering` for the selected providers.
 - **Event protocol**: Parses SSE JSON payloads or WebSocket frames (`response`, `sequence_number`, `type`). Fires progress events (`isOpenAIResponsesProgressEvent`, `CODEX_ADDITIONAL_PROGRESS_EVENT_TYPES` such as `response.done` and `response.incomplete`).
 - **Timeout watchdogs**: Enforces `CODEX_WEBSOCKET_FIRST_EVENT_TIMEOUT_MS` (300s) for first event, `CODEX_WEBSOCKET_IDLE_TIMEOUT_MS` (300s) for steady-state stream idle cap, and `iterateWithIdleTimeout` for SSE streams.
 - **Stale history recovery**: Re-streams/replays on stale `previous_response_id` errors (`CODEX_STALE_PREVIOUS_RESPONSE_CODES`) by clearing the invalid chained response pointer and retrying.

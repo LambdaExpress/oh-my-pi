@@ -96,6 +96,53 @@ function replayedReasoningContext(producer: Model): Context {
 }
 
 describe("createSettingsAwareStreamFn", () => {
+	it.each([getBundledModel("deepseek", "deepseek-v4-pro"), getBundledModel("anthropic", "claude-opus-4-5")])(
+		"interrupts $provider before its first token without aborting the run",
+		async model => {
+			const request = Promise.withResolvers<AbortSignal>();
+			const fetch: FetchImpl = async (_url, init) => {
+				const signal = init?.signal;
+				if (!signal) throw new Error("Missing request signal");
+				request.resolve(signal);
+				const pending = Promise.withResolvers<Response>();
+				signal.addEventListener("abort", () => pending.reject(signal.reason), { once: true });
+				return pending.promise;
+			};
+			const run = new AbortController();
+			const steer = new AbortController();
+			const wrapped = createSettingsAwareStreamFn(
+				Settings.isolated({ "providers.instantSteering": [model.provider] }),
+			);
+			const stream = await wrapped(
+				model,
+				{ messages: [{ role: "user", content: "start", timestamp: 0 }] },
+				{
+					fetch,
+					apiKey: "local-test",
+					signal: run.signal,
+					userSteeringSignal: steer.signal,
+				},
+			);
+			try {
+				const signal = await Promise.race([
+					request.promise,
+					stream.result().then(message => {
+						throw new Error(message.errorMessage ?? "Request ended before dispatch");
+					}),
+				]);
+				steer.abort();
+				expect(signal.aborted).toBe(true);
+				expect(run.signal.aborted).toBe(false);
+				expect(await stream.result()).toMatchObject({
+					content: [],
+					stopDetails: { type: "pause_turn", category: "user_steering" },
+				});
+			} finally {
+				run.abort();
+			}
+		},
+	);
+
 	it("keeps the WebSocket setting exclusive to Codex", () => {
 		for (const setting of ["auto", "on", "off"] as const) {
 			const settings = Settings.isolated({ "providers.openaiWebsockets": setting });

@@ -98,16 +98,15 @@ describe("Inject notice nodes", () => {
 		expect(original).toEqual([AGENTS_MD]);
 	});
 
-	it("hides with tool activity and stays hidden for an empty inventory", () => {
+	it("hides with tool activity and reports removal of the last source", () => {
 		const notice = mount([AGENTS_MD], true);
 		notice.visible.set(false);
 		expect(notice.rows()).toEqual([]);
 		notice.visible.set(true);
 		expect(notice.rows()).toHaveLength(1);
 		notice.items.set([]);
-		expect(notice.rows()).toEqual([]);
-		expect(mount([], true).rows()).toEqual([]);
-		expect(mount([]).rows()).toEqual([]);
+		expect(notice.text()).toContain("Inject: None");
+		expect(mount([]).text()).toContain("Inject: None");
 	});
 
 	it("sanitizes model-controlled metadata into one width-bounded folded row", () => {

@@ -1,7 +1,7 @@
 <btw>
 Ephemeral side question for current interactive session.
-Answer briefly, directly; use conversation context already provided.
-NEVER use tools.
+Answer briefly and directly. Prefer the conversation context; verify missing facts with available read-only tools only.
+NEVER change state, run commands, or delegate work.
 NEVER ask follow-up questions.
 {% if skill %}
 The user explicitly selected this skill for the side question.

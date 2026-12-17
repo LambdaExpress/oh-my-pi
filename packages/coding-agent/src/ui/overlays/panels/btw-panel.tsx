@@ -9,6 +9,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { getLocale, t } from "../../../i18n";
 import { BtwAnswerBody } from "./btw-answer";
+import { BtwLiveAnswer, type BtwLookupRow } from "./btw-lookups";
 import { BtwImages } from "./btw-question";
 import { Hints, type KeyHint } from "./common";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
@@ -20,6 +21,7 @@ export type BtwPanelStatus = "streaming" | "complete" | "branching" | "aborted" 
 /** The panel's live state, driven by the btw controller; frozen once closed. */
 export class BtwPanelState {
 	readonly answer = signal("");
+	readonly lookups = signal<readonly BtwLookupRow[] | undefined>(undefined);
 	readonly status = signal<BtwPanelStatus>("streaming");
 	readonly error = signal<string | undefined>(undefined);
 	readonly copied = signal(false);
@@ -142,6 +144,9 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 		const answer = state.answer();
 		if (status === "error")
 			return <text wrap="word" spans={[{ s: "error", t: sanitizeErrorLine(state.error() ?? "") }]} />;
+		const inject = props.canInject ? (state.injected() ? "sent" : "pending") : undefined;
+		const rows = status === "streaming" && state.lookups();
+		if (rows) return <BtwLiveAnswer answer={answer} rows={rows} inject={inject} />;
 		if (answer.trim() === "") {
 			const text =
 				status === "streaming"
@@ -149,7 +154,6 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 					: "No text returned.";
 			return <text spans={[{ s: "dim", t: text }]} />;
 		}
-		const inject = props.canInject ? (state.injected() ? "sent" : "pending") : undefined;
 		return <BtwAnswerBody answer={answer} inject={inject} stream={status === "streaming"} />;
 	};
 	return (

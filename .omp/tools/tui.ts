@@ -1280,6 +1280,12 @@ const factory = (omp: ToolHost): TuiTool => {
 				OMP_TUI_DEBUG: sockPath,
 				TERM: "xterm-256color",
 				COLORTERM: "truecolor",
+				// This PTY owns its own screen. A nested omp must not report idle for the
+				// host's Herdr pane. ConPTY overlays the inherited env, so omission won't clear it.
+				HERDR_ENV: "",
+				HERDR_PANE_ID: "",
+				HERDR_TAB_ID: "",
+				HERDR_WORKSPACE_ID: "",
 			};
 			if (process.platform === "win32") {
 				const controller = new AbortController();

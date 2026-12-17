@@ -18,11 +18,13 @@ import {
 	getBtwTurns,
 } from "../../../session/btw-history-model";
 import { BtwAnswerBody, topicSpans } from "./btw-answer";
+import { BtwLiveAnswer, type BtwLookupRow } from "./btw-lookups";
 import { sanitizeDisplayText } from "../../../extensibility/inventory/display-text";
 import { BtwImages, btwQuestionText } from "./btw-question";
 
 export interface BtwNoteProps {
 	readonly record: Accessor<BtwHistoryRecord>;
+	readonly lookups?: Accessor<readonly BtwLookupRow[] | undefined>;
 	readonly showImages?: Accessor<boolean>;
 	readonly folded: Accessor<boolean>;
 	/** The note the composer's follow-ups go to. */
@@ -44,9 +46,15 @@ const TURN_STATUS: Partial<Record<BtwHistoryTurn["status"], TspSpan[]>> = {
 };
 
 /** The body of one turn: its answer, a placeholder, and its error. */
-function BtwTurnBody(props: { readonly turn: BtwHistoryTurn; readonly inject: BtwInjectState | undefined }): JSXNode {
+function BtwTurnBody(props: {
+	readonly turn: BtwHistoryTurn;
+	readonly inject: BtwInjectState | undefined;
+	readonly lookups?: readonly BtwLookupRow[];
+}): JSXNode {
 	const { turn } = props;
 	const running = turn.status === "running";
+	if (running && props.lookups)
+		return <BtwLiveAnswer answer={turn.answer} rows={props.lookups} inject={props.inject} />;
 	const hasAnswer = turn.answer.trim() !== "";
 	const out: JSXNode[] = [];
 	if (hasAnswer) out.push(<BtwAnswerBody answer={turn.answer} inject={props.inject} stream={running} />);
@@ -83,6 +91,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 	return () => {
 		const record = props.record();
 		const folded = props.folded();
+		const lookups = folded ? undefined : props.lookups?.();
 		const active = props.active?.() ?? false;
 		props.revision?.();
 		return untrack(() => {
@@ -143,7 +152,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 						<col key={`turn-${index}`} role="omp.btw.note.turn" gap="sm">
 							{index > 0 && <md role="omp.btw.followup" text={sanitizeDisplayText(btwQuestionText(turn))} />}
 							<BtwImages images={turn.images} showImages={props.showImages} />
-							<BtwTurnBody turn={turn} inject={props.host.injectState(record, index)} />
+							<BtwTurnBody turn={turn} inject={props.host.injectState(record, index)} lookups={lookups} />
 						</col>
 					))}
 					{status && (

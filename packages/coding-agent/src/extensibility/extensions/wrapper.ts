@@ -477,6 +477,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			cancelPreflight();
 			throw denyError(resolved, this.tool.name);
 		}
+		if (context?.readOnly && resolved.tier !== "read") {
+			cancelPreflight();
+			throw new Error(`Tool "${toolName}" requires ${resolved.tier} access in a read-only context.`);
+		}
 		const pendingSafetyChecks = computerSafetyChecks(context);
 		// Only a prompt `always-ask-cached` itself raised can be remembered by target; provider safety
 		// checks are per-call, so they never offer a grant of any kind.

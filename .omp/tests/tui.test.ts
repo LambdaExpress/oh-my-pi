@@ -40,6 +40,34 @@ afterEach(async () => {
 });
 
 describe("TUI debug tool PTY launcher", () => {
+	it("keeps a nested TUI from reporting its state for the parent Herdr pane", async () => {
+		const parent = { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", HERDR_TAB_ID: "w1:t1", HERDR_WORKSPACE_ID: "w1" };
+		const saved = Object.keys(parent).map(key => [key, process.env[key]] as const);
+		const name = `herdr-${crypto.randomUUID()}`;
+		try {
+			Object.assign(process.env, parent);
+			await execute({
+				op: "start",
+				name,
+				bin: process.execPath,
+				args: [
+					"-e",
+					`const ids = ${JSON.stringify(Object.keys(parent))}.filter(key => process.env[key]);
+process.stdout.write("INHERITED=" + JSON.stringify(ids) + "\\r\\n");
+process.stdin.resume();`,
+				],
+				timeout: 0.2,
+			});
+			expect(await waitForScreen(name, "INHERITED=")).toContain("INHERITED=[]");
+			expect(process.env).toMatchObject(parent);
+		} finally {
+			for (const [key, value] of saved) {
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			}
+		}
+	}, 15_000);
+
 	it("gives file targets a real terminal, preserves argv, and resizes before delivering input", async () => {
 		using dir = TempDir.createSync("@omp-tui-tool-fixture-");
 		const file = dir.join("terminal.ts");

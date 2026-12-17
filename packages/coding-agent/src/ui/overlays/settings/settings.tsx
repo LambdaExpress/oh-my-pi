@@ -93,7 +93,7 @@ export interface SettingsContext {
 	readonly availableThemes: readonly string[];
 	/** Host-supplied choices for menu settings, by setting path. */
 	readonly runtimeOptions?: ReadonlyMap<string, readonly SubmenuOption[]>;
-	/** Provider ids for the in-flight limits editor. */
+	/** Configured chat providers, independent of the model picker's enabled-model filter. */
 	readonly providers: readonly string[];
 	/** The live status line's settings and facts: the composer shape preview draws its own line from them. */
 	readonly composerPreviewStatus?: {
@@ -263,7 +263,14 @@ export function SettingsWindow(props: {
 }): JSXNode {
 	const { context, callbacks } = props;
 	const settings = context.settings;
-	const entries = settings.entries;
+	const entries = settings.entries.map(entry => {
+		if (entry.path !== "providers.instantSteering" || !entry.ui) return entry;
+		const options = context.providers.map(value => ({
+			value,
+			label: sanitizeDisplaySingleLine(providerDisplayName(value)),
+		}));
+		return { ...entry, ui: { ...entry.ui, options } };
+	});
 	const sidebar = computed(() => sidebarWidth(settings));
 
 	/** Bumped when the rows rebuild (values, conditions and changed counts re-read). */
@@ -818,6 +825,17 @@ export function SettingsWindow(props: {
 		const def = getSettingDef(entries, id);
 		if (def?.type !== "multiselect") return;
 		const next = values.filter(value => def.options.some(option => option.value === value));
+		if (id === "providers.instantSteering") {
+			// Editing the providers available here must not erase preferences for
+			// providers currently signed out or configured in another workspace.
+			const previous = settings.get(id);
+			if (Array.isArray(previous)) {
+				for (const value of previous) {
+					if (typeof value === "string" && !context.providers.includes(value)) next.push(value);
+				}
+			}
+			next.sort();
+		}
 		settings.set(def.path, next);
 		callbacks.onChange(def.path, next);
 		if (editing()?.row === id) live.set(live() + 1);

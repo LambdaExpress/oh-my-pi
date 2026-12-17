@@ -100,10 +100,12 @@ policy:
 Codex intentionally does not forward caller max-token caps because the backend
 rejects them.
 
-Native Codex lanes do not admit `response.steer`: their KDL policy sets
-`supportsSteering: false`, so mid-response user input waits for the next request.
-This does not disable WebSocket streaming or tool-result chaining. A custom
-endpoint may opt in only when it accepts that protocol message. Discovery and
+Native Codex lanes disable `response.steer` through `supportsSteering: false`.
+When the provider is selected in `providers.instantSteering`, user input stops generation and the next request
+carries the input. Responses Lite WebSockets use `response.interrupt` with
+`discard_partial_items` and can chain from the terminal response. Other official
+Codex transports and SIWC cancel the local stream and replay completed history.
+Only custom endpoints that accept `response.steer` should enable it. Discovery and
 inference share the effective Codex client version (pinned floor `0.172.0`),
 because the backend gates both model visibility and routing on that identity.
 

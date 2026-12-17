@@ -15,7 +15,15 @@
  * The terminal draws the list and the selected job's facts as plain rows
  * (look `omp.jobs.sheet`, `src/ui/styles/pickers/jobs.ts`).
  */
-import { type Accessor, computed, type JSXNode, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	computed,
+	type JSXNode,
+	type KeyEvent,
+	signal,
+	structuralEffect,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { formatDuration } from "@oh-my-pi/pi-utils";
 import { ShellVisualization } from "@oh-my-pi/pi-natives";
 import type {
@@ -30,11 +38,13 @@ import type {
 } from "@oh-my-pi/pi-wire";
 import { t } from "../../../i18n";
 import type { JobWidgetView } from "../../../tools/details/job-widget";
+import type { AsyncJobSnapshotItem } from "../../../session/agent-session-types";
 import type { ShellStream } from "../../../tools/shell-steps";
 import { defaultShellVizPreferences, readShellPresentation } from "../../../tools/shell-viz";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import { buildJobTree, type JobTreeAgent, type JobTreeRow } from "../../../modes/view-model/overlays/job-tree";
 import "../../styles/pickers/jobs";
+import { JobsHubViewport, type JobsHubTerm } from "../../styles/pickers/jobs-hub";
 import type { JobsSheetTerm, JobsTermDetail, JobsTermRow } from "../../styles/pickers/jobs";
 import { JobWidget } from "../../tools/jobs/widget";
 import { stableKey } from "./format";
@@ -43,7 +53,10 @@ import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/ma
 import { QuietButton } from "../panels/common";
 
 /** One async job as the session snapshots it. */
-export interface JobsPanelJob {
+export interface JobsPanelJob extends Pick<
+	AsyncJobSnapshotItem,
+	"input" | "command" | "progress" | "resultText" | "errorText"
+> {
 	readonly id: string;
 	readonly type: string;
 	readonly status: "running" | "completed" | "failed" | "cancelled";
@@ -101,6 +114,8 @@ export interface JobsPanelSource {
 
 export interface JobsPanelProps {
 	readonly source: JobsPanelSource;
+	/** Use the terminal's fullscreen, two-pane inspector. */
+	readonly hub?: boolean;
 	/** The job selected at open (when listed). */
 	readonly selected?: string;
 	/** Read the session again whenever this changes. */
@@ -252,6 +267,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const { source } = props;
 	const now = props.now ?? Date.now;
 	const selectedId = signal<string | undefined>(props.selected);
+	const viewport = props.hub ? new JobsHubViewport() : undefined;
 	/** The selected job as last listed: kept while the session no longer lists it. */
 	let held: JobsPanelJob | undefined;
 	const pin = signal<OutputPin | undefined>(undefined);
@@ -279,12 +295,22 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		return { rows, jobs: selectable, running };
 	});
 
-	// Open on the requested job when listed, else the first.
+	// A large settled subtree can precede running jobs in the tree.
 	untrack(() => {
 		const { jobs } = view();
-		if (!jobs.some(job => job.id === selectedId())) selectedId.set(jobs[0]?.id);
+		if (jobs.some(job => job.id === selectedId())) return;
+		const active = viewport && jobs.find(job => job.status === "running");
+		selectedId.set(active?.id ?? jobs[0]?.id);
 	});
 
+	if (viewport && !selectedId.peek()) {
+		// A hub opened empty should keep its first selection when later jobs reorder the tree.
+		structuralEffect(() => {
+			if (selectedId() !== undefined) return;
+			const first = view().jobs[0];
+			if (first) selectedId.set(first.id);
+		});
+	}
 	const selectedJob = computed(() => {
 		const id = selectedId();
 		return view().jobs.find(job => job.id === id);
@@ -293,7 +319,10 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 	const detail = computed(() => {
 		snapshot();
 		const job = selectedJob();
-		return job ? source.inspect(job.id) : undefined;
+		if (!job) return undefined;
+		const live = source.inspect(job.id);
+		if (live || !viewport) return live;
+		return { pids: [], output: job.resultText ?? job.errorText ?? job.progress?.text };
 	});
 
 	const select = (id: string | undefined): void => {
@@ -301,12 +330,14 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		if (!view().jobs.some(job => job.id === id)) return;
 		held = undefined;
 		pin.set(undefined);
+		viewport?.offset.set(0);
 		selectedId.set(id);
 	};
 
 	const move = (delta: number): void => {
 		const { jobs } = view();
-		const at = jobs.findIndex(job => job.id === selectedId());
+		const current = selectedJob();
+		const at = current ? jobs.indexOf(current) : -1;
 		const next = jobs[Math.max(0, Math.min(jobs.length - 1, at + delta))];
 		select(next?.id);
 	};
@@ -330,6 +361,14 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		if (matchesSelectCancel(key)) {
 			source.close();
 			return true;
+		}
+		if (props.hub) {
+			if (selectKeyId(key) === "x") {
+				const job = selectedJob();
+				if (job && canCancel(job)) cancel(job.id);
+				return true;
+			}
+			return false;
 		}
 		switch (selectKeyId(key)) {
 			case "left":
@@ -385,6 +424,37 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		if (!job) return undefined;
 		return shownOutput(outputSources(detail(), job.status === "running"), pin(), snapshot().now);
 	});
+	function canCancel(job: JobsPanelJob): boolean {
+		const { jobs } = snapshot();
+		return (
+			!!source.cancel &&
+			job.status === "running" &&
+			jobs.running.includes(job) &&
+			(!jobs.rootId || job.ownerId === jobs.rootId)
+		);
+	}
+	if (viewport) {
+		const hub = computed((): JobsHubTerm => {
+			const { rows, running, jobs } = view();
+			const job = selectedJob();
+			const output = shown();
+			return {
+				role: "omp.jobs.hub",
+				rows,
+				running,
+				count: jobs.length,
+				job,
+				age: job && formatDuration(jobAge(job, snapshot().now)),
+				detail: job && termDetail(job, detail(), output),
+				outputLabel: output?.source.label,
+				cancellable: !!job && canCancel(job),
+				viewport,
+				move,
+				select,
+			};
+		});
+		return <col term={hub} onKey={onKey} />;
+	}
 
 	return (
 		<col

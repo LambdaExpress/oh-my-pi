@@ -278,6 +278,7 @@ import anthropicUsageWrapUpPrompt from "../prompts/system/anthropic-usage-wrap-u
 import imageDescriptionNoticePrompt from "../prompts/system/image-description-notice.md" with { type: "text" };
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import autoContinuePrompt from "../prompts/system/auto-continue.md" with { type: "text" };
+import btwReadOnlyReminder from "../prompts/system/btw-read-only.md" with { type: "text" };
 import checkpointActiveNoticeTemplate from "../prompts/system/checkpoint-active-notice.md" with { type: "text" };
 import interruptedThinkingTemplate from "../prompts/system/interrupted-thinking.md" with { type: "text" };
 import restoredSubagentsTemplate from "../prompts/system/restored-subagents.md" with { type: "text" };
@@ -454,6 +455,8 @@ import {
 } from "./async-job-delivery";
 import { type AsyncNotifyEntry, type AsyncNotifySource, buildAsyncNotifyBatchMessage } from "./async-notify";
 import { type BashExecuteOptions, BashRunner, type BashRunnerHost, type BashSessionTransition } from "./bash-runner";
+import { BTW_LOOKUP_LIMIT, type BtwLookupProgress, getBtwLookup, runBtwLookup } from "./btw-turn";
+import { formatToolCallPrimaryArg, formatToolResultErrorPreview } from "./session-history-format";
 import {
 	checkpointStartedAtFromEntry,
 	completedRewindFromEntry,
@@ -1281,6 +1284,11 @@ function captureLiveDumpState(ref: AgentRef): SessionDumpLiveState | undefined {
 	};
 }
 
+type SessionEphemeralTurnOptions = EphemeralTurnOptions & {
+	toolCatalogMode?: SideRequestToolCatalogMode | "btw-read-only";
+	onLookup?: (progress: BtwLookupProgress) => void | Promise<void>;
+};
+
 /**
  * Why {@link AgentSession.runEphemeralTurn} would reject a `maxTokens` cap on `model`, or
  * `undefined` when it honors one.
@@ -1832,6 +1840,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
 	readonly #persistentThinking?: PersistentThinking;
 	#sideStreamFn: StreamFn;
+	readonly #sideToolContext: AgentSessionConfig["advisorGetToolContext"];
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
 	#projectScopeRefresher: (() => Promise<void>) | undefined;
@@ -3283,6 +3292,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#transformContext = config.transformContext ?? (messages => messages);
 		this.#persistentThinking = config.persistentThinking;
 		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
+		this.#sideToolContext = config.advisorGetToolContext;
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
@@ -5489,7 +5499,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	recordContextInjection(items: readonly ContextInjectionItem[]): void {
 		const branch = this.sessionManager.getBranch();
 		const normalized = normalizeContextInjectionItems([...items, ...contextNotesInjections(branch)]);
-		if (normalized.length === 0) return;
 		if (contextInjectionSignature(normalized) === recordedInjectionSignature(branch)) return;
 		this.sessionManager.appendContextInjection(normalized);
 		void this.#emitSessionEvent({ type: "context_injected", items: normalized }).catch(() => {});
@@ -17898,8 +17907,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Run a single ephemeral side-channel turn against this session's current
 	 * model + system prompt + history. The main turn's tool catalog is sent
-	 * to preserve the prompt cache unless `tools: false` is requested. The
-	 * model is reminded not to call tools and any tool calls are discarded. The side request
+	 * to preserve the prompt cache unless `tools: false` is requested. Only
+	 * `/btw` opts into bounded, read-only lookups. Other calls are discarded. The side request
 	 * does not block on, or interfere with, any in-flight main turn. The
 	 * session's history is NOT modified by this call (a snapcompact archive's
 	 * no-reasoning view may be stored on its compaction entry).
@@ -17909,15 +17918,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * streaming assistant text so the model sees the half-finished response
 	 * rather than missing context.
 	 */
-	runEphemeralTurn(
-		args: EphemeralTurnOptions & { toolCatalogMode?: SideRequestToolCatalogMode },
-	): Promise<EphemeralTurnResult> {
+	runEphemeralTurn(args: SessionEphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		return this.#inLogContext(() => this.#runEphemeralTurn(args));
 	}
 
-	async #runEphemeralTurn(
-		args: EphemeralTurnOptions & { toolCatalogMode?: SideRequestToolCatalogMode },
-	): Promise<EphemeralTurnResult> {
+	async #runEphemeralTurn(args: SessionEphemeralTurnOptions): Promise<EphemeralTurnResult> {
 		using _writer = this.#independentMoveWriter.enter();
 		const model = this.model;
 		if (!model) {
@@ -17965,14 +17970,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Created with the snapshot so the entry sits on the leaf the turn read.
 		const usageReporter =
 			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
-		const snapshot = this.#buildEphemeralSnapshot(args.promptText, history, promptImages, args.conversationKey);
-		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
-		assertEphemeralTurnReady();
-		const buildSide = () =>
-			this.#buildSideContext(llmMessages, undefined, args.signal, {
-				toolCatalogMode: args.toolCatalogMode ?? "cache-only",
-			});
-		const builtContext = await (this.#imageDescriptions?.sideRequest(buildSide) ?? buildSide());
+		const btw =
+			args.toolCatalogMode === "btw-read-only" && args.tools !== false && this.#sideToolContext !== undefined;
+		const snapshot = this.#buildEphemeralSnapshot(
+			args.promptText,
+			history,
+			promptImages,
+			args.conversationKey,
+			btw ? btwReadOnlyReminder : sideChannelNoToolsReminder,
+		);
 		// `AssistantMessageEventStream` has no iterator-return cancellation hook, so
 		// throwing out of the consumer loop below (a rejected `onTextDelta` delivery,
 		// an `error` event) would leave the transport streaming: still burning
@@ -17984,18 +17990,105 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: `${cacheSessionId}:side:${Snowflake.next()}`;
 		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
 		// requests retain their unique request lineage.
-		const { context: sideContext, options } = this.prepareConversationRequest(
-			model,
-			builtContext,
-			this.sideRequestOptions(model, sideSessionId, {
-				minimizeEffort: args.minimizeEffort,
-				// Budget-thinking transports can raise explicit caps to make room for their
-				// default thinking budget. A side turn's cap is a hard resource boundary.
-				disableReasoning: this.agent.state.disableReasoning || cappedBudgetThinking,
-				maxTokens: args.maxTokens,
-				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
-			}),
-		);
+		const signal = args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal;
+		let remaining = btw ? BTW_LOOKUP_LIMIT : 0;
+		try {
+			for (;;) {
+				const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
+				assertEphemeralTurnReady();
+				const buildSide = () =>
+					this.#buildSideContext(llmMessages, undefined, args.signal, {
+						toolCatalogMode: args.toolCatalogMode === "none" ? "none" : "cache-only",
+					});
+				const built = await (this.#imageDescriptions?.sideRequest(buildSide) ?? buildSide());
+				const { context, options } = this.prepareConversationRequest(
+					model,
+					built,
+					this.sideRequestOptions(model, sideSessionId, {
+						minimizeEffort: args.minimizeEffort,
+						// Budget-thinking transports can raise explicit caps to make room for reasoning.
+						disableReasoning: this.agent.state.disableReasoning || cappedBudgetThinking,
+						maxTokens: args.maxTokens,
+						signal,
+					}),
+				);
+				assertEphemeralTurnReady();
+				const sideContext = btw
+					? {
+							...context,
+							tools: context.tools?.filter(tool => getBtwLookup(this, tool.name)),
+							inactiveTools: undefined,
+						}
+					: context;
+				if (btw && !remaining && !requiresNativeTools(model) && !requiresToolFreeHistoryForToolOptOut(model)) {
+					options.toolChoice = "none";
+				}
+				const result = await this.#streamEphemeralReply(model, sideContext, options, args, usageReporter);
+				const { assistantMessage } = result;
+				const calls = assistantMessage.content.filter(block => block.type === "toolCall");
+				if (!calls.length) return result;
+				if (!remaining || assistantMessage.stopReason !== "toolUse") {
+					if (btw && !result.replyText) {
+						throw new Error(
+							remaining ? "/btw lookup was interrupted." : "/btw lookup limit reached without an answer.",
+						);
+					}
+					const content = assistantMessage.content.filter(block => block.type !== "toolCall");
+					return { ...result, assistantMessage: { ...assistantMessage, content } };
+				}
+				snapshot.push(assistantMessage);
+				for (const call of calls) {
+					assertEphemeralTurnReady();
+					const allowed = remaining > 0 && sideContext.tools?.some(tool => tool.name === call.name) === true;
+					const onLookup = remaining > 0 ? args.onLookup : undefined;
+					if (remaining > 0) remaining--;
+					const toolContext = this.#sideToolContext?.();
+					let progress: BtwLookupProgress | undefined;
+					if (onLookup) {
+						const input =
+							toolContext?.toolSecrets?.sanitizeArguments(call.arguments, call.name) ?? call.arguments;
+						const target = allowed ? formatToolCallPrimaryArg(call.name, input) : "";
+						progress = { name: call.name, target, startedAt: Date.now() };
+						await onLookup(progress);
+						assertEphemeralTurnReady();
+					}
+					const result = await runBtwLookup(this, call, allowed, toolContext, signal);
+					snapshot.push(result);
+					if (progress && onLookup) {
+						assertEphemeralTurnReady();
+						const error = result.isError ? formatToolResultErrorPreview(result.content) : undefined;
+						await onLookup({
+							...progress,
+							durationMs: Math.max(0, Date.now() - progress.startedAt),
+							error: this.#providerBoundary.obfuscateText(error),
+						});
+					}
+				}
+				assertEphemeralTurnReady();
+				if (!remaining) {
+					snapshot.push({
+						role: "developer",
+						content: [{ type: "text", text: sideChannelNoToolsReminder }],
+						attribution: "agent",
+						timestamp: Date.now(),
+					});
+				}
+			}
+		} catch (error) {
+			streamAbort.abort();
+			throw obfuscateProviderError(this.#obfuscator, error);
+		} finally {
+			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
+		}
+	}
+
+	async #streamEphemeralReply(
+		model: Model,
+		sideContext: Context,
+		options: SimpleStreamOptions,
+		args: EphemeralTurnOptions,
+		usageReporter: EphemeralTurnOptions["onUsage"],
+	): Promise<EphemeralTurnResult> {
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -18005,7 +18098,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		if (args.tools === false && requiresToolFreeHistoryForToolOptOut(model) && toolHistory) {
 			throw new Error(
-				`Model ${modelDescription} cannot support tools: false with historical tool calls. Omit tools: false or start from tool-free history.`,
+				`Model ${model.provider}/${model.id} (${model.api}) cannot support tools: false with historical tool calls. Omit tools: false or start from tool-free history.`,
 			);
 		}
 		// Apply after context transforms, without mutating a potentially shared context.
@@ -18035,48 +18128,40 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 		};
-		assertEphemeralTurnReady();
-		try {
-			const source = await this.#sideStreamFn(model, context, options);
-			const stream = obfuscateProviderStream(this.#obfuscator, source);
-			for await (const event of stream) {
-				if (event.type === "text_delta") {
-					providerReplyText += event.delta;
-					if (args.onTextDelta) {
-						const readyText = this.#obfuscator?.hasSecrets()
-							? stripPendingSecretPlaceholderSuffix(providerReplyText)
-							: providerReplyText;
-						if (readyText.length > emittedReplyText.length) {
-							const delta = readyText.slice(emittedReplyText.length);
-							emittedReplyText = readyText;
-							await args.onTextDelta(delta);
-						}
+		const source = await this.#sideStreamFn(model, context, options);
+		const stream = obfuscateProviderStream(this.#obfuscator, source);
+		for await (const event of stream) {
+			if (event.type === "text_delta") {
+				providerReplyText += event.delta;
+				if (args.onTextDelta) {
+					const readyText = this.#obfuscator?.hasSecrets()
+						? stripPendingSecretPlaceholderSuffix(providerReplyText)
+						: providerReplyText;
+					if (readyText.length > emittedReplyText.length) {
+						const delta = readyText.slice(emittedReplyText.length);
+						emittedReplyText = readyText;
+						await args.onTextDelta(delta);
 					}
-					continue;
 				}
-				if (event.type === "done") {
-					// A well-formed provider "done" event carries `content: AssistantContentBlock[]`,
-					// but a proxy/wrapper (custom extension providers, gateway-wrapped OAuth streams,
-					// see #4323) can hand back a message whose `content` was dropped or replaced with
-					// `undefined`. Downstream `.content.filter` at the sanitize step below would then
-					// crash the recap turn with `TypeError: undefined is not an object (evaluating
-					// 'H.content.filter')`. Normalize to `[]` so the recap surfaces an empty reply
-					// instead of turning a malformed side-channel response into a session-mute crash.
-					const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
-					assistantMessage = { ...event.message, content: rawContent };
-					reportUsage(assistantMessage);
-					break;
-				}
-				if (event.type === "error") {
-					reportUsage(event.error);
-					throw new Error(event.error.errorMessage || "Ephemeral turn failed");
-				}
+				continue;
 			}
-		} catch (error) {
-			streamAbort.abort();
-			throw obfuscateProviderError(this.#obfuscator, error);
-		} finally {
-			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
+			if (event.type === "done") {
+				// A well-formed provider "done" event carries `content: AssistantContentBlock[]`,
+				// but a proxy/wrapper (custom extension providers, gateway-wrapped OAuth streams,
+				// see #4323) can hand back a message whose `content` was dropped or replaced with
+				// `undefined`. Downstream `.content.filter` at the sanitize step below would then
+				// crash the recap turn with `TypeError: undefined is not an object (evaluating
+				// 'H.content.filter')`. Normalize to `[]` so the recap surfaces an empty reply
+				// instead of turning a malformed side-channel response into a session-mute crash.
+				const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
+				assistantMessage = { ...event.message, content: rawContent };
+				reportUsage(assistantMessage);
+				break;
+			}
+			if (event.type === "error") {
+				reportUsage(event.error);
+				throw new Error(event.error.errorMessage || "Ephemeral turn failed");
+			}
 		}
 
 		if (!assistantMessage) {
@@ -18086,14 +18171,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (args.onTextDelta && replyText.length > emittedReplyText.length) {
 			await args.onTextDelta(replyText.slice(emittedReplyText.length));
 		}
-		const sanitizedMessage: AssistantMessage = {
-			...assistantMessage,
-			content: assistantMessage.content.filter(block => block.type !== "toolCall"),
-		};
 		return {
 			replyText:
 				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
-			assistantMessage: sanitizedMessage,
+			assistantMessage,
 		};
 	}
 
@@ -18104,14 +18185,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Build a message snapshot for an ephemeral side-channel turn. Includes the
 	 * in-flight streaming assistant reply, detached side history, and the current
-	 * prompt after the no-tools reminder. A keyed conversation can cache its
+	 * prompt after the side-channel reminder. A keyed conversation can cache its
 	 * replayable side history.
 	 */
 	#buildEphemeralSnapshot(
 		promptText: string,
-		history?: readonly AgentMessage[],
-		images?: ImageContent[],
-		conversationKey?: string,
+		history: readonly AgentMessage[] | undefined,
+		images: ImageContent[] | undefined,
+		conversationKey: string | undefined,
+		reminderText: string,
 	): AgentMessage[] {
 		const messages = [...this.messages];
 		const streaming = this.agent.state.streamMessage;
@@ -18151,7 +18233,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const reminder: AgentMessage = {
 			role: "developer",
-			content: [{ type: "text", text: sideChannelNoToolsReminder }],
+			content: [{ type: "text", text: reminderText }],
 			attribution: "agent",
 			timestamp: Date.now(),
 		};

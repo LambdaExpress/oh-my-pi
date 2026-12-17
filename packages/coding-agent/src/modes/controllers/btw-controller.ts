@@ -163,6 +163,10 @@ export class BtwController {
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
 	readonly #showImages = () => this.ctx.assistantImagesVisible;
+	readonly #lookupsFor = (id: string) => {
+		const request = this.#activeRequest;
+		return request?.record.id === id && isRunning(request.record) ? request.panel.lookups() : undefined;
+	};
 
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
 	get #sessionManager(): AgentViewSessionManager {
@@ -821,6 +825,7 @@ export class BtwController {
 		const isActive = (record: BtwHistoryRecord): boolean => record.id === this.#activeRequest?.record.id;
 		const panel = new BtwHistoryModel({
 			records: this.#historyRecords(store),
+			lookupsFor: this.#lookupsFor,
 			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
 			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
 			onClose: () => this.#historyOverlay?.close(),
@@ -966,6 +971,7 @@ export class BtwController {
 
 	#updateRequest(request: BtwRequest, patch: Partial<BtwHistoryTurn>): void {
 		request.record = patchLatestBtwTurn(request.record, patch);
+		if (patch.status && patch.status !== "running") request.panel.lookups.set(undefined);
 	}
 
 	#publish(request: BtwRequest): void {
@@ -981,11 +987,18 @@ export class BtwController {
 				skill: request.skill
 					? { name: request.skill.name, filePath: request.skill.filePath, body: request.skill.body }
 					: undefined,
-				...(request.skill ? { toolCatalogMode: "none" as const } : {}),
 				history: request.history,
 				// The same eligibility as the block and the key: no instruction where a block could never be sent.
 				inject: request.injectEnabled,
 				conversationKey: request.conversationKey,
+				onLookup: progress => {
+					if (!this.#isActiveRequest(request) || !isRunning(request.record)) return;
+					// Anchor to the turn, not the inline panel: it can be hidden while text arrives.
+					const rows = request.panel.lookups.peek() ?? [];
+					const starting = progress.durationMs === undefined;
+					const offset = starting ? getBtwLatestTurn(request.record).answer.length : rows.at(-1)!.offset;
+					request.panel.lookups.set([...(starting ? rows : rows.slice(0, -1)), { ...progress, offset }]);
+				},
 				onTextDelta: delta => {
 					const latest = getBtwLatestTurn(request.record);
 					if (latest.status !== "running") return;
@@ -1062,6 +1075,7 @@ export class BtwController {
 			() =>
 				BtwNote({
 					record: note.record,
+					lookups: () => this.#lookupsFor(id),
 					showImages: this.#showImages,
 					folded: note.folded,
 					active: () => this.#focus() === id,

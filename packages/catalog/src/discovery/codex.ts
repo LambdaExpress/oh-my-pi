@@ -1,5 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { resolvePricingPeer } from "../compat/behavior";
 import { compareRevision, parseRevision } from "../compat/revision";
 import { classifyModel } from "../compat/taxonomy";
 import { Effort } from "../effort";
@@ -338,24 +339,28 @@ export async function fetchSiwcModels(
 	if (!response.ok) return null;
 	const payload = codexModelsResponseSchema(await response.json());
 	if (payload instanceof type.errors || !payload.models) return null;
+	const provider = "openai-siwc";
 	const models: ModelSpec<"openai-responses">[] = [];
 	for (const entry of payload.models) {
 		if (!isRecord(entry) || entry.visibility !== "list" || !toNonEmptyString(entry.slug)) continue;
 		const parsed = parseCodexModelEntry(entry);
 		if (!parsed) continue;
 		const contextWindow = parsed.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
+		// Borrow only pricing. The signed-in account owns the roster and capabilities.
+		const reference = resolvePricingPeer(provider, parsed.slug, getBundledModel);
 		models.push({
 			id: parsed.slug,
 			name: parsed.name,
 			api: "openai-responses",
-			provider: "openai-siwc",
+			provider,
 			baseUrl,
 			input: parsed.input,
 			reasoning: parsed.reasoning,
 			contextWindow,
 			maxContextWindow: parsed.maxContextWindow ?? undefined,
 			maxTokens: Math.min(DEFAULT_MAX_TOKENS, contextWindow),
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			cost: reference ? structuredClone(reference.cost) : { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			serviceTierCost: reference?.serviceTierCost,
 			priority: models.length,
 			serviceTiers: parsed.serviceTiers,
 		});

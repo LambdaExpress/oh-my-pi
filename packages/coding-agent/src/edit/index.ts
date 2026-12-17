@@ -27,6 +27,7 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { isEnoent, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
+import { t } from "../i18n";
 import {
 	extractUriScheme,
 	InternalUrlRouter,
@@ -859,6 +860,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		const batch = getLspBatchRequest(context?.toolCall);
 		const resolveCheckoutNotice = createCheckoutNotice(this.session.cwd);
 		const checkoutNotices = new Map<string, string>();
+		// The native error outcome omits earlier files. Keep just the completed
+		// operations, never the request contents or unapplied preview paths.
+		const completed: string[] = [];
 		let outcome;
 		try {
 			await current.previewPreloads;
@@ -882,6 +886,16 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 						});
 					}
 					const response = await this.#write(request, current, signal);
+					if (request.moveTo) {
+						const destination =
+							current.internalTargets.get(request.moveTo)?.displayPath ??
+							path.relative(this.session.cwd, request.moveTo);
+						completed.push(`${request.displayPath} → ${destination}`);
+					} else {
+						completed.push(
+							request.op === "delete" ? t("Deleted {key}", { key: request.displayPath }) : request.displayPath,
+						);
+					}
 					if (!current.internalTargets.has(request.path)) {
 						const notice = resolveCheckoutNotice?.({
 							path: request.path,
@@ -903,8 +917,11 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		}
 
 		if (outcome.isError) {
+			const text = completed.length
+				? `${outcome.text}\n${t("Changes already applied before the failure")}\n- ${completed.join("\n- ")}`
+				: outcome.text;
 			return {
-				content: [{ type: "text", text: outcome.text }],
+				content: [{ type: "text", text }],
 				details: { diff: "", errorKind: outcome.errorKind },
 				isError: true,
 			};
@@ -1526,7 +1543,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			const mode = await movedFileMode(request.path);
 			const destination = journaled ? await readSnapshot(request.moveTo) : undefined;
 			await mkdirAllowingFallback(path.dirname(request.moveTo));
-			await writeFileWithFallback(request.moveTo, request.content);
+			await writeFileWithFallback(request.moveTo, request.content, undefined, signal);
 			if (mode !== undefined) await chmodMovedFile(request.moveTo, mode);
 			await deleteFileWithFallback(request.path, Bun.file(request.path));
 			journal(request.path, null);

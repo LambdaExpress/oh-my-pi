@@ -499,6 +499,126 @@ describe("codex live steering", () => {
 });
 
 describe("codex native steering protocol", () => {
+	const nativeModel = createCodexModel("gpt-6-sol", { baseUrl: CHATGPT_BACKEND, preferWebsockets: true });
+
+	it("skips a superseded request before dispatch without masking a run abort", async () => {
+		installSocket((_frame, socket) => emit(socket, ...answer("unexpected", "stale")));
+		const userSteeringSignal = AbortSignal.abort();
+		const paused = await stream(new Map(), [user("start")], { userSteeringSignal }, nativeModel).result();
+		expect(paused.stopDetails).toMatchObject({ type: "pause_turn", category: "user_steering" });
+		const cancelled = await stream(
+			new Map(),
+			[user("start")],
+			{ userSteeringSignal, signal: AbortSignal.abort() },
+			nativeModel,
+		).result();
+		expect(cancelled.stopReason).toBe("aborted");
+		expect(sent).toEqual([]);
+	});
+
+	it.each([false, true])("resumes independently when native interruption is unavailable (Lite: %s)", async lite => {
+		const state: State = new Map();
+		const steer = new AbortController();
+		const initial = user("start");
+		installSocket((frame, socket) => {
+			if (frame.type === "response.interrupt") {
+				emit(socket, { type: "response.interrupt.failed", response_id: "first" });
+			} else if (creates().length === 1) {
+				emit(socket, created("first"), CALL_ADDED);
+			} else {
+				emit(socket, ...answer("next", "Corrected"));
+			}
+		});
+		const first = stream(state, [initial], { responsesLite: lite, userSteeringSignal: steer.signal }, nativeModel);
+		for await (const event of first) {
+			if (event.type === "toolcall_start") steer.abort();
+		}
+		const result = await first.result();
+		expect(result.stopDetails).toMatchObject({ type: "pause_turn", category: "user_steering" });
+		expect(result.content).toEqual([]);
+		expect(sent.map(frame => frame.type)).toEqual(
+			lite ? ["response.create", "response.interrupt"] : ["response.create"],
+		);
+		const next = await stream(
+			state,
+			[initial, result, user("change course")],
+			{ responsesLite: lite },
+			nativeModel,
+		).result();
+		expect(next.responseId).toBe("next");
+		expect(creates()[1]).not.toHaveProperty("previous_response_id");
+		expect(creates()[1]?.input).toEqual(expect.arrayContaining([steerInput("start"), steerInput("change course")]));
+	});
+
+	it("leaves a custom Codex endpoint in control of its own response", async () => {
+		const steer = new AbortController();
+		installSocket((_frame, socket) => emit(socket, created("first"), ...messageFrames("msg_1", "Original")));
+		const first = stream(
+			new Map(),
+			[user("start")],
+			{ responsesLite: true, userSteeringSignal: steer.signal },
+			{ ...nativeModel, baseUrl: "https://example.test/backend-api" },
+		);
+		for await (const event of first) {
+			if (event.type === "text_delta") {
+				steer.abort();
+				emit(sockets[0]!, completed("first"));
+			}
+		}
+		expect((await first.result()).responseId).toBe("first");
+		expect(sent.map(frame => frame.type)).toEqual(["response.create"]);
+	});
+
+	it("interrupts a Lite response, discards the unfinished tool, and chains the correction on the same socket", async () => {
+		const state: State = new Map();
+		const steer = new AbortController();
+		const initial = user("start");
+		installSocket((frame, socket) => {
+			if (frame.type === "response.interrupt") {
+				emit(
+					socket,
+					{ type: "response.interrupt.accepted", response_id: "first" },
+					{ type: "response.output_item.interrupted", response_id: "first", item_id: CALL.id },
+					{
+						type: "response.incomplete",
+						response: {
+							id: "first",
+							status: "incomplete",
+							incomplete_details: { reason: "interrupted" },
+							usage: DEFAULT_USAGE,
+						},
+					},
+				);
+			} else if (creates().length === 1) {
+				emit(socket, created("first"), ...messageFrames("msg_1", "Progress"), CALL_ADDED);
+			} else {
+				emit(socket, ...answer("next", "Corrected"));
+			}
+		});
+		const first = stream(state, [initial], { responsesLite: true, userSteeringSignal: steer.signal }, nativeModel);
+		for await (const event of first) {
+			if (event.type === "toolcall_start") {
+				steer.abort();
+				// Let a client without interruption finish too, so a regression fails without a timeout.
+				if (sent.length === 1) emit(sockets[0]!, CALL_DONE, completed("first"));
+			}
+		}
+		const result = await first.result();
+		expect(sent[1]).toEqual({ type: "response.interrupt", response_id: "first", mode: "discard_partial_items" });
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "Progress" })]);
+		expect(result.usage.totalTokens).toBe(DEFAULT_USAGE.total_tokens);
+		const next = await stream(
+			state,
+			[initial, result, user("change course")],
+			{ responsesLite: true },
+			nativeModel,
+		).result();
+		expect(next.responseId).toBe("next");
+		expect(sockets).toHaveLength(1);
+		expect(creates()[1]).toMatchObject({ previous_response_id: "first", input: [steerInput("change course")] });
+	});
+
 	it("defers native-lane steering without interrupting the answer or duplicating queued input", async () => {
 		const model = createCodexModel("gpt-6-sol", { baseUrl: CHATGPT_BACKEND, preferWebsockets: true });
 		const state = new Map<string, ProviderSessionState>();

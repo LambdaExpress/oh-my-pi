@@ -138,8 +138,7 @@ function readerLines(cx: PaintContext, model: BtwHistoryModel, sheet: UiNode, in
 			"",
 			theme.style("strong", theme.fg("accent", t("Answer"))),
 		);
-		const block = model.injectBlock(record, turn, index);
-		if ((block || turn.answer.trim()) && answerNode) lines.push(...cx.paint(answerNode, inner).rows);
+		if (answerNode && roleOf(answerNode) !== "omp.btw.pending") lines.push(...cx.paint(answerNode, inner).rows);
 		else
 			lines.push(
 				...wrap(theme.fg("dim", t(turn.status === "running" ? "Waiting for response…" : "No answer text.")), inner),

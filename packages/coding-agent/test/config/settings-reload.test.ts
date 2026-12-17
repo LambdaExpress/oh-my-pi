@@ -4,7 +4,11 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { cfgEditModelVariants } from "@oh-my-pi/pi-coding-agent/edit/settings";
 import { cfgCompactionEnabled } from "@oh-my-pi/pi-coding-agent/session/context-settings";
-import { cfgProvidersMaxInFlightRequests, cfgTemperature } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgProvidersInstantSteering,
+	cfgProvidersMaxInFlightRequests,
+	cfgTemperature,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { acquireFileLock, getProjectAgentDir, logger } from "@oh-my-pi/pi-utils";
 import { readYaml, useSettingsSandbox, writeYaml } from "../helpers/tcodingagen35-settings";
 
@@ -26,6 +30,18 @@ describe("Settings layer refresh", () => {
 	const init = (cwd = box.cwd) => Settings.init({ cwd, agentDir: box.agentDir });
 	const writeProjectSettings = (project: string, settings: Record<string, unknown>) =>
 		Bun.write(path.join(getProjectAgentDir(project), "settings.json"), JSON.stringify(settings));
+
+	it("persists provider choices over a disabled legacy steering switch, including an empty selection", async () => {
+		await writeConfig({ providers: { openaiInstantSteering: false } });
+		const settings = await init(bareProject);
+		expect(cfgProvidersInstantSteering.get(settings)).toEqual([]);
+		for (const selected of [["openai-siwc", "custom"], []]) {
+			cfgProvidersInstantSteering.set(settings, selected);
+			await settings.flush();
+			const reopened = await Settings.loadIsolated({ cwd: bareProject, agentDir: box.agentDir });
+			expect(cfgProvidersInstantSteering.get(reopened)).toEqual(selected);
+		}
+	});
 
 	it("refuses a re-scope or reload whose settings fail validation, keeping the previous layers through a merging save", async () => {
 		await writeConfig({ providers: { maxInFlightRequests: { openai: 2 } } });

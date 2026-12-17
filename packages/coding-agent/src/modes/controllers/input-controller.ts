@@ -937,7 +937,7 @@ export class InputController {
 			// A modifier chord, not a bare letter: it sends text into the main session, mid-run if it is working.
 			["app.btw.inject", () => this.ctx.handleBtwInjectKey()],
 			["app.agents.hub", () => this.ctx.showAgentHub({ trayFirst: true })],
-			["app.jobs.show", () => this.ctx.showJobsSheet()],
+			["app.jobs.show", () => this.ctx.showJobsSheet(undefined, "hub")],
 			["app.session.observe", () => this.ctx.showAgentHub()],
 		];
 		for (const [action, handler] of actions) if (km.matches(key, action)) return handler;
@@ -1009,7 +1009,7 @@ export class InputController {
 		}
 		if (this.ctx.shell.overlays.open()) return false;
 		if (km.matches(key, "app.jobs.show")) {
-			this.ctx.showJobsSheet();
+			this.ctx.showJobsSheet(undefined, "hub");
 			return true;
 		}
 		if (km.matches(key, "app.thinking.toggle")) {

@@ -289,6 +289,7 @@ import { LiveCommandController } from "./controllers/live-command-controller";
 import { MCPCommandController } from "./controllers/mcp-command-controller";
 import { OmfgController } from "./controllers/omfg-controller";
 import { SelectorController } from "./controllers/selector-controller";
+import { fullscreenMenuView } from "./controllers/selector-views";
 import { SessionFocusController } from "./controllers/session-focus-controller";
 import { SSHCommandController } from "./controllers/ssh-command-controller";
 import { TanCommandController } from "./controllers/tan-command-controller";
@@ -526,7 +527,7 @@ import { setActiveTodoDescriptions } from "../ui/tools/todo";
 import { PlanReviewModel } from "../ui/overlays/panels/plan-review-model";
 import { PLAN_SAVE_SHEET, PlanSave } from "../ui/overlays/panels/plan-save";
 import { SESSION_INFO_SHEET, SessionInfo } from "../ui/overlays/panels/session-info";
-import { JOBS_SHEET, JobsPanel } from "../ui/overlays/pickers/jobs-panel";
+import { JOBS_SHEET, JobsPanel, type JobsPanelSnapshot } from "../ui/overlays/pickers/jobs-panel";
 import { hasExtensionLinks, LinkBrowser, type LinkReply } from "../ui/overlays/pickers/link-browser";
 import { showSheet } from "../ui/overlays/sheet";
 import {
@@ -7706,14 +7707,30 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * The jobs sheet: the viewed session's job tree, or the main session's when only it lists `selected`,
 	 * opened on `selected`; Cancel only on the main session's own tree.
 	 */
-	showJobsSheet(selected?: string): void {
+	showJobsSheet(selected?: string, presentation: "sheet" | "hub" = "sheet"): void {
 		if (this.#jobsSheetHandle) return;
 		// The viewed session's sheet, unless only the main one lists the selected job (a mention of it).
 		const sessions = this.#jobsSheetSessions();
 		const session =
 			(selected !== undefined && sessions.find(candidate => this.#sheetJobIds(candidate).includes(selected))) ||
 			sessions[0]!;
-		if (!session.getAsyncJobTree()) {
+		const hub = presentation === "hub" && !this.shell.native();
+		const load = (): JobsPanelSnapshot | null => {
+			if (!hub) return session.getAsyncJobTree();
+			if (session !== this.session) return session.getAsyncJobTree({ recentLimit: 100 });
+			// Session history survives eviction of live job handles, including finished subagents.
+			const snapshot = this.session.getAsyncJobSnapshot({ recentLimit: 100, visibility: "session" });
+			if (!snapshot) return null;
+			const rootId = this.session.getAgentId();
+			const parents = new Map<string, string | undefined>();
+			for (const job of [...snapshot.running, ...snapshot.recent]) {
+				if (job.ownerId && job.ownerId !== rootId && !parents.has(job.ownerId)) parents.set(job.ownerId, rootId);
+				if (job.agentId) parents.set(job.agentId, job.ownerId);
+			}
+			return { ...snapshot, rootId, agents: Array.from(parents, ([id, parentId]) => ({ id, parentId })) };
+		};
+		let initial = load();
+		if (!initial) {
 			this.showWarning(t("Async background jobs are unavailable in this session."));
 			return;
 		}
@@ -7721,29 +7738,37 @@ export class InteractiveMode implements InteractiveModeContext {
 		const tick = signal(0);
 		this.#jobsSheetTimer = setInterval(() => tick.set(tick.peek() + 1), JOBS_SHEET_REFRESH_MS);
 		this.#jobsSheetTimer.unref?.();
-		this.#jobsSheetHandle = showSheet(
-			this.shell,
-			JOBS_SHEET,
-			() =>
-				jsx(JobsPanel, {
-					source: {
-						load: () => session.getAsyncJobTree() ?? { running: [], recent: [] },
-						inspect: (id: string) => session.inspectAsyncJob(id),
-						...(session !== this.session
-							? {}
-							: {
-									cancel: (id: string) => {
-										session.cancelAsyncJob(id);
-										tick.set(tick.peek() + 1);
-									},
-								}),
-						close: () => this.#jobsSheetHandle?.close(),
+		const panel = () =>
+			jsx(JobsPanel, {
+				source: {
+					load: () => {
+						const jobs = initial ?? load();
+						initial = null;
+						return jobs ?? { running: [], recent: [] };
 					},
-					...(selected ? { selected } : {}),
-					refresh: tick,
-				}),
-			{ mouse: "off", onClose: () => this.#onSheetClosed("jobs") },
-		);
+					inspect: (id: string) => session.inspectAsyncJob(id),
+					cancel:
+						session === this.session
+							? (id: string) => {
+									session.cancelAsyncJob(id);
+									tick.set(tick.peek() + 1);
+								}
+							: undefined,
+					close: () => this.#jobsSheetHandle?.close(),
+				},
+				selected,
+				hub,
+				refresh: tick,
+			});
+		const onClose = () => this.#onSheetClosed("jobs");
+		this.#jobsSheetHandle = hub
+			? this.shell.overlays.show(() => fullscreenMenuView("jobs", panel()), {
+					focus: root => root.children()[0]!,
+					blockUnderlyingFocus: true,
+					mouse: "click",
+					onClose,
+				})
+			: showSheet(this.shell, JOBS_SHEET, panel, { mouse: "off", onClose });
 	}
 
 	/**

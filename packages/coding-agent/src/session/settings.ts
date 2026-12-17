@@ -1357,6 +1357,20 @@ export const cfgProvidersOpenaiResponsesWebsockets = register({
 	},
 });
 
+export const cfgProvidersInstantSteering = register({
+	id: "providers.instantSteering",
+	type: "array",
+	default: ["openai-codex", "openai-siwc"] as string[],
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Instant Steering",
+		description:
+			"Select providers where Enter interrupts generation and continues with your new message. Running tools follow Interrupt Mode.",
+		options: [], // The settings window supplies the configured providers.
+	},
+});
+
 export const cfgProvidersOpenaiLiveSteering = register({
 	id: "providers.openaiLiveSteering",
 	type: "boolean",
@@ -1365,8 +1379,7 @@ export const cfgProvidersOpenaiLiveSteering = register({
 		tab: "providers",
 		group: "Protocol",
 		label: "OpenAI Live Steering",
-		description:
-			"Deliver messages typed while a GPT-6 response streams into that response over the Codex WebSocket, instead of waiting for the next tool boundary",
+		description: "Send response.steer on supported custom Codex WebSockets. Leave off for official Codex and SIWC.",
 	},
 });
 

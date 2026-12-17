@@ -2,13 +2,69 @@
  * Headless `/btw` turn lifecycle shared by the TUI controller and RPC mode:
  * record bookkeeping for a new topic or follow-up, and the ephemeral model turn.
  */
-import type { SideRequestToolCatalogMode } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
-import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import {
+	type AgentTool,
+	type AgentToolContext,
+	extractIntent,
+	validateAgentToolArguments,
+} from "@oh-my-pi/pi-agent-core";
+import type { AssistantMessage, ImageContent, Message, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { prompt, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import btwSteerPrompt from "../prompts/steering/btw-steer.md" with { type: "text" };
+import { resolveToolTier } from "../tools/approval";
 import type { AgentSession } from "./agent-session";
 import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwTurns } from "./btw-history";
+
+// The broader read approval tier also covers session controls and memory writes.
+const lookupNames: Record<string, true> = { read: true, grep: true, glob: true, ast_grep: true, web_search: true };
+export const BTW_LOOKUP_LIMIT = 4;
+
+/** Live display only. A finished lookup replaces the running row; neither belongs to the saved answer. */
+export interface BtwLookupProgress {
+	readonly name: string;
+	readonly target: string;
+	readonly startedAt: number;
+	readonly durationMs?: number;
+	readonly error?: string;
+}
+
+export function getBtwLookup(session: AgentSession, name: string): AgentTool | undefined {
+	if (!Object.hasOwn(lookupNames, name) || !session.hasBuiltInTool(name)) return undefined;
+	return session.getToolForEvalBridge(name);
+}
+
+/** Recheck the live grant at dispatch, even for calls the provider emitted outside the advertised catalog. */
+export async function runBtwLookup(
+	session: AgentSession,
+	call: ToolCall,
+	allowed: boolean,
+	context: AgentToolContext | undefined,
+	signal?: AbortSignal,
+): Promise<ToolResultMessage> {
+	const pair = { role: "toolResult", toolCallId: call.id, toolName: call.name } as const;
+	try {
+		const tool = allowed && getBtwLookup(session, call.name);
+		if (!tool || !context) throw new Error("Lookup unavailable in this read-only side question.");
+		const args = validateAgentToolArguments(tool, { ...call, arguments: extractIntent(call.arguments).strippedArgs });
+		if (resolveToolTier(tool, args, context) !== "read") throw new Error("Only read-only lookups are allowed.");
+		// Provider call IDs can collide with an in-flight main turn's extension and approval bookkeeping.
+		const result = await tool.execute(`btw-${Snowflake.next()}`, args, signal, undefined, {
+			...context,
+			readOnly: true,
+			approvalUnavailable: "/btw cannot open approval prompts",
+		});
+		return { ...pair, content: result.content, isError: result.isError === true, timestamp: Date.now() };
+	} catch (error) {
+		signal?.throwIfAborted();
+		return {
+			...pair,
+			content: [{ type: "text", text: toError(error).message }],
+			isError: true,
+			timestamp: Date.now(),
+		};
+	}
+}
 
 export interface BtwTurnStart {
 	/** The record with the new turn appended, status `running`. */
@@ -69,7 +125,6 @@ export function runBtwTurn(
 	args: {
 		question: string;
 		skill?: { name: string; filePath: string; body: string };
-		toolCatalogMode?: SideRequestToolCatalogMode;
 		/** Images attached to this question; earlier turns replay their own. */
 		images?: ImageContent[];
 		history?: readonly BtwHistoryTurn[];
@@ -77,6 +132,7 @@ export function runBtwTurn(
 		inject?: boolean;
 		conversationKey: string;
 		onTextDelta: (delta: string) => void;
+		onLookup?: (progress: BtwLookupProgress) => void | Promise<void>;
 		signal: AbortSignal;
 	},
 ): Promise<{ replyText: string; assistantMessage: AssistantMessage }> {
@@ -116,7 +172,7 @@ export function runBtwTurn(
 	}
 	return session.runEphemeralTurn({
 		promptText: prompt.render(btwUserPrompt, { question: args.question, skill: args.skill, inject: args.inject }),
-		toolCatalogMode: args.toolCatalogMode,
+		toolCatalogMode: "btw-read-only",
 		promptImages: args.images,
 		history,
 		conversationKey: args.conversationKey,
@@ -125,6 +181,7 @@ export function runBtwTurn(
 		replyMaxBytes: Number.POSITIVE_INFINITY,
 		purpose: "btw",
 		onTextDelta: args.onTextDelta,
+		onLookup: args.onLookup,
 		signal: args.signal,
 	});
 }

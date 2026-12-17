@@ -191,6 +191,23 @@ export function pricingPeerFor(
 	return { peers: rule.peers, peerId: alias?.peerId ?? model };
 }
 
+/** Look up a price in the live generation index or the bundled catalog, trying a declared alias first. */
+export function resolvePricingPeer<T>(
+	provider: string,
+	model: string,
+	lookup: (provider: string, id: string) => T | undefined,
+): T | undefined {
+	const peer = pricingPeerFor(provider, model);
+	if (!peer) return undefined;
+	for (const id of peer.peerId === model ? [model] : [peer.peerId, model]) {
+		for (const source of peer.peers) {
+			const match = lookup(source, id);
+			if (match !== undefined) return match;
+		}
+	}
+	return undefined;
+}
+
 /**
  * Built-in default model selector chains per agent role (`smol`, `slow`,
  * `image`, …), most preferred first, in declaration order.

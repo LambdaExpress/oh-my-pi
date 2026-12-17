@@ -13,6 +13,7 @@ import {
 	EventStream,
 	isApiKeyResolver,
 	type Model,
+	pausedForUserSteering,
 	resolveApiKeyOnce,
 	seedApiKeyResolver,
 	streamSimple,
@@ -1737,6 +1738,7 @@ async function runLoopBody(
 							);
 							if (
 								finalToolCalls.length === 0 ||
+								pausedForUserSteering(message) ||
 								(message.stopReason !== "toolUse" && message.stopReason !== "stop") ||
 								isDeadlineExceeded(config.deadline)
 							) {
@@ -1892,7 +1894,8 @@ async function runLoopBody(
 					(c): c is ToolCallContent =>
 						c.type === "toolCall" && (c as CursorExecResolvedCarrier)[kCursorExecResolved] !== true,
 				);
-				const runnableStop = message.stopReason === "toolUse" || message.stopReason === "stop";
+				const steered = pausedForUserSteering(message);
+				const runnableStop = !steered && (message.stopReason === "toolUse" || message.stopReason === "stop");
 				hasMoreToolCalls = runnableStop && toolCalls.length > 0;
 
 				const deadlinePassed = isDeadlineExceeded(config.deadline);
@@ -1910,7 +1913,7 @@ async function runLoopBody(
 					toolCalls.every(toolCall => softSatisfies?.(toolCall) ?? toolCall.name === softRequiredTool);
 				const softGateActive =
 					softRequiredTool !== undefined && !hardToolChoiceBlocks(config.toolChoice, softRequiredTool);
-				const softNonCompliant = softGateActive && !calledOnlyRequiredTool;
+				const softNonCompliant = !steered && softGateActive && !calledOnlyRequiredTool;
 
 				const toolResults: ToolResultMessage[] = [];
 				const additionalMessages: AgentMessage[] = [];
@@ -1999,7 +2002,11 @@ async function runLoopBody(
 					// Turn ended on a non-runnable reason (`length` truncation) or deadline was exceeded
 					// but left toolCall blocks behind. pair each with a placeholder result.
 					const skipReason = deadlinePassed ? "aborted" : message.stopReason === "length" ? "length" : "skipped";
-					const skipErrMsg = deadlinePassed ? "Deadline exceeded" : undefined;
+					const skipErrMsg = deadlinePassed
+						? "Deadline exceeded"
+						: steered
+							? "Skipped before dispatch due to a new user instruction."
+							: undefined;
 					for (const toolCall of toolCalls) {
 						const result = createAbortedToolResult(
 							toolCall,
@@ -2017,7 +2024,7 @@ async function runLoopBody(
 							status: deadlinePassed ? "aborted" : "skipped",
 						});
 					}
-					if (message.stopReason === "length" && toolResults.length > 0 && !deadlinePassed) {
+					if ((message.stopReason === "length" || steered) && toolResults.length > 0 && !deadlinePassed) {
 						hasMoreToolCalls = true;
 						continuesTurn = true;
 					}
@@ -2221,6 +2228,8 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
+	/** Captured before asynchronous context preparation, once for this call. */
+	userSteeringSignal?: AbortSignal;
 	/** Preparation phases of the call, when the loop times it ({@link RequestPreparation}). */
 	laps?: Laps;
 }
@@ -2326,6 +2335,7 @@ async function prepareProviderCall(
 	const model = config.getModel?.() ?? config.model;
 	// Read with the model: a host prompt rebuild can flip pruning during the awaits below.
 	const pruneToolDescriptions = config.getPruneToolDescriptions?.() ?? !!config.pruneToolDescriptions;
+	const userSteeringSignal = config.getUserSteeringSignal?.() ?? config.userSteeringSignal;
 	let messages = context.messages;
 	if (config.transformContext) {
 		messages = await config.transformContext(messages, signal);
@@ -2385,7 +2395,7 @@ async function prepareProviderCall(
 		llmContext = config.sentToolDefinitions.withInactiveTools(llmContext, llmContext.inactiveTools);
 	}
 	laps?.lap("finishContextMs");
-	return { model, context: llmContext, promptToolWireTools, ownedDialect, laps };
+	return { model, context: llmContext, promptToolWireTools, ownedDialect, userSteeringSignal, laps };
 }
 
 /**
@@ -2567,6 +2577,7 @@ async function streamAssistantResponse(
 			config.onModelCallDispatch?.(llmContext);
 			let response = await streamFunction(model, llmContext, {
 				...config,
+				userSteeringSignal: providerCall.userSteeringSignal,
 				apiKey,
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,

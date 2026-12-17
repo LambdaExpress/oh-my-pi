@@ -2109,7 +2109,8 @@ export class SessionTools {
 			const { built } = rendered;
 			this.#baseSystemPrompt = built.systemPrompt;
 			this.#systemPromptSources = built.sources;
-			this.#recordPromptInjections(built.injections);
+			// An empty inventory removes the last source; a custom prompt has unknown provenance.
+			if (built.injections) this.#host.recordContextInjection(built.injections);
 			this.#promptSurface = rendered.candidate;
 			this.#headSignature = rendered.signature;
 			this.#setBasePromptToolCommandNames(built.toolCommandCatalogNames);
@@ -3233,16 +3234,6 @@ export class SessionTools {
 		});
 	}
 
-	/**
-	 * Hand the prompt build's context inventory to the session, which journals it
-	 * once per distinct set and surfaces it as a transcript notice. Builds that
-	 * injected nothing (a custom prompt with no discovery) stay silent.
-	 */
-	#recordPromptInjections(injections: readonly ContextInjectionItem[] | undefined): void {
-		if (!injections || injections.length === 0) return;
-		this.#host.recordContextInjection(injections);
-	}
-
 	/** Replace only the live MCP inventory; keep the journal's other injected sources and ordering. */
 	#recordMcpInjections(live: readonly ContextInjectionItem[] | undefined): void {
 		if (!live) return;
@@ -3265,7 +3256,7 @@ export class SessionTools {
 			}
 		}
 		if (!inserted) items.push(...live);
-		this.#recordPromptInjections(items);
+		this.#host.recordContextInjection(items);
 	}
 
 	/** Whether tool changes on `model` ride after the cached prefix: its provider carries them and has not refused to. */

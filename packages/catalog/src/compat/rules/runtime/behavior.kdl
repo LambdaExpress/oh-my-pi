@@ -499,6 +499,12 @@ behavior {
 	}
 	// Google AI plan rows are seeded at $0; they show the Gemini API pay-as-you-go equivalent.
 	pricing-peer provider="google-ai-ultra" peers="google"
+	// SIWC lists account-specific routes without rates. Estimate their API equivalent
+	// from the OpenAI price card, including its long-context tier.
+	// https://developers.openai.com/api/docs/pricing
+	pricing-peer provider="openai-siwc" peers="openai" {
+		alias "gpt-6.3-astra-wm" peer-id="gpt-6.3-astra"
+	}
 	hosted-default provider="zai-search" model="glm-4.7"
 	hosted-default provider="synthetic-search" model="auto"
 	// Built-in default model selector chains per agent role, most preferred

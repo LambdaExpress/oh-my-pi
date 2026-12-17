@@ -4912,6 +4912,13 @@ export function finalizePendingResponsesToolCalls(output: AssistantMessage): voi
 	}
 }
 
+/** Keep completed items for replay. Partial previews, including tool arguments, are never committed. */
+export function pauseResponsesForUserSteering(output: AssistantMessage, completed: (index: number) => boolean): void {
+	output.content = output.content.filter((_block, index) => completed(index));
+	output.stopReason = "stop";
+	output.stopDetails = { type: "pause_turn", category: "user_steering" };
+}
+
 /**
  * Apply the Responses terminal stop-reason invariants shared by the chat-Responses
  * and Codex decoders: a turn that produced tool calls becomes `toolUse`, and a

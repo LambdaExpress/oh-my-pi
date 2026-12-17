@@ -107,6 +107,17 @@ describe("createLspWritethrough batching", () => {
 		expect((await write("b.ts", "const b=1\n", true)).diagnostics?.formatter).toBe(FileFormatResult.FAILED);
 	});
 
+	it("does not repeat a failed disk write as LSP recovery", async () => {
+		const formatter = createFormatter(async (_path, content) => content);
+		const { write, file } = batchWriter([["formatter", formatter]], false);
+		await Bun.write(file("a.ts"), "original");
+		const error = Object.assign(new Error("write failed"), { code: "EUNKNOWN", syscall: "write" });
+		const disk = vi.spyOn(Bun, "write").mockRejectedValueOnce(error);
+		await expect(write("a.ts", "replacement")).rejects.toBe(error);
+		expect(disk).toHaveBeenCalledTimes(1);
+		expect(await Bun.file(file("a.ts")).text()).toBe("original");
+	});
+
 	it("flushes earlier entries when the final batch write fails", async () => {
 		const { write, file, loadConfig, getServers } = batchWriter();
 		await write("a.ts", "const applied = true;\n", false);

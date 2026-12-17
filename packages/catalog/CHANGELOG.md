@@ -10,6 +10,10 @@
 
 - Raised the GPT-6.3 Astra input window from 872K to 922K with extended context enabled on Codex OAuth and SIWC, preserving higher advertised limits.
 
+### Fixed
+
+- Fixed zero session cost estimates for Sign in with ChatGPT (SIWC) models with published OpenAI API prices, including long-context rates.
+
 ## [19.7.1] - 2026-12-17
 
 ### Added

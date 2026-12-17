@@ -10,6 +10,7 @@ import { cfgBtwInject } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/btw-inject";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import type { BtwLookupProgress } from "@oh-my-pi/pi-coding-agent/session/btw-turn";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
@@ -37,6 +38,7 @@ interface TurnArgs {
 	promptText: string;
 	promptImages?: ImageContent[];
 	onTextDelta?: (delta: string) => void;
+	onLookup?: (progress: BtwLookupProgress) => void;
 	signal?: AbortSignal;
 }
 interface TurnResult {
@@ -386,6 +388,53 @@ describe("BtwController", () => {
 			expect(text).toContain("[Image #2]");
 			expect(text).not.toContain("paste.png");
 		}
+	});
+
+	it.each([false, true])(
+		"shows lookups only while answering, leaving the same UI as a plain answer (native=%s)",
+		async native => {
+			const { pending, turn } = held();
+			const { ctx, controller } = await ask({ turn, native });
+			const { onLookup, onTextDelta } = turn.mock.calls[0]![0];
+			const visible = (shell: Shell) => (native ? noteIn(shell).text() : inlineText(shell));
+			onTextDelta!("我先看");
+			onTextDelta!("一下更新日志。\n");
+			const first = { name: "read", target: "CHANGELOG.md", startedAt: Date.now() };
+			onLookup!(first);
+			expect(visible(ctx.shell)).toMatch(/我先看一下更新日志。.*read.*CHANGELOG\.md/s);
+			onLookup!({ ...first, durationMs: 37 });
+			onTextDelta!("再查代码。");
+			const second = { name: "grep", target: "release @ src/version.ts", startedAt: Date.now() };
+			onLookup!(second);
+			expect(visible(ctx.shell)).toMatch(/更新日志。.*CHANGELOG\.md.*37ms.*再查代码。.*grep.*src\/version\.ts/s);
+			onLookup!({ ...second, durationMs: 120, error: "Permission denied" });
+			onTextDelta!("Answer");
+			expect(visible(ctx.shell)).toMatch(/CHANGELOG\.md.*再查代码。.*src\/version\.ts.*Permission denied.*Answer/s);
+			pending.resolve(reply("Answer"));
+			await drain();
+			const plain = await ask({ native });
+			expect(visible(ctx.shell)).toBe(visible(plain.ctx.shell));
+			await controller.start("");
+			const history = historySheet(ctx.shell).text();
+			expect(history).toContain("Answer");
+			expect(history).not.toContain("src/version.ts");
+		},
+	);
+
+	it("updates the open history reader and drops late lookup events after cancellation", async () => {
+		const { turn } = held();
+		const { ctx, controller } = await ask({ turn });
+		const { onLookup, onTextDelta } = turn.mock.calls[0]![0];
+		await controller.start("");
+		const sheet = historySheet(ctx.shell);
+		onTextDelta!("Checking release notes.");
+		const row = { name: "web_search", target: "example query", startedAt: Date.now() };
+		onLookup!(row);
+		expect(sheet.text()).toMatch(/Checking release notes\..*example query/s);
+		controller.handleCancel();
+		onLookup!({ ...row, durationMs: 19, error: "late error" });
+		expect(sheet.text()).not.toContain(row.target);
+		expect(sheet.text()).not.toContain("late error");
 	});
 
 	it("in Tern answers in a transcript note; a click points the composer at it, Esc points it back without cancelling", async () => {

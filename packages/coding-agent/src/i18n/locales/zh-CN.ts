@@ -2045,6 +2045,7 @@ export const zhCN: Record<string, string> = {
 	"Cerebras models": "Cerebras 模型",
 	Change: "变化",
 	Changes: "更改",
+	"Changes already applied before the failure": "失败前已生效的改动",
 	"Changes: {summary}": "变更：{summary}",
 	"Character-array length, even, 8-26 (default: 24)": "字符数组长度，须为偶数，8-26（默认：24）",
 	"Charm Hyper inference gateway models": "Charm Hyper 推理网关模型",
@@ -2763,8 +2764,10 @@ export const zhCN: Record<string, string> = {
 	'Deleted model preset "{name}"': "已删除模型预设“{name}”",
 	"Deleted {count} {word} {scope}.": "已删除 {count} {word} {scope}。",
 	"Deleted {key}": "已删除 {key}",
-	"Deliver messages typed while a GPT-6 response streams into that response over the Codex WebSocket, instead of waiting for the next tool boundary":
-		"通过 Codex WebSocket，将 GPT-6 流式回复期间输入的消息直接送入当前回复，而不是等待下一个工具边界",
+	"Select providers where Enter interrupts generation and continues with your new message. Running tools follow Interrupt Mode.":
+		"勾选供应商后，按回车即可停止当前生成，带上新消息继续。正在执行的工具仍遵循中断模式。",
+	"Send response.steer on supported custom Codex WebSockets. Leave off for official Codex and SIWC.":
+		"仅用于支持 response.steer 的自定义 Codex WebSocket。官方 Codex 和 SIWC 请保持关闭。",
 	"Delivered into the response that was streaming": "已传入当时正在生成的回复",
 	"Delivering queued results": "正在投递已排队的结果",
 	"Dense 6x6 cells fit more characters per frame, in black ink.":
@@ -3603,6 +3606,8 @@ export const zhCN: Record<string, string> = {
 	"Fenrir (American male)": "Fenrir（美式男声）",
 	"Fetch Provider": "获取提供商",
 	File: "文件",
+	"File changed while waiting to write. Re-read {path} before retrying.":
+		"等待写入时文件已变更，请重新读取 {path} 后再试。",
 	"File path, or literal text when it does not name a file": "文件路径；如果不是文件名，则作为字面文本处理",
 	"File to score (host path or internal URL); omit it or pass `-` to read stdin":
 		"要评分的文件（主机路径或内部 URL）；省略或传入 `-` 以读取 stdin",
@@ -5937,6 +5942,7 @@ export const zhCN: Record<string, string> = {
 	OpenAI: "OpenAI",
 	"OpenAI Codex WebSockets": "OpenAI Codex WebSocket",
 	"OpenAI GPT models": "OpenAI GPT 模型",
+	"Instant Steering": "即时插入",
 	"OpenAI Live Steering": "OpenAI 实时引导",
 	"OpenAI Live Web Search": "OpenAI 实时网络搜索",
 	"OpenAI Responses WebSockets": "OpenAI Responses WebSocket",
@@ -9554,6 +9560,8 @@ export const zhCN: Record<string, string> = {
 	"Window: {count}": "窗口：{count}",
 	"Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)": "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)",
 	"Windows Projected File System": "Windows Projected File System",
+	"Windows could not open the file after several retries. It may be locked or memory-mapped.":
+		"Windows 多次重试后仍无法打开文件进行写入，文件可能被锁定或正在被内存映射。",
 	"With --mode rpc or rpc-ui: run extensions headless (rpc-ui tool UI remains enabled)":
 		"使用 --mode rpc 或 rpc-ui 时：无界面运行扩展（rpc-ui 工具界面仍启用）",
 	"With auto-redeem enabled, spend a saved Codex reset within this many hours of expiry when either chat window has meaningful usage. 0 disables early salvage; credits expiring within 5 minutes are still attempted regardless of usage.":

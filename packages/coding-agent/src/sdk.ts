@@ -5307,7 +5307,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 				setPruneToolDescriptions(inlineToolDescriptors && defaultPrompt.toolCatalog !== undefined);
 				const injections: ContextInjectionItem[] = [...(defaultPrompt.injections ?? []), ...injectionExtras];
-				return injections.length > 0 ? { ...defaultPrompt, injections } : defaultPrompt;
+				return { ...defaultPrompt, injections };
 			}
 			const customPrompt = options.systemPrompt(defaultPrompt.systemPrompt);
 			const promptBlocks = typeof customPrompt === "string" ? [customPrompt] : customPrompt;
@@ -6504,7 +6504,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// The initial prompt is built before the session exists, so its context
 		// inventory is recorded here instead of inside SessionTools (which only
 		// sees later rebuilds). Deduplication lives on the session.
-		if (initialPromptInjections && initialPromptInjections.length > 0) {
+		if (initialPromptInjections) {
 			session.recordContextInjection(initialPromptInjections);
 		}
 		await session.refreshSshTools({ activateIfAvailable: true });

@@ -7,6 +7,7 @@ import {
 	CODEX_BASE_URL,
 	codexRoutingHint,
 	getCodexAccountId,
+	isOfficialCodexApiUrl,
 	OPENAI_HEADER_VALUES,
 	OPENAI_HEADERS,
 } from "@oh-my-pi/pi-catalog/wire/codex";
@@ -167,6 +168,7 @@ import {
 	pickUnrecordedResponsesToolCalls,
 	populateResponsesUsageFromResponse,
 	parseAssistantMessagePhase,
+	pauseResponsesForUserSteering,
 	recordResponsesInputTransformations,
 	promoteResponsesToolUseStopReason,
 	type ResponsesCacheWriteTtlDetails,
@@ -278,6 +280,8 @@ function resolveCodexSseMaxAttempts(value: number | undefined): number {
 	return Math.max(1, Math.trunc(value));
 }
 const CODEX_WEBSOCKET_CONNECT_TIMEOUT_MS = 10000;
+/** Give a Lite interrupt a bounded opportunity to preserve the socket and final usage. */
+const CODEX_INTERRUPT_DRAIN_MS = 2_000;
 const CODEX_WEBSOCKET_PING_INTERVAL_MS = Number($env.PI_CODEX_WEBSOCKET_PING_INTERVAL_MS || 10_000);
 const CODEX_WEBSOCKET_PONG_TIMEOUT_MS = Number($env.PI_CODEX_WEBSOCKET_PONG_TIMEOUT_MS || 60_000);
 const CODEX_WEBSOCKET_MESSAGE_QUEUE_CAPACITY = Number($env.PI_CODEX_WEBSOCKET_MESSAGE_QUEUE_CAPACITY || 4096);
@@ -2177,6 +2181,11 @@ class CodexStreamProcessor {
 	#steerConnection?: CodexWebSocketConnection;
 	/** A replaced attempt accepted steering its socket may still act on. */
 	#steerTainted = false;
+	/** A native interrupt never transfers ownership of the queued input to the server. */
+	#activeResponseId?: string;
+	#interruptResponseId?: string;
+	#interruptTimer?: Timer;
+	#locallyInterrupted = false;
 	/** One rejected, unstarted stateful create may be replaced by an independent create. */
 	#nativeContinuationRecovered = false;
 
@@ -2212,15 +2221,73 @@ class CodexStreamProcessor {
 		return this.runtime.requestBodyForState.stream_options?.reasoning_summary_delivery === "sequential_cutoff";
 	}
 
-	async process(): Promise<CodexStreamCompletion> {
-		const { output, stream } = this;
-		stream.push({ type: "start", partial: output });
+	interruptForSteering(): void {
+		if (this.runtime.sawTerminalEvent || this.requestSetup.requestSignal.aborted) return;
+		// codex-rs uses response.interrupt only on Responses Lite. Drain its
+		// terminal event for usage and the next request's previous_response_id.
+		const connection = this.runtime.websocketState?.connection;
+		if (
+			this.runtime.transport === "websocket" &&
+			this.requestContext.responsesLite &&
+			connection &&
+			this.#activeResponseId
+		) {
+			try {
+				if (connection.interrupt(this.#activeResponseId)) {
+					this.#interruptResponseId = this.#activeResponseId;
+					this.#interruptTimer = setTimeout(() => this.#interruptLocally(), CODEX_INTERRUPT_DRAIN_MS);
+					return;
+				}
+			} catch (error) {
+				logger.debug("Codex interrupt unavailable", { error: String(error) });
+			}
+		}
+		this.#interruptLocally();
+	}
 
+	#interruptLocally(): void {
+		if (this.runtime.sawTerminalEvent || this.requestSetup.requestSignal.aborted) return;
+		this.#locallyInterrupted = true;
+		this.requestSetup.requestAbortController.abort();
+	}
+
+	#finishInterruptedResponse(): void {
+		// Only output_item.done commits a block. In particular, never finalize
+		// partial tool arguments into a runnable call or replay them as history.
+		const partial = new Set<number>();
+		for (const entry of this.runtime.nativeOutputEntries) {
+			if (!entry.nativeOutputItem && entry.block) partial.add(entry.contentIndex);
+		}
+		pauseResponsesForUserSteering(this.output, index => !partial.has(index));
+	}
+
+	async process(): Promise<CodexStreamCompletion> {
+		this.stream.push({ type: "start", partial: this.output });
+		try {
+			if (this.requestSetup.requestAbortController.signal.aborted) this.#locallyInterrupted = true;
+			return await this.#processAttempts();
+		} catch (error) {
+			// A lost socket while draining has no trustworthy continuation id.
+			// Preserve explicit upstream errors and let an external abort win.
+			const dropped = this.#interruptResponseId && error instanceof CodexWebSocketTransportError;
+			if (this.options?.signal?.aborted || !(this.#locallyInterrupted || dropped)) throw error;
+			if (this.runtime.websocketState && this.runtime.transport === "websocket") {
+				resetCodexWebSocketAppendState(this.runtime.websocketState);
+			}
+			this.#finishInterruptedResponse();
+			return { firstTokenTime: this.firstTokenTime };
+		} finally {
+			clearTimeout(this.#interruptTimer);
+		}
+	}
+
+	async #processAttempts(): Promise<CodexStreamCompletion> {
+		const { output, stream } = this;
 		while (true) {
 			try {
-				let firstTokenTime = this.firstTokenTime;
 				for await (const rawEvent of this.runtime.eventStream) {
-					firstTokenTime = this.#handleStreamEvent(rawEvent, firstTokenTime);
+					if (this.#locallyInterrupted) throw new AIError.AbortError();
+					this.firstTokenTime = this.#handleStreamEvent(rawEvent, this.firstTokenTime);
 					if (this.runtime.sawTerminalEvent) break;
 				}
 				if (!this.runtime.sawTerminalEvent) {
@@ -2235,8 +2302,10 @@ class CodexStreamProcessor {
 					throw new CodexProviderStreamError("Codex stream ended before terminal completion event", true);
 				}
 				await this.#settleSteering(true);
-				return { firstTokenTime };
+				return { firstTokenTime: this.firstTokenTime };
 			} catch (error) {
+				if (this.#locallyInterrupted || this.#interruptResponseId) throw error;
+				this.#activeResponseId = undefined;
 				// The failed attempt's response no longer takes input; a retry
 				// steers its own response.
 				const steering = await this.#retireSteering();
@@ -2256,7 +2325,18 @@ class CodexStreamProcessor {
 		if (!eventType) return firstTokenTime;
 
 		if (eventType === "response.created") {
+			const responseId = asRecord(rawEvent.response)?.id;
+			if (typeof responseId === "string") this.#activeResponseId = responseId;
 			this.#startSteering(rawEvent);
+			return firstTokenTime;
+		}
+
+		if (
+			eventType === "response.interrupt.failed" &&
+			this.#interruptResponseId &&
+			rawEvent.response_id === this.#interruptResponseId
+		) {
+			this.#interruptLocally();
 			return firstTokenTime;
 		}
 
@@ -2780,6 +2860,11 @@ class CodexStreamProcessor {
 		// complete and the server continues from it, so it chains and ends like a
 		// completed response.
 		const steered = status === "incomplete" && incompleteReason === "steered";
+		const interrupted =
+			!!responseId &&
+			this.#interruptResponseId === responseId &&
+			(status === "completed" || (status === "incomplete" && incompleteReason === "interrupted"));
+		if (interrupted) this.#finishInterruptedResponse();
 		if (steered) logger.debug("Codex response stopped for steering", { responseId });
 
 		const state = runtime.websocketState;
@@ -2801,7 +2886,8 @@ class CodexStreamProcessor {
 				if (responseId && replayableResponseItems && replayableResponseItems.length === nativeOutputItems.length) {
 					state.lastResponseId = responseId;
 					state.lastResponseItems = replayableResponseItems;
-					state.canAppend = rawEvent.type === "response.done" || rawEvent.type === "response.completed" || steered;
+					state.canAppend =
+						rawEvent.type === "response.done" || rawEvent.type === "response.completed" || steered || interrupted;
 				} else {
 					// No response id, or replay sanitization dropped an item the server
 					// still holds. Sanitization is 1:1-or-fewer, so either case makes the
@@ -2824,6 +2910,7 @@ class CodexStreamProcessor {
 			serviceTier,
 			runtime.requestBodyForState.service_tier,
 		);
+		if (interrupted) return;
 		output.stopReason = mapOpenAIResponsesStopReason(steered ? "completed" : status);
 		promoteResponsesToolUseStopReason(
 			output,
@@ -3415,9 +3502,24 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 		const requestSetup = createRequestSetup(options);
 		let processingContext: CodexStreamProcessor | undefined;
 		let requestContext: CodexRequestContext | undefined;
+		// A response.steer endpoint owns its own delivery. Native turns keep
+		// steering in the agent queue, including during connection setup.
+		const steer =
+			!options?.codexCompaction &&
+			isOfficialCodexApiUrl(model.baseUrl) &&
+			!(options?.liveSteering && model.compat.supportsSteering)
+				? options?.userSteeringSignal
+				: undefined;
+		const interrupt = () => {
+			if (processingContext) processingContext.interruptForSteering();
+			else requestSetup.requestAbortController.abort();
+		};
 
 		try {
 			requestContext = await buildCodexRequestContext(model, context, options);
+			steer?.addEventListener("abort", interrupt, { once: true });
+			if (steer?.aborted) interrupt();
+			requestSetup.requestSignal.throwIfAborted();
 			const initialTransport = await openInitialCodexEventStream(model, options, requestSetup, requestContext);
 			const runtime = new CodexStreamRuntime({
 				...initialTransport,
@@ -3445,6 +3547,12 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			stream.push({ type: "done", reason: message.stopReason as "stop" | "length" | "toolUse", message });
 			stream.end();
 		} catch (error) {
+			if (!processingContext && requestSetup.requestAbortController.signal.aborted && !options?.signal?.aborted) {
+				pauseResponsesForUserSteering(output, () => false);
+				stream.push({ type: "done", reason: "stop", message: output });
+				stream.end();
+				return;
+			}
 			const failureContext =
 				processingContext ??
 				({
@@ -3487,6 +3595,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			}
 			stream.end();
 		} finally {
+			steer?.removeEventListener("abort", interrupt);
 			requestContext?.isolatedTransportState?.close();
 		}
 	})();
@@ -4204,6 +4313,12 @@ class CodexWebSocketConnection {
 				this.#pendingNativeSteerRejection = undefined;
 			}
 		}
+	}
+
+	interrupt(responseId: string): boolean {
+		if (!this.#channel.hasActiveRequest() || this.#channel.currentResponseId !== responseId) return false;
+		this.#channel.sendControl({ type: "response.interrupt", response_id: responseId, mode: "discard_partial_items" });
+		return true;
 	}
 
 	/** Submit steering on the current socket, even between response readers. */

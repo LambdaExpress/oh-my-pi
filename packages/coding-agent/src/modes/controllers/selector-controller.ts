@@ -540,9 +540,7 @@ export class SelectorController {
 									[cfgTodoBackend.id, this.#todoBackendOptions()],
 									...liveDeviceSettingOptions(),
 								]),
-								providers: [
-									...new Set(this.ctx.session.getAvailableModels().map(model => model.provider)),
-								].sort((a, b) => a.localeCompare(b)),
+								providers: this.ctx.session.modelRegistry.getConfiguredProviderIds(),
 								settings: createSettingsHost(),
 								plugins: createPluginSettingsHost(getProjectDir()),
 								composerPreviewStatus: {

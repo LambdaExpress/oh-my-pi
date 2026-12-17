@@ -8,6 +8,8 @@
 
 ### Added
 
+- `/btw` and `?` can check files, search code and look up web results with enabled read-only tools. Lookups appear in order between the model's messages, disappear when the answer finishes and stay out of saved answers.
+- Choose providers under Instant Steering in `/settings` to redirect generation with Enter. Codex and Sign in with ChatGPT (SIWC) are enabled by default.
 - Show the Codex reset countdown and remaining quota percentage next to cost in the default SIWC status bar. The countdown shows only the largest time unit.
 - Added on-demand local Codex quota, credit and saved reset details to `/usage` and `omp usage` for SIWC, with manual redemption through Codex App Server.
 - Grouped OpenAI API Key, Codex OAuth, Codex Device Code and Sign in with ChatGPT (SIWC) under OpenAI in `/login`.
@@ -20,12 +22,16 @@
 
 ### Changed
 
+- Show the full `Inject` inventory on the first request and only announce added or removed sources afterward. Background memory refreshes no longer repeat the notice, including when replaying older sessions.
 - Rendered settled request notes (provider retries, long stream silences, and slow first tokens) as compact dim footer text without divider rules or warning icons, and packed note-only tool turns inline under `display.foldToolRows`.
 - `Ctrl+O` and `Ctrl+T` now toggle tool output and thinking blocks without adding status lines to the transcript.
 - Included TTSR rule injection notices and late LSP diagnostics in `display.toolActivity: concise`, rendering them as compact one-line activity rows that expand to their full notices on toggle.
 
 ### Fixed
 
+- Retried brief Windows file locks and memory-mapped file conflicts in Edit and Write, and listed completed changes when a multi-file edit fails partway through.
+- Fixed the project’s `tui start` debug sessions making Herdr show the parent OMP pane as idle while it was still working.
+- Restored the fullscreen Alt+J terminal job inspector with separate task and detail scrolling, live output, and up to 100 recent jobs from the session.
 - Fixed SIWC usage and saved reset discovery in Windows terminals where the Codex desktop app's bundled CLI is absent from PATH.
 - Kept reasoning effort names in English in the `/models` thinking selector while retaining translated controls.
 - Fixed completed-run folding stopping at a provider error after `F5` retry. The summary now includes work from both attempts and keeps the final reply visible.

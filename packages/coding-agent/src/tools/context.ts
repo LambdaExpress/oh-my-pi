@@ -43,6 +43,8 @@ declare module "@oh-my-pi/pi-agent-core" {
 		awaitingVerdict?(): () => void;
 		/** Set when no approval prompt may open: a call that would need one fails, saying why (a reason clause). */
 		approvalUnavailable?: string;
+		/** Reject non-read tiers even after argument rewrites and secret expansion. */
+		readOnly?: boolean;
 		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
 		acpApprovedArgs?: unknown;
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */

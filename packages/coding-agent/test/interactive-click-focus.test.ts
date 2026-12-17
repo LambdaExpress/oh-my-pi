@@ -127,8 +127,9 @@ describe("inline click-to-focus geometry", () => {
 					expect(mode.composer.text()).toBe("unsent jobs draft");
 				}
 				term.feed(remap ? "\x1bk" : "\x1bj");
-				await term.waitFor(screen => screen.some(row => row.includes("Background jobs")));
+				await term.waitFor(screen => screen.some(row => row.includes("Background Jobs Hub")));
 				expect(mode.shell.overlays.open()).toBe(true);
+				expect(term.screen().join("\n")).not.toContain("unsent jobs draft");
 				expect(term.screen().join("\n")).toContain(withJobs ? "shortcut job" : "No background jobs");
 				term.press("escape");
 				await term.waitFor(() => !mode.shell.overlays.open());
@@ -143,6 +144,28 @@ describe("inline click-to-focus geometry", () => {
 			}
 		},
 	);
+
+	it("shows session history beyond the sheet limit without leaking jobs from another session", async () => {
+		await mode.init({ suppressWelcomeIntro: true });
+		void mode.getUserInput();
+		for (let i = 0; i < 14; i++) {
+			const id = jobs.register("eval", `calculation ${i}`, async () => `total ${i}`, {
+				input: `display(calculate(${i}))`,
+				ownerId: "Metrics",
+				scopeId: i === 13 ? "other-session" : session.getAgentScopeId(),
+			});
+			jobs.watchJobs([id]);
+			await jobs.getJob(id)!.promise;
+		}
+		term.feed("\x1bj");
+		await term.waitFor(screen => screen.some(row => row.includes("calculation 12")));
+		const screen = term.screen().join("\n");
+		expect(screen).toContain("calculation 0");
+		expect(screen).toContain("Metrics");
+		expect(screen).not.toContain("calculation 13");
+		term.press("escape");
+		await term.waitFor(() => !mode.shell.overlays.open());
+	});
 
 	/** A live `task` card whose one running agent is `id`; resolves once its row is on screen. */
 	async function showLiveTask(id: string): Promise<void> {

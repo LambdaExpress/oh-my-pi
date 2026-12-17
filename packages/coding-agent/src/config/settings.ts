@@ -66,7 +66,7 @@ import {
 	hasSessionModelPresetEdits,
 	type SessionModelPreset,
 } from "./model-settings";
-import { cfgDefaultThinkingLevel } from "../session/settings";
+import { cfgDefaultThinkingLevel, cfgProvidersInstantSteering } from "../session/settings";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
@@ -3855,6 +3855,21 @@ export class Settings {
 				delete segmentOptions.plan_mode;
 			}
 		}
+
+		// Expand the old shared switch once per layer. An explicit selection,
+		// including an empty list, always wins over the legacy switch.
+		const providers = isRecord(raw.providers) ? raw.providers : {};
+		const legacySteering = providers.openaiInstantSteering ?? raw["providers.openaiInstantSteering"];
+		if (
+			typeof legacySteering === "boolean" &&
+			providers.instantSteering === undefined &&
+			raw[cfgProvidersInstantSteering.id] === undefined
+		) {
+			providers.instantSteering = legacySteering ? [...cfgProvidersInstantSteering.default] : [];
+			raw.providers = providers;
+		}
+		delete providers.openaiInstantSteering;
+		delete raw["providers.openaiInstantSteering"];
 
 		// providers.parallelFetch (boolean) replaced by the providers.fetch reader
 		// priority enum. The new default ("auto") supersedes both old values —

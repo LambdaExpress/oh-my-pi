@@ -143,13 +143,13 @@ export type WritethroughCallback = (
 export async function writethroughNoop(
 	dst: string,
 	content: string,
-	_signal?: AbortSignal,
+	signal?: AbortSignal,
 	file?: BunFile,
 	_batch?: LspWritethroughBatchRequest,
 	_getDeferred?: (dst: string) => WritethroughDeferredHandle | undefined,
 	onCommitted?: WritethroughCommitHook,
 ): Promise<WritethroughResult> {
-	await writeFileWithFallback(dst, content, file);
+	await writeFileWithFallback(dst, content, file, signal);
 	await onCommitted?.(content);
 	return { finalContent: content };
 }
@@ -423,9 +423,12 @@ async function runLspWritethrough(
 	// Bytes this operation has committed to disk; `undefined` until they land
 	// there (the caller already wrote `content` when `contentAlreadyWritten`).
 	let diskContent = contentAlreadyWritten ? content : undefined;
+	let pendingWrite: Promise<void> | undefined;
 	const writeContent = async (value: string) => {
-		await writeFileWithFallback(dst, value, file);
+		pendingWrite = writeFileWithFallback(dst, value, file, signal);
+		await pendingWrite;
 		diskContent = value;
+		pendingWrite = undefined;
 	};
 	/** Commit {@link finalContent} unless those exact bytes are already on disk. */
 	const commitWrite = async () => {
@@ -597,6 +600,9 @@ async function runLspWritethrough(
 		});
 		synced = true;
 	} catch {
+		// A timeout can race a Windows open retry. Join that write or propagate
+		// its failure before the LSP fallback can start a second commit.
+		if (pendingWrite) await pendingWrite;
 		// The commit (and its hook) precedes the late fetch below, so that fetch
 		// cannot lint the file before the bytes and their metadata are final.
 		await commitFinalWrite();

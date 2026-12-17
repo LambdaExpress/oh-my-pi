@@ -20,6 +20,7 @@ import { getBtwLatestTurn } from "../../../session/btw-history-model";
 import { BtwImages, btwQuestionText } from "./btw-question";
 import "../../styles/panels/btw-history-panel";
 import { BtwInjectAnswer } from "./btw-answer";
+import { BtwLiveAnswer, type BtwLookupRow } from "./btw-lookups";
 import {
 	type BtwHistoryModel,
 	DATE_FORMAT,
@@ -120,6 +121,7 @@ function HistoryList(props: { readonly model: BtwHistoryModel }): JSXNode {
 
 function Turn(props: {
 	readonly turn: BtwHistoryTurn;
+	readonly lookups?: readonly BtwLookupRow[];
 	readonly showImages?: Accessor<boolean>;
 	readonly index: number;
 	readonly block: InjectBlock | undefined;
@@ -143,7 +145,9 @@ function Turn(props: {
 	const stream = turn.status === "running";
 	let answer: JSXNode = null;
 	// A failed turn with no text says only why it failed.
-	if (turn.answer.trim() || !turn.error) {
+	if (stream && props.lookups) {
+		answer = <BtwLiveAnswer answer={turn.answer} rows={props.lookups} inject={block?.state} />;
+	} else if (turn.answer.trim() || !turn.error) {
 		answer = block ? (
 			<BtwInjectAnswer parts={block.parts} state={block.state} stream={stream} />
 		) : turn.answer.trim() ? (
@@ -203,13 +207,18 @@ function Composer(props: { readonly model: BtwHistoryModel; readonly composer: F
 	);
 }
 
-function Thread(props: { readonly model: BtwHistoryModel; readonly record: BtwHistoryRecord }): JSXNode {
+function Thread(props: {
+	readonly model: BtwHistoryModel;
+	readonly record: BtwHistoryRecord;
+	readonly lookups?: readonly BtwLookupRow[];
+}): JSXNode {
 	const { model, record } = props;
 	return (
 		<col key="thread" role="omp.btw.thread">
 			{displayTurns(record).map((turn, index) => (
 				<Turn
 					turn={turn}
+					lookups={props.lookups}
 					showImages={model.options.showImages}
 					index={index}
 					block={model.injectBlock(record, turn, index)}
@@ -263,6 +272,7 @@ export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSX
 	return () => {
 		model.rev();
 		getLocale();
+		const lookups = model.selectedId ? model.options.lookupsFor?.(model.selectedId) : undefined;
 		return untrack(() => {
 			const record = model.selected();
 			return (
@@ -292,7 +302,7 @@ export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSX
 								min={{ w: 0 }}
 								scroll={model.nativeScroll}
 							>
-								<Thread model={model} record={record} />
+								<Thread model={model} record={record} lookups={lookups} />
 							</col>
 						</row>
 					) : (

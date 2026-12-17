@@ -91,6 +91,7 @@ const OPTION_TIERS = {
 	forkEffortControls: "server",
 	minimizeEffort: "server",
 	liveSteering: "server",
+	userSteeringSignal: "server",
 	maxInFlightRequests: "server",
 	beforeDispatch: "server",
 	waitForTerminalDrain: "server",

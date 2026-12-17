@@ -60,6 +60,66 @@ function deniedWrite(error = fsError("EACCES"), dst = path.join(root, "note.txt"
 const denial = { code: expect.stringMatching(/^(EACCES|EPERM)$/) };
 const kernelModeBits = process.getuid?.() !== 0 && process.platform !== "win32";
 
+describe.skipIf(process.platform !== "win32")("Windows write contention", () => {
+	it.each(["EUNKNOWN", "EBUSY"])("retries a failed %s open without a privileged handler", async code => {
+		const dst = path.join(root, "note.txt");
+		await Bun.write(dst, "original");
+		const write = vi.fn((text: string) => Bun.write(dst, text));
+		write.mockRejectedValueOnce(Object.assign(fsError(code), { syscall: "open" }));
+		await writeFileWithFallback(dst, "updated", { write } as never);
+		expect(await Bun.file(dst).text()).toBe("updated");
+	});
+
+	it("stops retrying if another writer changes the file during contention", async () => {
+		const dst = path.join(root, "note.txt");
+		await Bun.write(dst, "original");
+		const busy = Object.assign(fsError("EBUSY"), { syscall: "open" });
+		const write = vi.fn((text: string) => Bun.write(dst, text));
+		write.mockRejectedValueOnce(busy).mockImplementationOnce(async () => {
+			await Bun.write(dst, "another writer");
+			throw busy;
+		});
+		expect(await rejectionOf(writeFileWithFallback(dst, "stale", { write } as never))).toMatchObject({ cause: busy });
+		expect(await Bun.file(dst).text()).toBe("another writer");
+	});
+
+	it("returns a persistent open error without routing it to a privileged writer", async () => {
+		const dst = path.join(root, "note.txt");
+		await Bun.write(dst, "original");
+		const { spy } = watchWrite();
+		const error = Object.assign(fsError("EUNKNOWN"), { syscall: "open", path: dst });
+		const { pending, write } = deniedWrite(error, dst);
+		expect(await rejectionOf(pending)).toBe(error);
+		expect(write.mock.calls.length).toBeGreaterThan(1);
+		expect(spy).not.toHaveBeenCalled();
+	});
+
+	it("does not repeat an open after cancellation", async () => {
+		const dst = path.join(root, "note.txt");
+		await Bun.write(dst, "original");
+		const controller = new AbortController();
+		const write = vi.fn(async () => {
+			controller.abort();
+			throw Object.assign(fsError("EUNKNOWN"), { syscall: "open" });
+		});
+		await expect(writeFileWithFallback(dst, "updated", { write } as never, controller.signal)).rejects.toMatchObject({
+			name: "AbortError",
+		});
+		expect(write).toHaveBeenCalledTimes(1);
+	});
+});
+
+it("does not replay a failure after open or broker it as a permission denial", async () => {
+	const { spy } = watchWrite();
+	const dst = path.join(root, "note.txt");
+	await Bun.write(dst, "original");
+	const error = Object.assign(fsError("EUNKNOWN"), { syscall: "write" });
+	const { pending, write } = deniedWrite(error, dst);
+	await expect(pending).rejects.toBe(error);
+	expect(write).toHaveBeenCalledTimes(1);
+	expect(spy).not.toHaveBeenCalled();
+});
+
 it.each([
 	[fsError("EPERM"), true],
 	[fsError("EACCES"), true],

@@ -75,6 +75,38 @@ async function edit(
 }
 
 describe("EditTool ACP write routing", () => {
+	it("reports only completed changes when a later write interrupts a patch", async () => {
+		const bridge: ClientBridge = {
+			capabilities: { writeTextFile: true },
+			writeTextFile: async ({ path: target, content }) => {
+				if (target === tmp.join("blocked.txt")) throw new Error("client refused write");
+				await Bun.write(target, content);
+			},
+		};
+		const files = ["first.txt", "second.txt", "blocked.txt", "later.txt"];
+		for (const file of files) await Bun.write(tmp.join(file), "before\n");
+		const result = await new EditTool(createSession(tmp.path(), { bridge }), "apply_patch").execute("partial", {
+			input: [
+				"*** Begin Patch",
+				...files.flatMap(file => [`*** Update File: ${file}`, "@@", "-before", "+after"]),
+				"*** End Patch",
+			].join("\n"),
+		});
+		expect(result.isError).toBe(true);
+		expect(result.details?.errorKind).toBe("write_failed");
+		const text = resultText(result);
+		expect(text).toContain("client refused write");
+		expect(text).toContain("first.txt");
+		expect(text).toContain("second.txt");
+		expect(text).not.toContain("later.txt");
+		expect(await Promise.all(files.map(file => Bun.file(tmp.join(file)).text()))).toEqual([
+			"after\n",
+			"after\n",
+			"before\n",
+			"before\n",
+		]);
+	});
+
 	it.each<[EditMode, Record<string, unknown>, string]>([
 		["replace", { path: "f.txt", old_string: "a", new_string: "b" }, "b\n"],
 		["patch", { path: "f.txt", edits: [{ op: "update", diff: "@@\n-a\n+b" }] }, "b\n"],

@@ -37,14 +37,15 @@
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type { InbandScanEvent, InbandScanner } from "../dialect/types";
 import { isAnthropicServerToolHistoryBlock } from "../providers/anthropic-wire";
-import type {
-	AnthropicServerToolContent,
-	AssistantMessage,
-	ImageContent,
-	StopReason,
-	TextContent,
-	ThinkingContent,
-	ToolCall,
+import {
+	type AnthropicServerToolContent,
+	type AssistantMessage,
+	type ImageContent,
+	pausedForUserSteering,
+	type StopReason,
+	type TextContent,
+	type ThinkingContent,
+	type ToolCall,
 } from "../types";
 import {
 	clearStreamingPartialJson,
@@ -158,6 +159,12 @@ export function wrapLeakedThinkingStream(
 						projector?.toolEnd(event.contentIndex, event.toolCall);
 						break;
 					case "done": {
+						// The provider discarded unfinished items. Rebuilding from live
+						// deltas would resurrect their text or partial tool arguments.
+						if (pausedForUserSteering(event.message)) {
+							out.push(event);
+							return;
+						}
 						projector ??= new LeakedThinkingProjector(out, event.message, options);
 						const content = projector.finish(event.message);
 						const reason = healedStopReason(event.reason, projector.healedToolCall);

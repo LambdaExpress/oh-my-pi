@@ -1257,8 +1257,8 @@ export interface InteractiveModeContext {
 	 * report's root). Replaces the report already shown.
 	 */
 	showCommandReport(options: { title: string; head?: TspText; body: () => JSXNode }): void;
-	/** The jobs sheet (the jobs pill's), on job `selected` when it lists it. */
-	showJobsSheet(selected?: string): void;
+	/** The jobs pill's sheet or the keyboard's fullscreen terminal inspector. */
+	showJobsSheet(selected?: string, presentation?: "sheet" | "hub"): void;
 	/** On a native host with the tray: open the Tape (the fleet over time); false elsewhere. */
 	openFleetTape(): boolean;
 	/** Clear the docked command report; false when none was shown (Esc falls through). */

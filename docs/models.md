@@ -1108,7 +1108,8 @@ Related settings:
 - `providers.kimiApiFormat` (`auto|openai|anthropic`; `auto` follows server-declared model metadata)
 - `providers.openaiWebsockets` (`auto|off|on` websocket preference for OpenAI Codex transport)
 - `providers.openaiResponsesWebsockets` (opt-in standard Responses transport; see [Standard Responses WebSockets](#standard-responses-websockets))
-- `providers.openaiLiveSteering` (deliver mid-response user messages over the Codex WebSocket only when the endpoint also opts in through `compat.supportsSteering`; native Codex lanes queue them for the next request)
+- `providers.instantSteering` (provider IDs where new input interrupts generation, defaulting to Codex and SIWC)
+- `providers.openaiLiveSteering` (deliver `response.steer` on compatible custom Codex WebSocket endpoints that enable `compat.supportsSteering`)
 - `experimental.firstTurnAnchor` (default `false`; a one-shot check on the first primary user-bearing request of a fresh top-level session. Only a DeepSeek-class request with the required Bash/edit grant anchors; it is never deferred to a later model switch. See [First-turn anchor](./settings.md#experimental-first-turn-anchor) for temporary schemas and the first-main-stream budget.)
 
 `modelRoles` stores model selectors such as `provider/modelId`; `enabledModels` and CLI `--models`
@@ -1254,7 +1255,7 @@ Request shaping:
   `auto` for snapcompact frames and computer screenshots unless they opt in with
   `compat.supportsImageDetailOriginal: true`. An explicit `false` also overrides the known-host default.
 - `supportsConfigurationUpdate` — let the Responses API change `reasoning.effort` mid-session through a `configuration_update` input item while the request-level effort stays pinned for prompt caching (GPT-6 Astra). Default: auto (`true` for `gpt-6-astra` on every host, `false` otherwise). Set `false` for custom `openai-responses` / `openai-codex-responses` endpoints that reject the item type with HTTP 400; effort changes are then sent as the top-level `reasoning.effort` and no update items are emitted.
-- `supportsSteering` — let the Codex WebSocket transport send `response.steer`, so a message typed while the model responds joins that response instead of waiting for the next request. Default: auto (`true` for the GPT-6 family, overridden to `false` on `openai-codex-responses`). Native Codex lanes reject in-flight stateful messages with `unsupported_native_inflight_message`, which can interrupt an answer already being streamed. Their queued input is delivered at the next request boundary without disabling WebSocket streaming or tool-result chaining. Set `true` only for a custom endpoint known to support `response.steer`.
+- `supportsSteering` — let the Codex WebSocket transport send `response.steer` to add input directly to an active response. The default is `true` for the GPT-6 family, overridden to `false` on `openai-codex-responses`. Native Codex lanes reject the command with `unsupported_native_inflight_message`. Immediate steering on official Codex interrupts generation and sends the input in the next request. Set `true` only for a custom endpoint known to support `response.steer`.
 - `uncachedInstructions` — send system prompts as leading `developer` input items instead of the top-level `instructions` field, which GPT-6.2 and later never prompt-cache. Default: auto (`true` for GPT-6.2+ on every host). Set `false` for `openai-responses` proxies that reject `developer` items; unless `supportsDeveloperRole` is on, system prompts then go in `instructions` and are billed uncached every turn.
 - `extraBody` — extra top-level fields merged into every request body (gateway hints, controller selectors, etc.).
 

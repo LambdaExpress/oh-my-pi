@@ -45,9 +45,9 @@ import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	CONTEXT_INJECTION_ENTRY_TYPE,
-	type ContextInjectionDetails,
+	contextInjectionItemsFromData,
+	contextInjectionSignature,
 	createContextInjectionMessage,
-	normalizeContextInjectionItems,
 } from "./transcript/context-injection";
 import {
 	type CompactionEntry,
@@ -710,6 +710,7 @@ export function buildBranchContext(
 	// so the provider's cached prefix survives a resume.
 	const notes = options?.transcript ? undefined : getContextNotes(path);
 	let notesAt: number | undefined;
+	let lastInjectionSignature = "";
 
 	const appendMessage = (entry: SessionEntry) => {
 		if (notes && entry.id === notes.entryId) notesAt = messages.length;
@@ -766,9 +767,12 @@ export function buildBranchContext(
 			// entry, so it stays out of the LLM context — the notice exists only in
 			// the display transcript, which is why this branch is gated on
 			// `transcript`.
-			const details = entry.data as ContextInjectionDetails | undefined;
-			const items = normalizeContextInjectionItems(details?.items ?? []);
-			if (items.length > 0) pushMessage(createContextInjectionMessage(items, entry.timestamp));
+			// Older journals also recorded content-only refreshes between replies.
+			const items = contextInjectionItemsFromData(entry.data);
+			const signature = contextInjectionSignature(items);
+			if (signature === lastInjectionSignature) return;
+			lastInjectionSignature = signature;
+			pushMessage(createContextInjectionMessage(items, entry.timestamp));
 		}
 	};
 

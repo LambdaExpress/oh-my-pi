@@ -87,19 +87,23 @@ describe("injection notices around the first user message", () => {
 		expect(blockKinds(ctx)).toEqual(["inject"]);
 	});
 
-	it("merges several startup sets into one notice following the first request", () => {
+	it("shows the full latest startup inventory without reviving a removed source", () => {
 		const { ctx, helpers } = makeHarness();
-		helpers.presentInjectNotice([AGENTS_MD]);
-		helpers.presentInjectNotice([SKILLS]);
+		helpers.presentInjectNotice([AGENTS_MD, { kind: "memory", label: "Memory" }]);
+		const servers = Array.from({ length: 10 }, (_, i) => ({ kind: "guidance" as const, label: `MCP server-${i}` }));
+		helpers.presentInjectNotice([AGENTS_MD, ...servers, SKILLS]);
 		helpers.addMessageToChat(userMessage("hello"));
 		helpers.flushDeferredInjectNotice();
 		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
+		ctx.toolOutputExpanded = true;
 		const text = renderTranscript(ctx).join("\n");
 		expect(text).toContain("AGENTS.md");
+		for (const server of servers) expect(text).toContain(server.label);
 		expect(text).toContain("Skills");
+		expect(text).not.toContain("Memory");
 	});
 
-	it("merges later sources into the same tail block", () => {
+	it("replaces the tail inventory on removal, including removal of the final source", () => {
 		const { ctx, helpers } = makeHarness();
 		helpers.addMessageToChat(userMessage("hello"));
 		helpers.flushDeferredInjectNotice();
@@ -109,6 +113,10 @@ describe("injection notices around the first user message", () => {
 		expect(blockKinds(ctx)).toEqual(["user", "inject"]);
 		expect(ctx.shell.transcript.blocks().at(-1)).toBe(notice);
 		expect(renderTranscript(ctx).join("\n")).toContain("Skills");
+		expect(renderTranscript(ctx).join("\n")).not.toContain("AGENTS.md");
+		helpers.presentInjectNotice([]);
+		expect(renderTranscript(ctx).join("\n")).toContain("Inject: None");
+		expect(renderTranscript(ctx).join("\n")).not.toContain("Skills");
 	});
 
 	it("merges sources that arrive while the optimistic request awaits publication", () => {

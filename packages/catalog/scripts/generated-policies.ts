@@ -4,7 +4,7 @@
  * `generate-models.ts` — none of this ships in the runtime bundle.
  */
 
-import { modelLimitsFor, pricingPeerFor } from "../src/compat/behavior";
+import { modelLimitsFor, resolvePricingPeer } from "../src/compat/behavior";
 import { isCollapsedVariantSpec } from "../src/compat/collapse";
 import { resolveModelPolicy } from "../src/compat/resolve";
 import { compareRevision, parseRevision } from "../src/compat/revision";
@@ -47,15 +47,8 @@ export function applyPricingPeerFallback(models: readonly ModelSpec[]): ModelSpe
 	}
 	return models.map(model => {
 		if (hasBillableCost(model.cost)) return model;
-		const peer = pricingPeerFor(model.provider, model.id);
-		if (!peer) return model;
-		for (const candidateId of peer.peerId !== model.id ? [peer.peerId, model.id] : [model.id]) {
-			for (const provider of peer.peers) {
-				const cost = billable.get(`${provider}\0${candidateId}`);
-				if (cost) return { ...model, cost: { ...cost } };
-			}
-		}
-		return model;
+		const cost = resolvePricingPeer(model.provider, model.id, (provider, id) => billable.get(`${provider}\0${id}`));
+		return cost ? { ...model, cost: { ...cost } } : model;
 	});
 }
 

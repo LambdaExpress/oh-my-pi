@@ -171,19 +171,17 @@ function customFace(
 	const customType = message.customType;
 	if (customType === CONTEXT_INJECTION_MESSAGE_TYPE) {
 		const items = contextInjectionItemsFromMessage(message);
-		return items.length === 0
-			? undefined
-			: {
-					face: () => (
-						<InjectNotice
-							items={items}
-							expanded={env.expanded}
-							rowsFolded={env.rowsFolded}
-							visible={env.activityVisible}
-						/>
-					),
-					compact: () => env.rowsFolded() && !env.expanded(),
-				};
+		return {
+			face: () => (
+				<InjectNotice
+					items={items}
+					expanded={env.expanded}
+					rowsFolded={env.rowsFolded}
+					visible={env.activityVisible}
+				/>
+			),
+			compact: () => env.rowsFolded() && !env.expanded(),
+		};
 	}
 	if (customType === "async-result") {
 		const renderer = env.renderer(customType);

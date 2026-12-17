@@ -65,11 +65,10 @@
  *
  * Only a permission boundary diverts — `EPERM`, `EACCES`, `EROFS`, plus the one
  * case where Bun hides such a denial behind an `ENOENT` (see
- * {@link classifyWriteFailure}). Every other error rethrows untouched.
+ * {@link classifyWriteFailure}). Windows open retries are local and never
+ * authorize a privileged write.
  *
- * With no handler registered this module is inert: the primitive runs exactly as
- * it did before, a failure rethrows from the same place, and no extra syscalls
- * are performed.
+ * With no handler registered, permission errors propagate without extra probes.
  *
  * ## The path a handler is given
  *
@@ -126,12 +125,14 @@
  * into the hole.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import type * as fsTypes from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, isFsError, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, isFsError, logger, sleepLong } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type { BunFile } from "bun";
 import type { ExtensionContext } from "../extensibility/extensions/types";
+import { t } from "../i18n";
 import { resolveSyscallTarget } from "./path-utils";
 
 /** A denied write, captured for a registered fallback to retry through a privileged channel. */
@@ -400,13 +401,51 @@ async function classifyWriteFailure(dst: string, error: unknown): Promise<WriteF
 	return { kind: "retry" };
 }
 
-export async function writeFileWithFallback(dst: string, content: string, file?: BunFile): Promise<void> {
-	// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
-	assertNotHeldOpen(dst);
-	// Attempt 0 is the plain write. The single retry is reachable only when the
-	// first failure turned out to be a parent-directory race this call repaired,
-	// which bounds the loop at two writes.
-	for (let attempt = 0; ; attempt++) {
+const WINDOWS_OPEN_RETRY_MS = [20, 40, 80, 160, 320];
+
+/** Recheck the first target across all retries so a save or replacement invalidates the pending write. */
+async function waitForWriteRetry(
+	dst: string,
+	error: Error,
+	original: fsTypes.BigIntStats | undefined,
+	delay: number | undefined,
+	signal?: AbortSignal,
+): Promise<fsTypes.BigIntStats> {
+	signal?.throwIfAborted();
+	if (delay === undefined) {
+		error.message += `\n${t("Windows could not open the file after several retries. It may be locked or memory-mapped.")}`;
+		throw error;
+	}
+	const before = original ?? (await fs.stat(dst, { bigint: true }));
+	if (!before.isFile()) throw error;
+	await sleepLong(delay, signal);
+	const after = await fs.stat(dst, { bigint: true });
+	signal?.throwIfAborted();
+	if (
+		before.dev !== after.dev ||
+		before.ino !== after.ino ||
+		before.size !== after.size ||
+		before.mtimeNs !== after.mtimeNs ||
+		before.ctimeNs !== after.ctimeNs
+	) {
+		const message = t("File changed while waiting to write. Re-read {path} before retrying.", { path: dst });
+		throw new Error(message, { cause: error });
+	}
+	return before;
+}
+
+export async function writeFileWithFallback(
+	dst: string,
+	content: string,
+	file?: BunFile,
+	signal?: AbortSignal,
+): Promise<void> {
+	let repairedParent = false;
+	let openRetries = 0;
+	let locked: fsTypes.BigIntStats | undefined;
+	for (;;) {
+		// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
+		assertNotHeldOpen(dst);
 		try {
 			if (file) {
 				await file.write(content);
@@ -415,17 +454,28 @@ export async function writeFileWithFallback(dst: string, content: string, file?:
 			}
 			return;
 		} catch (error) {
+			// Bun on Windows can report a mapped file as EUNKNOWN and a sharing
+			// violation as EBUSY. Only open failures are safe to replay.
+			if (
+				process.platform === "win32" &&
+				isFsError(error) &&
+				error.syscall === "open" &&
+				(error.code === "EUNKNOWN" || error.code === "EBUSY")
+			) {
+				locked = await waitForWriteRetry(dst, error, locked, WINDOWS_OPEN_RETRY_MS[openRetries++], signal);
+				continue;
+			}
 			if (fallbackHandlers.length === 0) throw error;
-			// On the second attempt a `retry` verdict can no longer change the
-			// outcome, so skip the probe and let the error stand unless it is a
-			// denial the handlers should see.
-			const failure =
-				attempt === 0
-					? await classifyWriteFailure(dst, error)
-					: isPermissionDeniedError(error)
-						? ({ kind: "denied", cause: error } as const)
-						: ({ kind: "rethrow" } as const);
-			if (failure.kind === "retry") continue;
+			// Repair a missing parent at most once, independently of open retries.
+			const failure = !repairedParent
+				? await classifyWriteFailure(dst, error)
+				: isPermissionDeniedError(error)
+					? ({ kind: "denied", cause: error } as const)
+					: ({ kind: "rethrow" } as const);
+			if (failure.kind === "retry") {
+				repairedParent = true;
+				continue;
+			}
 			if (failure.kind === "denied") {
 				// A handler is more privileged than the write that just failed, so it is
 				// told where the bytes would REALLY have landed rather than the lexical

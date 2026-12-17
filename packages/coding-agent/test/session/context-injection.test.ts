@@ -4,7 +4,6 @@ import {
 	type ContextInjectionItem,
 	contextInjectionSignature,
 	mcpInjectionItems,
-	mergeContextInjectionItems,
 	normalizeContextInjectionItems,
 	type ContextInjectionDetails,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/context-injection";
@@ -119,13 +118,11 @@ describe("context injection records", () => {
 		expect(normalized[0]!.preview!.endsWith("second line")).toBe(false);
 	});
 
-	it("treats a changed source set as a different injection", () => {
-		const base: ContextInjectionItem[] = [{ kind: "skill", label: "Skills", count: 4 }];
-
-		expect(contextInjectionSignature(base)).toBe(contextInjectionSignature([...base]));
-		expect(contextInjectionSignature(base)).not.toBe(
-			contextInjectionSignature([{ kind: "skill", label: "Skills", count: 5 }]),
-		);
+	it("distinguishes same-named files by path, not by size", () => {
+		const signature = (detail: string) =>
+			contextInjectionSignature([{ kind: "context-file", label: "AGENTS.md", detail }]);
+		expect(signature("1KB · /app/AGENTS.md")).toBe(signature("2KB · /app/AGENTS.md"));
+		expect(signature("1KB · /app/AGENTS.md")).not.toBe(signature("1KB · /lib/AGENTS.md"));
 	});
 
 	it("lists every connected MCP server, instructions or not", () => {
@@ -176,24 +173,21 @@ describe("context injection records", () => {
 		expect(reordered).toEqual(reorderedBefore);
 	});
 
-	it("replaces resized and recounted sources in place when merging snapshots", () => {
-		const initial: ContextInjectionItem[] = [
-			{ kind: "context-file", label: "AGENTS.md", detail: "1.2KB · ~/project/AGENTS.md", preview: "v1" },
-			{ kind: "context-file", label: "AGENTS.md", detail: "500B · ~/project/app/AGENTS.md", preview: "app" },
-			{ kind: "skill", label: "Skills", count: 38 },
-			{ kind: "memory", label: "Memory", detail: "753B", preview: "old" },
+	it("skips old memory refresh records across messages and replays removal of the last source", () => {
+		const memory = (detail: string): ContextInjectionItem => ({ kind: "memory", label: "Memory", detail });
+		const entries: SessionEntry[] = [
+			userEntry,
+			injectionEntry([memory("707B")]),
+			{ ...userEntry, id: "m2", parentId: "c1" },
+			{ ...injectionEntry([memory("5.6KB")]), id: "c2", parentId: "m2" },
+			{ ...injectionEntry([]), id: "c3", parentId: "c2" },
+			{ ...injectionEntry([memory("5.6KB")]), id: "c4", parentId: "c3" },
 		];
-		const updated = mergeContextInjectionItems(initial, [
-			{ kind: "context-file", label: "AGENTS.md", detail: "1.5KB · ~/project/AGENTS.md", preview: "v2" },
-			{ kind: "skill", label: "Skills", count: 39 },
-			{ kind: "memory", label: "Memory", detail: "707B", preview: "new" },
+		expect(injectionMessages(entries, true).map(message => message.details?.items)).toEqual([
+			[memory("707B")],
+			[],
+			[memory("5.6KB")],
 		]);
-
-		expect(updated).toEqual([
-			{ kind: "context-file", label: "AGENTS.md", detail: "1.5KB · ~/project/AGENTS.md", preview: "v2" },
-			{ kind: "context-file", label: "AGENTS.md", detail: "500B · ~/project/app/AGENTS.md", preview: "app" },
-			{ kind: "skill", label: "Skills", count: 39 },
-			{ kind: "memory", label: "Memory", detail: "707B", preview: "new" },
-		]);
+		expect(injectionMessages(entries, false)).toEqual([]);
 	});
 });

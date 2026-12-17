@@ -65,8 +65,6 @@ export const CONTEXT_INJECTION_ENTRY_TYPE = "context-injection";
 /** Custom message type the transcript renderer keys its injection notice on. */
 export const CONTEXT_INJECTION_MESSAGE_TYPE = "context-injection";
 
-/** Items kept per record; the tail is folded into a trailing count. */
-export const MAX_CONTEXT_INJECTION_ITEMS = 10;
 /** Characters kept per item preview. */
 export const MAX_CONTEXT_INJECTION_PREVIEW_CHARS = 600;
 
@@ -106,64 +104,25 @@ function cleanContextInjectionItem(item: ContextInjectionItem, label: string): C
 	};
 }
 
-/**
- * Trim, drop unnamed items, and cap the list. Duplicate labels collapse into
- * one item so a re-injected source does not repeat itself in the notice.
- */
+/** Keep every distinct source, bounding only the preview of each one. */
 export function normalizeContextInjectionItems(items: readonly ContextInjectionItem[]): ContextInjectionItem[] {
 	const seen = new Set<string>();
 	const normalized: ContextInjectionItem[] = [];
 	for (const item of items) {
 		const label = item.label.trim();
 		if (label.length === 0) continue;
-		const key = `${item.kind}\u0000${label}\u0000${item.detail ?? ""}`;
+		const key = contextInjectionIdentity(item, label);
 		if (seen.has(key)) continue;
 		seen.add(key);
 		normalized.push(cleanContextInjectionItem(item, label));
-		if (normalized.length >= MAX_CONTEXT_INJECTION_ITEMS) break;
 	}
 	return normalized;
 }
 
-/**
- * Merge a newer injection snapshot onto an earlier one: sources with the same
- * logical identity replace their prior entry in place so resized memories,
- * refreshed skill counts, or edited context files update instead of stacking.
- */
-export function mergeContextInjectionItems(
-	previous: readonly ContextInjectionItem[],
-	next: readonly ContextInjectionItem[],
-): ContextInjectionItem[] {
-	const indexByIdentity = new Map<string, number>();
-	const merged: ContextInjectionItem[] = [];
-	const apply = (items: readonly ContextInjectionItem[], replaceExisting: boolean): void => {
-		for (const item of items) {
-			const label = item.label.trim();
-			if (label.length === 0) continue;
-			const identity = contextInjectionIdentity(item, label);
-			const existing = indexByIdentity.get(identity);
-			if (existing !== undefined) {
-				if (replaceExisting) merged[existing] = cleanContextInjectionItem(item, label);
-				continue;
-			}
-			if (merged.length >= MAX_CONTEXT_INJECTION_ITEMS) continue;
-			indexByIdentity.set(identity, merged.length);
-			merged.push(cleanContextInjectionItem(item, label));
-		}
-	};
-	apply(previous, false);
-	apply(next, true);
-	return merged;
-}
-
-/**
- * Stable identity of an injection set. Recorded injections whose signature is
- * unchanged are the same context push a rebuild produced again, so the session
- * journals and surfaces it once even when servers reconnect in a different order.
- */
+/** Compare normalized inventories by source, independent of size, count, preview and order. */
 export function contextInjectionSignature(items: readonly ContextInjectionItem[]): string {
 	return items
-		.map(item => `${item.kind}:${item.label}:${item.detail ?? ""}:${item.count ?? ""}`)
+		.map(item => contextInjectionIdentity(item, item.label))
 		.sort()
 		.join("\u0001");
 }
